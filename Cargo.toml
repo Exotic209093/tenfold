@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = ["crates/tenfold-probe"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/Exotic209093/tenfold"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
