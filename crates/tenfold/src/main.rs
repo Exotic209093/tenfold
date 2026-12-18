@@ -11,9 +11,12 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use rayon::prelude::*;
 use serde::Serialize;
+use tenfold_store::dedup::{dedup_report, DedupReport};
 use tenfold_store::io::{
     open_unbuffered, read_at, read_file_unbuffered, round_up, AlignedBuf, ALIGN,
 };
+use tenfold_store::order::{apply_order, parse_order_file, procmon_paths};
+use tenfold_store::repack::repack;
 use tenfold_store::{
     clear_thread_caches, scan, Codec, Order, ReadMode, SourceFile, Store, WriteOptions, Writer,
 };
@@ -33,11 +36,48 @@ enum Cmd {
         store: PathBuf,
         #[command(flatten)]
         opts: WriteArgs,
+        /// Text file, one relative path per line: pack these first, in this order.
+        /// Unlisted files follow in the --order order. See docs/trace.md.
+        #[arg(long)]
+        order_file: Option<PathBuf>,
+    },
+    /// Rewrite a store into a new one with another codec or block size, without the
+    /// original files. Every file is verified by BLAKE3.
+    Repack {
+        src: PathBuf,
+        dst: PathBuf,
+        /// lz4, zstd[:level] or tfz[:level].
+        #[arg(long, default_value = "tfz:6")]
+        codec: Codec,
+        /// Block size in KiB.
+        #[arg(long, default_value_t = 16384)]
+        block_kib: usize,
+        /// Average chunk size in KiB.
+        #[arg(long, default_value_t = 16)]
+        chunk_kib: u32,
+    },
+    /// Turn a Process Monitor CSV export into an order file for `ingest --order-file`.
+    Trace {
+        csv: PathBuf,
+        /// Game folder: only files under it are kept, as paths relative to it.
+        #[arg(long)]
+        root: String,
+        /// Write the list here instead of stdout.
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Write every file from a store into an empty folder.
     Restore { store: PathBuf, dst: PathBuf },
     /// Print store statistics.
-    Stats { store: PathBuf },
+    Stats {
+        store: PathBuf,
+        /// Also report duplicate files, chunk dedup savings and near-duplicates.
+        #[arg(long)]
+        dedup: bool,
+        /// Rows to list in the dedup report.
+        #[arg(long, default_value_t = 10)]
+        top: usize,
+    },
     /// Measure size and read speed against reading the original files.
     Bench {
         src: PathBuf,
@@ -138,8 +178,25 @@ impl WriteArgs {
 
 fn main() -> Result<()> {
     match Cli::parse().cmd {
-        Cmd::Ingest { src, store, opts } => {
-            let (files, skipped) = scan(&src, opts.order())?;
+        Cmd::Ingest {
+            src,
+            store,
+            opts,
+            order_file,
+        } => {
+            let (mut files, skipped) = scan(&src, opts.order())?;
+            if let Some(path) = order_file {
+                let text = fs::read_to_string(&path)
+                    .with_context(|| format!("read {}", path.display()))?;
+                let listed = parse_order_file(&text);
+                let (ordered, unmatched) = apply_order(files, &listed);
+                files = ordered;
+                println!(
+                    "order file: {} paths, {unmatched} not found in {}",
+                    listed.len(),
+                    src.display()
+                );
+            }
             let t = Instant::now();
             let mut w = Writer::create(&store, opts.options())?;
             w.add_files(&src, &files)?;
@@ -154,13 +211,53 @@ fn main() -> Result<()> {
                 t.elapsed().as_secs_f64()
             );
         }
+        Cmd::Repack {
+            src,
+            dst,
+            codec,
+            block_kib,
+            chunk_kib,
+        } => {
+            let s = Store::open(&src)?;
+            let opts = WriteOptions {
+                codec,
+                chunk_avg: chunk_kib * 1024,
+                block_size: block_kib * 1024,
+                ..WriteOptions::default()
+            };
+            let t = Instant::now();
+            let r = repack(&s, &dst, opts)?;
+            println!(
+                "{} files verified, {} -> {} ({:.2}x) in {:.1}s; source store was {}",
+                r.files,
+                gb(r.logical_bytes),
+                gb(r.stored_bytes),
+                ratio(r.logical_bytes, r.stored_bytes),
+                t.elapsed().as_secs_f64(),
+                gb(s.stored_bytes())
+            );
+        }
+        Cmd::Trace { csv, root, out } => {
+            let text = fs::read_to_string(&csv)
+                .or_else(|_| fs::read(&csv).map(|b| String::from_utf8_lossy(&b).into_owned()))
+                .with_context(|| format!("read {}", csv.display()))?;
+            let paths = procmon_paths(&text, &root)?;
+            let list = paths.iter().map(|p| format!("{p}\n")).collect::<String>();
+            match out {
+                Some(path) => {
+                    fs::write(&path, list)?;
+                    eprintln!("{} paths -> {}", paths.len(), path.display());
+                }
+                None => print!("{list}"),
+            }
+        }
         Cmd::Restore { store, dst } => {
             let s = Store::open(&store)?;
             let t = Instant::now();
             let n = s.restore_all(&dst)?;
             println!("restored {} in {:.1}s", gb(n), t.elapsed().as_secs_f64());
         }
-        Cmd::Stats { store } => {
+        Cmd::Stats { store, dedup, top } => {
             let s = Store::open(&store)?;
             let idx = s.index();
             let raw = idx
@@ -178,6 +275,9 @@ fn main() -> Result<()> {
                 gb(s.stored_bytes()),
                 ratio(idx.logical_bytes(), s.stored_bytes())
             );
+            if dedup {
+                print_dedup(&dedup_report(idx, top, 0.5));
+            }
         }
         Cmd::Bench {
             src,
@@ -228,6 +328,52 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn print_dedup(r: &DedupReport) {
+    println!("\ndedup");
+    println!(
+        "whole-file duplicates  {} extra copies in {} groups, {} wasted",
+        r.duplicate_files,
+        r.duplicate_groups,
+        gb(r.duplicate_file_bytes)
+    );
+    println!(
+        "chunk dedup            {} of {} saved ({:.1}%), {} unique chunk bytes",
+        gb(r.chunk_saved_bytes),
+        gb(r.logical_bytes),
+        100.0 * r.chunk_saved_bytes as f64 / r.logical_bytes.max(1) as f64,
+        gb(r.unique_chunk_bytes)
+    );
+    println!(
+        "  of which partial     {} (not whole-file duplicates)",
+        gb(r.partial_saved_bytes)
+    );
+    if !r.top_groups.is_empty() {
+        println!("top duplicated files by wasted bytes:");
+        for g in &r.top_groups {
+            println!(
+                "  {:>10} wasted  {} copies of {}  e.g. {}",
+                gb(g.wasted_bytes()),
+                g.paths.len(),
+                gb(g.size),
+                g.paths[0]
+            );
+        }
+    }
+    println!(
+        "near-duplicates (>=50% of bytes shared with one other file): {}",
+        r.near_duplicate_count
+    );
+    for n in &r.near_duplicates {
+        println!(
+            "  {:>5.1}% of {}  {}  ~  {}",
+            100.0 * n.share(),
+            gb(n.size),
+            n.path,
+            n.partner
+        );
+    }
 }
 
 #[derive(Serialize)]

@@ -12,9 +12,12 @@
 //! are stored raw so they read at memory speed.
 
 pub mod codec;
+pub mod dedup;
 pub mod index;
 pub mod io;
+pub mod order;
 pub mod read;
+pub mod repack;
 pub mod tfz;
 pub mod write;
 
