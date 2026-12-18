@@ -51,3 +51,69 @@ fn aligned_buffer_size_overflow_panics_instead_of_wrapping() {
     // layout is undefined behaviour.
     let _ = tenfold_store::io::AlignedBuf::new(usize::MAX - 10);
 }
+
+/// Build a two-file store, then rewrite its index with `rename` applied to the paths.
+fn store_with_paths(dir: &std::path::Path, rename: impl Fn(&mut Vec<String>)) {
+    let src = dir.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("a.txt"), b"first file").unwrap();
+    fs::write(src.join("b.txt"), b"second file").unwrap();
+    let (files, _) = scan(&src, Order::Path).unwrap();
+    let store = dir.join("store");
+    let mut w = Writer::create(&store, WriteOptions::default()).unwrap();
+    w.add_files(&src, &files).unwrap();
+    w.finish().unwrap();
+    let mut index = Index::decode(&fs::read(store.join("index.bin")).unwrap()).unwrap();
+    let mut paths: Vec<String> = index.files.iter().map(|f| f.path.clone()).collect();
+    rename(&mut paths);
+    for (f, p) in index.files.iter_mut().zip(paths) {
+        f.path = p;
+    }
+    let mut buf = Vec::new();
+    index.encode(&mut buf).unwrap();
+    fs::write(store.join("index.bin"), buf).unwrap();
+}
+
+#[test]
+fn restore_never_writes_outside_the_destination() {
+    for bad in [
+        "../escape.txt",
+        "x/../../escape.txt",
+        "/abs.txt",
+        "C:/drive.txt",
+        "a\\..\\b",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        store_with_paths(tmp.path(), |p| p[0] = bad.to_string());
+        // Validation at open refuses the store, so nothing can be restored from it.
+        assert!(Store::open(&tmp.path().join("store")).is_err(), "{bad}");
+        assert!(!tmp.path().join("escape.txt").exists());
+    }
+}
+
+#[test]
+fn restore_refuses_a_path_inside_its_temporary_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    store_with_paths(tmp.path(), |p| p[0] = ".tenfold-restore/0.part".to_string());
+    let store = Store::open(&tmp.path().join("store")).unwrap();
+    let dst = tmp.path().join("out");
+    assert!(store.restore_all(&dst).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn resumed_restore_refuses_to_write_through_a_link() {
+    let tmp = tempfile::tempdir().unwrap();
+    store_with_paths(tmp.path(), |p| p[0] = "dir/a.txt".to_string());
+    let store = Store::open(&tmp.path().join("store")).unwrap();
+    let dst = tmp.path().join("out");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&dst).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, dst.join("dir")).unwrap();
+    let opts = tenfold_store::RestoreOptions { resume: true };
+    assert!(store
+        .restore_with(&dst, opts, &tenfold_store::NoProgress)
+        .is_err());
+    assert!(!outside.join("a.txt").exists());
+}

@@ -14,10 +14,12 @@
 pub mod codec;
 pub mod dedup;
 pub mod dict;
+pub mod exclude;
 pub mod gc;
 pub mod index;
 pub mod io;
 pub mod order;
+pub mod progress;
 pub mod read;
 pub mod reader;
 pub mod repack;
@@ -32,7 +34,9 @@ use anyhow::Result;
 use walkdir::WalkDir;
 
 pub use codec::Codec;
-pub use read::{clear_thread_caches, ReadMode, Store};
+pub use exclude::Exclude;
+pub use progress::{is_cancelled, Cancelled, NoProgress, Progress, Reporter};
+pub use read::{clear_thread_caches, ReadMode, RestoreOptions, RestoreReport, Store};
 pub use write::{IngestReport, WriteOptions, Writer};
 
 /// A file found by `scan`, relative to the scanned root.
@@ -57,11 +61,29 @@ pub enum Order {
 /// List regular files under `root`. Returns the files and the number of entries that
 /// were skipped (unreadable, or with a non-UTF-8 path).
 pub fn scan(root: &Path, order: Order) -> Result<(Vec<SourceFile>, u64)> {
-    let mut files = Vec::new();
-    let mut skipped = 0;
+    let s = scan_excluding(root, order, &Exclude::default())?;
+    Ok((s.files, s.skipped))
+}
+
+/// What [`scan_excluding`] found.
+#[derive(Clone, Debug, Default)]
+pub struct Scan {
+    /// Files to store, in the requested order.
+    pub files: Vec<SourceFile>,
+    /// Entries skipped as unreadable or with a non-UTF-8 path.
+    pub skipped: u64,
+    /// Files the exclude patterns left out.
+    pub excluded_files: u64,
+    /// Bytes of those files.
+    pub excluded_bytes: u64,
+}
+
+/// [`scan`] leaving out the files `exclude` matches (see [`exclude`]), counting them.
+pub fn scan_excluding(root: &Path, order: Order, exclude: &Exclude) -> Result<Scan> {
+    let mut out = Scan::default();
     for entry in WalkDir::new(root).follow_links(false) {
         let Ok(entry) = entry else {
-            skipped += 1;
+            out.skipped += 1;
             continue;
         };
         if !entry.file_type().is_file() {
@@ -69,24 +91,30 @@ pub fn scan(root: &Path, order: Order) -> Result<(Vec<SourceFile>, u64)> {
         }
         let rel = entry.path().strip_prefix(root)?;
         let (Some(rel), Ok(meta)) = (rel.to_str(), entry.metadata()) else {
-            skipped += 1;
+            out.skipped += 1;
             continue;
         };
-        files.push(SourceFile {
-            rel: rel.replace('\\', "/"),
+        let rel = rel.replace('\\', "/");
+        if exclude.is_excluded(&rel) {
+            out.excluded_files += 1;
+            out.excluded_bytes += meta.len();
+            continue;
+        }
+        out.files.push(SourceFile {
+            rel,
             size: meta.len(),
             mtime: mtime_nanos(&meta),
         });
     }
     match order {
-        Order::Path => files.sort_by(|a, b| a.rel.cmp(&b.rel)),
-        Order::Extension => files.sort_by(|a, b| {
+        Order::Path => out.files.sort_by(|a, b| a.rel.cmp(&b.rel)),
+        Order::Extension => out.files.sort_by(|a, b| {
             extension(&a.rel)
                 .cmp(extension(&b.rel))
                 .then_with(|| a.rel.cmp(&b.rel))
         }),
     }
-    Ok((files, skipped))
+    Ok(out)
 }
 
 /// Modification time of `meta` in nanoseconds since the Unix epoch, 0 if unavailable.

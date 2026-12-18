@@ -8,6 +8,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -18,6 +19,7 @@ use rayon::prelude::*;
 use crate::codec::{self, BlockCodec};
 use crate::dict::{Dict, MAX_DICT_LEN};
 use crate::index::{BlockEntry, Index};
+use crate::progress::{NoProgress, Reporter, Tracker};
 use crate::reader::{self, Filled, Pending};
 use crate::write::{dict_name, pack_name};
 
@@ -606,28 +608,292 @@ impl Store {
         Ok(blake3::hash(buf).as_bytes() == &self.index.files[file].hash)
     }
 
+    /// Read file `file` in consecutive parts of about `PART_BYTES` (32 MiB), calling `f`
+    /// on each in order, then check the whole file against its BLAKE3 hash: an `Err`
+    /// after the last part means the bytes `f` saw were wrong. Memory stays at one part
+    /// (`buf`) plus the per-thread block cache, except for files stored with the Unreal
+    /// transform, which are undone whole and passed to `f` as one part.
+    pub fn read_file_parts(
+        &self,
+        file: usize,
+        buf: &mut Vec<u8>,
+        mut f: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let e = self
+            .index
+            .files
+            .get(file)
+            .context("no such file in store")?;
+        if e.transform != 0 {
+            self.read_file_into(file, buf)?;
+            ensure!(
+                blake3::hash(buf).as_bytes() == &e.hash,
+                "{} failed BLAKE3 check",
+                e.path
+            );
+            return f(buf);
+        }
+        let mut hasher = blake3::Hasher::new();
+        let mut start = 0;
+        let mut acc = 0u64;
+        for (i, &cid) in e.chunks.iter().enumerate() {
+            acc += u64::from(self.index.chunks[cid as usize].len);
+            if acc >= PART_BYTES || i + 1 == e.chunks.len() {
+                // A part is at most PART_BYTES plus one chunk (validated <= 16 MiB).
+                let len = acc as usize;
+                buf.clear();
+                buf.try_reserve_exact(len)
+                    .with_context(|| format!("cannot allocate {len} bytes for {}", e.path))?;
+                buf.resize(len, 0);
+                self.read_part(&e.chunks[start..=i], buf, ReadMode::Mapped)?;
+                hasher.update(buf);
+                f(buf)?;
+                start = i + 1;
+                acc = 0;
+            }
+        }
+        ensure!(
+            hasher.finalize().as_bytes() == &e.hash,
+            "{} failed BLAKE3 check",
+            e.path
+        );
+        Ok(())
+    }
+
     /// Write every file under `dst`, which must be missing or empty.
     pub fn restore_all(&self, dst: &Path) -> Result<u64> {
-        if dst.exists() {
+        Ok(self
+            .restore_with(dst, RestoreOptions::default(), &NoProgress)?
+            .written_bytes)
+    }
+
+    /// Write every file under `dst`. Without `opts.resume`, `dst` must be missing or
+    /// empty. With it, a file already at its path with the right size and BLAKE3 is
+    /// kept (hashing it is the check), anything else there is replaced, and files that
+    /// are not in the store are left alone.
+    ///
+    /// Each file is written to `dst/.tenfold-restore/<n>.part`, fsynced, checked against
+    /// its BLAKE3 hash while written, and only then renamed into place, so a crash or
+    /// cancel never leaves a file at its real path that looks finished but is not.
+    /// Memory: see [`Store::read_file_parts`]; one part per worker thread.
+    ///
+    /// Cancel: checked before each file and each part, so a worker stops within one
+    /// 32 MiB part (or one 1 MiB read while hashing an existing file). Its temporary
+    /// file is deleted; completed files stay. A crash can leave temporaries, which the
+    /// next restore of `dst` deletes first. Never writes outside `dst`: paths were
+    /// validated at open, and a path through a symbolic link or junction inside `dst`
+    /// is refused.
+    pub fn restore_with(
+        &self,
+        dst: &Path,
+        opts: RestoreOptions,
+        progress: &dyn Reporter,
+    ) -> Result<RestoreReport> {
+        if !opts.resume && dst.exists() {
             ensure!(
                 fs::read_dir(dst)?.next().is_none(),
-                "destination {} is not empty",
+                "destination {} is not empty (use resume to continue a restore)",
                 dst.display()
             );
         }
-        (0..self.index.files.len())
+        let files = &self.index.files;
+        for f in files {
+            let first = f.path.split('/').next().unwrap_or("");
+            ensure!(
+                !first.eq_ignore_ascii_case(RESTORE_TMP),
+                "store file {} collides with the restore folder {RESTORE_TMP}",
+                f.path
+            );
+        }
+        fs::create_dir_all(dst).with_context(|| format!("create {}", dst.display()))?;
+        let tmp_dir = dst.join(RESTORE_TMP);
+        if fs::symlink_metadata(&tmp_dir).is_ok() {
+            fs::remove_dir_all(&tmp_dir)
+                .with_context(|| format!("remove stale {}", tmp_dir.display()))?;
+        }
+        fs::create_dir(&tmp_dir).with_context(|| format!("create {}", tmp_dir.display()))?;
+
+        let logical = files.iter().fold(0u64, |a, f| a.saturating_add(f.size));
+        let tracker = Tracker::new(progress, "restore", logical, files.len() as u64);
+        let written = AtomicU64::new(0);
+        let written_bytes = AtomicU64::new(0);
+        let skipped = AtomicU64::new(0);
+        let replaced = AtomicU64::new(0);
+        (0..files.len())
             .into_par_iter()
-            .map_init(Vec::new, |buf, i| -> Result<u64> {
-                self.read_file_into(i, buf)?;
-                let path = dst.join(&self.index.files[i].path);
-                if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent)?;
+            .map_init(Vec::new, |buf, i| -> Result<()> {
+                tracker.check()?;
+                let e = &files[i];
+                let path = safe_join(dst, &e.path)?;
+                let mut existed = false;
+                if opts.resume {
+                    match fs::symlink_metadata(&path) {
+                        Ok(m) if m.is_dir() => {
+                            bail!("{} is a folder, the store has a file there", path.display())
+                        }
+                        Ok(m) => {
+                            existed = true;
+                            if m.is_file() && m.len() == e.size {
+                                let (hash, read) = hash_file(&path, &tracker, &e.path)?;
+                                if hash == e.hash {
+                                    skipped.fetch_add(1, Ordering::Relaxed);
+                                    tracker.add(0, 1, Some(&e.path));
+                                    return Ok(());
+                                }
+                                tracker.sub_bytes(read);
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(err) => {
+                            return Err(err).with_context(|| format!("stat {}", path.display()))
+                        }
+                    }
                 }
-                fs::write(&path, &buf[..])?;
-                Ok(buf.len() as u64)
+                let tmp = tmp_dir.join(format!("{i}.part"));
+                let done = self.write_temp(i, &tmp, buf, &tracker);
+                if let Err(err) = done {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(err);
+                }
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent)
+                        .with_context(|| format!("create {}", parent.display()))?;
+                }
+                crate::write::rename_retrying(&tmp, &path)
+                    .with_context(|| format!("move {} into place", path.display()))?;
+                written.fetch_add(1, Ordering::Relaxed);
+                written_bytes.fetch_add(e.size, Ordering::Relaxed);
+                if existed {
+                    replaced.fetch_add(1, Ordering::Relaxed);
+                }
+                tracker.add(0, 1, Some(&e.path));
+                Ok(())
             })
-            .sum()
+            .collect::<Result<()>>()?;
+        // Best effort: only fails if something else put files there.
+        let _ = fs::remove_dir(&tmp_dir);
+        tracker.report(None);
+        Ok(RestoreReport {
+            files: files.len() as u64,
+            bytes: logical,
+            written: written.into_inner(),
+            written_bytes: written_bytes.into_inner(),
+            skipped: skipped.into_inner(),
+            replaced: replaced.into_inner(),
+        })
     }
+
+    /// Write file `i` to `tmp`, fsynced; Err (with `tmp` incomplete) if it fails its hash.
+    fn write_temp(&self, i: usize, tmp: &Path, buf: &mut Vec<u8>, tracker: &Tracker) -> Result<()> {
+        let name = &self.index.files[i].path;
+        let mut out = File::create(tmp).with_context(|| format!("create {}", tmp.display()))?;
+        self.read_file_parts(i, buf, |part| {
+            tracker.check()?;
+            out.write_all(part)
+                .with_context(|| format!("write {}", tmp.display()))?;
+            tracker.add(part.len() as u64, 0, Some(name));
+            Ok(())
+        })?;
+        out.sync_all()
+            .with_context(|| format!("sync {}", tmp.display()))?;
+        Ok(())
+    }
+}
+
+/// Folder inside a restore destination that holds files being written.
+pub const RESTORE_TMP: &str = ".tenfold-restore";
+
+/// Options for [`Store::restore_with`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RestoreOptions {
+    /// Continue into a non-empty folder: keep files that already match.
+    pub resume: bool,
+}
+
+/// What [`Store::restore_with`] did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RestoreReport {
+    /// Files in the store, and their bytes.
+    pub files: u64,
+    pub bytes: u64,
+    /// Files written by this run (new or replaced), and their bytes.
+    pub written: u64,
+    pub written_bytes: u64,
+    /// Files already present and correct (resume only).
+    pub skipped: u64,
+    /// Files present but wrong, rewritten (resume only; included in `written`).
+    pub replaced: u64,
+}
+
+/// BLAKE3 of the file at `path`, read 1 MiB at a time with a cancel check per read,
+/// counting the bytes read in `tracker`. Returns the hash and bytes read.
+fn hash_file(path: &Path, tracker: &Tracker, name: &str) -> Result<([u8; 32], u64)> {
+    let mut f = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut total = 0u64;
+    loop {
+        tracker.check()?;
+        let n = match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+        };
+        hasher.update(&buf[..n]);
+        total += n as u64;
+        tracker.add(n as u64, 0, Some(name));
+    }
+    Ok((*hasher.finalize().as_bytes(), total))
+}
+
+/// `dst/rel` for a validated store path, refusing any path that would pass through a
+/// symbolic link or junction already inside `dst`, or (on Windows) use a reserved
+/// device name or a component Windows would silently alter.
+fn safe_join(dst: &Path, rel: &str) -> Result<PathBuf> {
+    check_rel_path(rel)?;
+    let parts: Vec<&str> = rel.split('/').collect();
+    if cfg!(windows) {
+        for part in &parts {
+            ensure!(
+                !windows_unsafe_component(part),
+                "path {rel:?} is not a safe Windows file name"
+            );
+        }
+    }
+    let mut path = dst.to_path_buf();
+    for (k, part) in parts.iter().enumerate() {
+        path.push(part);
+        if k + 1 == parts.len() {
+            break;
+        }
+        match fs::symlink_metadata(&path) {
+            Ok(m) => ensure!(
+                !m.file_type().is_symlink(),
+                "{} is a link; refusing to restore through it",
+                path.display()
+            ),
+            // Missing: created later as a real folder, as are all below it.
+            Err(_) => return Ok(dst.join(rel)),
+        }
+    }
+    Ok(path)
+}
+
+/// Device names (`CON`, `NUL`, `COM1`, ...) with or without an extension, and names
+/// ending in a dot or space, which Windows strips.
+fn windows_unsafe_component(part: &str) -> bool {
+    if part.ends_with('.') || part.ends_with(' ') {
+        return true;
+    }
+    let stem = part.split('.').next().unwrap_or(part).trim_end();
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ((upper.starts_with("COM") || upper.starts_with("LPT"))
+        && upper.len() == 4
+        && upper.as_bytes()[3].is_ascii_digit())
 }
 
 /// Read `dicts/NNNNN.dict` for every dictionary the index lists, checking each file's
@@ -760,5 +1026,31 @@ mod tests {
             assert!(check_rel_path(bad).is_err(), "{bad}");
         }
         assert!(check_rel_path("a/b/c.txt").is_ok());
+    }
+
+    #[test]
+    fn windows_device_names_are_unsafe() {
+        for bad in [
+            "CON",
+            "nul.txt",
+            "Aux.tar.gz",
+            "com1",
+            "LPT9.log",
+            "a.",
+            "b ",
+        ] {
+            assert!(windows_unsafe_component(bad), "{bad}");
+        }
+        for ok in [
+            "CONFIG",
+            "console.txt",
+            "com",
+            "COM10",
+            "lpt",
+            "a.b",
+            "nullable",
+        ] {
+            assert!(!windows_unsafe_component(ok), "{ok}");
+        }
     }
 }

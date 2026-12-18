@@ -2,11 +2,14 @@
 //! original files. Ingest fast into a hot store, repack later into a cold one.
 
 use std::path::Path;
+use std::sync::Arc;
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use rayon::prelude::*;
 
+use crate::exclude::Exclude;
 use crate::order::Touch;
+use crate::progress::{NoProgress, Reporter, Tracker};
 use crate::write::{IngestReport, WriteOptions, Writer};
 use crate::{Codec, Store};
 
@@ -41,59 +44,143 @@ pub fn repack_tiered(
     trace: &[Touch],
     hot_tier: Option<(Codec, usize)>,
 ) -> Result<IngestReport> {
-    let all: Vec<usize> = (0..src.index().files.len()).collect();
+    Ok(repack_with(src, dst, opts, trace, hot_tier, &Exclude::default(), None)?.ingest)
+}
+
+/// What [`repack_with`] did.
+#[derive(Clone, Debug, Default)]
+pub struct RepackReport {
+    pub ingest: IngestReport,
+    /// Source files left out by the exclude patterns, and their bytes.
+    pub excluded_files: u64,
+    pub excluded_bytes: u64,
+}
+
+/// [`repack_tiered`] leaving out the source files `exclude` matches (see
+/// [`crate::exclude`]), with optional progress and cancel (see
+/// [`Writer::with_progress`]; the final verify reports as "verify"). The new store is
+/// built only from the kept files, chunked and packed again, so data that only excluded
+/// files held is not in its packs at all; data a kept file shares with an excluded one
+/// stays, as part of the kept file. Trace lines naming excluded files are ignored.
+pub fn repack_with(
+    src: &Store,
+    dst: &Path,
+    opts: WriteOptions,
+    trace: &[Touch],
+    hot_tier: Option<(Codec, usize)>,
+    exclude: &Exclude,
+    progress: Option<Arc<dyn Reporter>>,
+) -> Result<RepackReport> {
+    let files = &src.index().files;
+    let kept: Vec<usize> = (0..files.len())
+        .filter(|&i| !exclude.is_excluded(&files[i].path))
+        .collect();
+    let excluded_files = (files.len() - kept.len()) as u64;
+    let excluded_bytes = files
+        .iter()
+        .filter(|f| exclude.is_excluded(&f.path))
+        .fold(0u64, |a, f| a.saturating_add(f.size));
     let mut w = Writer::create(dst, opts)?;
     if let Some((codec, block_size)) = hot_tier {
         w = w.with_hot_tier(codec, block_size)?;
     }
-    if !trace.is_empty() {
-        w.add_hot_from_store(src, trace)?;
+    if let Some(p) = &progress {
+        w = w.with_progress(p.clone());
     }
-    w.add_from_store(src, &all)?;
-    let report = w.finish()?;
-    verify_repack(src, &Store::open(dst)?)?;
-    Ok(report)
+    if !trace.is_empty() {
+        w.add_hot_from_store_files(src, &kept, trace)?;
+    }
+    w.add_from_store(src, &kept)?;
+    let ingest = w.finish()?;
+    let reporter: &dyn Reporter = match &progress {
+        Some(p) => &**p,
+        None => &NoProgress,
+    };
+    verify_repack_files(src, &kept, &Store::open(dst)?, reporter)?;
+    Ok(RepackReport {
+        ingest,
+        excluded_files,
+        excluded_bytes,
+    })
 }
 
 /// Check that `dst` holds exactly the files of `src` (same paths, sizes and hashes, in
 /// the same order) and that every file in `dst` decodes to its recorded BLAKE3 hash.
 pub fn verify_repack(src: &Store, dst: &Store) -> Result<()> {
+    let all: Vec<usize> = (0..src.index().files.len()).collect();
+    verify_repack_files(src, &all, dst, &NoProgress)
+}
+
+/// Check that `dst` holds exactly the files `kept` of `src` (indexes into its file
+/// list; same paths, sizes and hashes, in that order) and that every file in `dst`
+/// decodes to its recorded BLAKE3 hash. Progress phase "verify", cancel per file.
+pub fn verify_repack_files(
+    src: &Store,
+    kept: &[usize],
+    dst: &Store,
+    progress: &dyn Reporter,
+) -> Result<()> {
     let (a, b) = (&src.index().files, &dst.index().files);
     ensure!(
-        a.len() == b.len(),
+        kept.len() == b.len(),
         "file count differs: {} vs {}",
-        a.len(),
+        kept.len(),
         b.len()
     );
-    (0..a.len())
+    let total = b.iter().fold(0u64, |acc, f| acc.saturating_add(f.size));
+    let tracker = Tracker::new(progress, "verify", total, b.len() as u64);
+    (0..b.len())
         .into_par_iter()
         .map_init(Vec::new, |buf, i| -> Result<()> {
-            let (x, y) = (&a[i], &b[i]);
+            tracker.check()?;
+            let x = a.get(kept[i]).context("file index out of range")?;
+            let y = &b[i];
             ensure!(
                 x.path == y.path && x.size == y.size && x.hash == y.hash,
                 "metadata differs for {}",
                 x.path
             );
-            ensure!(dst.verify_file(i, buf)?, "{} failed BLAKE3 check", y.path);
+            dst.read_file_parts(i, buf, |part| {
+                tracker.check()?;
+                tracker.add(part.len() as u64, 0, Some(&y.path));
+                Ok(())
+            })?;
+            tracker.add(0, 1, Some(&y.path));
             Ok(())
         })
-        .collect()
+        .collect::<Result<()>>()?;
+    tracker.report(None);
+    Ok(())
 }
 
 /// Check that every file in `store` decodes to its recorded BLAKE3 hash. Returns the
 /// number of files checked.
 pub fn verify_store(store: &Store) -> Result<u64> {
+    verify_store_with(store, &NoProgress)
+}
+
+/// [`verify_store`] reporting progress (phase "verify") and stopping when `progress`
+/// asks: cancel is checked before each file and each 32 MiB part, so it takes effect
+/// within one part per worker thread, and returns [`crate::Cancelled`]. Files are read
+/// in parts ([`Store::read_file_parts`]), so memory does not grow with file size.
+pub fn verify_store_with(store: &Store, progress: &dyn Reporter) -> Result<u64> {
     let files = &store.index().files;
+    let total = files.iter().fold(0u64, |a, f| a.saturating_add(f.size));
+    let tracker = Tracker::new(progress, "verify", total, files.len() as u64);
     (0..files.len())
         .into_par_iter()
         .map_init(Vec::new, |buf, i| -> Result<()> {
-            ensure!(
-                store.verify_file(i, buf)?,
-                "{} failed BLAKE3 check",
-                files[i].path
-            );
+            tracker.check()?;
+            let name = files[i].path.as_str();
+            store.read_file_parts(i, buf, |part| {
+                tracker.check()?;
+                tracker.add(part.len() as u64, 0, Some(name));
+                Ok(())
+            })?;
+            tracker.add(0, 1, Some(name));
             Ok(())
         })
         .collect::<Result<()>>()?;
+    tracker.report(None);
     Ok(files.len() as u64)
 }

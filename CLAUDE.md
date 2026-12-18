@@ -51,9 +51,22 @@ up to hardware limits. All Rust. Public, MIT. Never commit private measurement d
   per-file mtime, v1/v2 still read). `gc.rs` – `gc(store, opts)`: rewrites mostly-garbage packs at
   block granularity, verifies every file, rolls back via `index.prev` on failure. Both commit through
   `write::commit_index` (fsync packs, then atomic index replace). CLI: `update <store> <src>`, `gc <store>`.
+- `crates/tenfold-store/src/progress.rs` – `Progress`, `Reporter` (update + `cancelled()`),
+  `Tracker` (atomics, throttled to 100 ms), `Cancelled` / `is_cancelled`. Wired into
+  `Writer::with_progress` (a failed or cancelled add poisons the writer: `finish` writes no
+  index), `Store::restore_with`, `repack::verify_store_with`, `repack::repack_with`.
+  `exclude.rs` – `Exclude` glob matcher (`*`, `?`, `**`, folder match excludes below);
+  `scan_excluding` in `lib.rs`. `read.rs` also has `read_file_parts` (32 MiB parts, whole-file
+  BLAKE3 checked) and resumable `restore_with` (temp files in `.tenfold-restore/`, renamed).
+- `crates/tenfold-share/` – sharing a store (`docs/sharing.md`): `manifest.rs`
+  (`manifest.json`: build/write, hostile `Manifest::parse`, `check_store` for synced folders),
+  `fetch.rs` (ureq + rustls, `.part` + Range resume, stall timeout, backoff, redirect policy).
+  Tests run a std-only HTTP server on 127.0.0.1 (`tests/fetch.rs`).
 - `crates/tenfold-store/src/reader.rs` – reader-thread pool (`TENFOLD_READERS`, default 16): deep-queue
   unbuffered reads of up to 8 MiB that overlap with decode; used by `ReadMode::Direct`.
-- `crates/tenfold/` – CLI: `ingest [--order-file list --hot-codec lz4 --hot-block-kib 256]`
+- `crates/tenfold/` – CLI: `ingest [--exclude pat --order-file list --hot-codec lz4 --hot-block-kib 256]`,
+  `repack --exclude`, `restore --resume`, `verify`, `manifest [--check]`, `fetch <url> <dir>`
+  (progress line on stderr: `src/progress_line.rs`),
   (hot tier: `Writer::with_hot_tier`, `repack::repack_tiered`), `repack <src> <dst> [--codec
   tfz:6 --block-kib 16384]`, `stats [--dedup]`, `trace <procmon.csv> --root <dir>`
   (see `docs/trace.md`), `restore`, `bench`, `gauge` (`src/gauge.rs`:

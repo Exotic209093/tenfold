@@ -5,6 +5,7 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{ensure, Context, Result};
 use rayon::prelude::*;
@@ -13,6 +14,7 @@ use crate::codec::{self, BlockCodec, Codec};
 use crate::dict::DictSet;
 use crate::index::{BlockEntry, ChunkEntry, DictEntry, FileEntry, Index};
 use crate::order::{resolve_touches, Touch};
+use crate::progress::{is_cancelled, Cancelled, NoProgress, Reporter, Tracker};
 use crate::read::MAX_BLOCK_ULEN;
 use crate::{unreal, SourceFile, Store};
 
@@ -104,6 +106,11 @@ pub struct Writer {
     votes: Vec<(u16, u64)>,
     /// Codec and block size of the hot pass, when they differ from `opts`.
     hot_tier: Option<(Codec, usize)>,
+    /// Progress and cancellation (see [`Writer::with_progress`]).
+    progress: Option<Arc<dyn Reporter>>,
+    /// An add failed or was cancelled: the index would be incomplete, so `finish`
+    /// refuses. `Some(true)` when it was a cancellation.
+    poisoned: Option<bool>,
 }
 
 impl Writer {
@@ -193,7 +200,36 @@ impl Writer {
             dicts: DictSet::new(),
             votes: Vec::new(),
             hot_tier: None,
+            progress: None,
+            poisoned: None,
         }
+    }
+
+    /// Report progress to `reporter` and stop when it asks to. Each add reports its own
+    /// phase ("hot", "ingest" or "copy") with that call's files and bytes; bytes count
+    /// when a file has been read and chunked. A cancelled add returns
+    /// [`crate::Cancelled`] after the files being read when it was noticed (at most one
+    /// per worker thread; with the hot pass, at most one fetch window). The writer is then
+    /// poisoned: [`Writer::finish`] returns `Cancelled` too and writes no index, so the
+    /// directory never opens as a store. Delete it before ingesting into it again.
+    pub fn with_progress(mut self, reporter: Arc<dyn Reporter>) -> Self {
+        self.progress = Some(reporter);
+        self
+    }
+
+    fn reporter(&self) -> Arc<dyn Reporter> {
+        self.progress
+            .clone()
+            .unwrap_or_else(|| Arc::new(NoProgress))
+    }
+
+    /// Remember that an add failed, so `finish` refuses to commit a partial index.
+    fn poison_on_err<T>(&mut self, r: Result<T>) -> Result<T> {
+        if let Err(e) = &r {
+            let cancelled = is_cancelled(e) || self.poisoned == Some(true);
+            self.poisoned = Some(cancelled);
+        }
+        r
     }
 
     /// Add back an unchanged file of the store this writer continues.
@@ -223,7 +259,9 @@ impl Writer {
         let bounds = self.chunk_bounds();
         let sizes: Vec<u64> = files.iter().map(|f| f.size).collect();
         let unreal = self.unreal;
-        self.add_batched(&sizes, |k| Ok(prepare(root, &files[k], bounds, unreal)))
+        self.add_batched("ingest", &sizes, |k| {
+            Ok(prepare(root, &files[k], bounds, unreal))
+        })
     }
 
     /// Add files of another store (by index into its file list) in the given order,
@@ -234,7 +272,7 @@ impl Writer {
         let unreal = self.unreal;
         let entries = &src.index().files;
         let sizes: Vec<u64> = files.iter().map(|&f| entries[f].size).collect();
-        self.add_batched(&sizes, |k| {
+        self.add_batched("copy", &sizes, |k| {
             prepare_from_store(src, files[k], bounds, unreal).map(Some)
         })
     }
@@ -255,7 +293,7 @@ impl Writer {
         // `add_hot` seals and compresses its last block before it returns.
         let done = self.add_hot(src, touches);
         self.opts = normal;
-        done
+        self.poison_on_err(done)
     }
 
     /// Hot pass over files under `root`: store the chunks a trace read, in trace order,
@@ -283,6 +321,28 @@ impl Writer {
             store: src,
             bounds: self.chunk_bounds(),
             unreal: self.unreal,
+            files: None,
+        };
+        self.hot_pass(&src, touches)
+    }
+
+    /// [`Writer::add_hot_from_store`] seeing only `files` of `src` (indexes into its
+    /// file list): trace lines naming any other file match nothing, so no data of a
+    /// file left out is stored. Call it before [`Writer::add_from_store`] with the same
+    /// list.
+    pub fn add_hot_from_store_files(
+        &mut self,
+        src: &Store,
+        files: &[usize],
+        touches: &[Touch],
+    ) -> Result<()> {
+        let n = src.index().files.len();
+        ensure!(files.iter().all(|&f| f < n), "file index out of range");
+        let src = StoreSource {
+            store: src,
+            bounds: self.chunk_bounds(),
+            unreal: self.unreal,
+            files: Some(files),
         };
         self.hot_pass(&src, touches)
     }
@@ -341,11 +401,18 @@ impl Writer {
 
         // Plan: chunk lists of the traced files, a batch at a time.
         let sizes: Vec<u64> = order.iter().map(|&f| src.size(f)).collect();
+        let reporter = self.reporter();
+        let tracker = Tracker::new(&*reporter, "hot", total(&sizes), sizes.len() as u64);
         let mut plans: HashMap<usize, HotPlan> = HashMap::new();
         for batch in batch_ranges(&sizes, self.opts.batch_bytes) {
             let prepared: Vec<Result<Option<Prepared>>> = order[batch.clone()]
                 .par_iter()
-                .map(|&f| src.prepare(f))
+                .map(|&f| {
+                    tracker.check()?;
+                    let p = src.prepare(f)?;
+                    tracker.add(src.size(f), 1, Some(src.path(f)));
+                    Ok(p)
+                })
                 .collect();
             for (&f, p) in order[batch].iter().zip(prepared) {
                 // Unreadable now: the normal pass counts it as skipped.
@@ -419,6 +486,7 @@ impl Writer {
         // Fetch and store, a window at a time.
         let mut i = 0;
         while i < emits.len() {
+            tracker.check()?;
             let mut j = i;
             let mut cost = 0u64;
             let mut whole_files = HashSet::new();
@@ -478,6 +546,7 @@ impl Writer {
             self.seal_block();
         }
         self.flush_sealed()?;
+        tracker.report(None);
         self.report.hot_blocks += u64::from(self.open_block - first_block);
         self.report.hot_pack_bytes += self.pack_bytes - pack_before;
         self.report.hot_bytes += self.report.unique_bytes - unique_before;
@@ -493,14 +562,37 @@ impl Writer {
     }
 
     /// Prepare items `0..sizes.len()` in parallel batches of about `batch_bytes`, then
-    /// add them in order. `None` from `prep` counts as skipped.
-    pub(crate) fn add_batched<F>(&mut self, sizes: &[u64], prep: F) -> Result<()>
+    /// add them in order. `None` from `prep` counts as skipped. Reports progress as
+    /// `phase` and checks for cancellation before preparing each item.
+    pub(crate) fn add_batched<F>(
+        &mut self,
+        phase: &'static str,
+        sizes: &[u64],
+        prep: F,
+    ) -> Result<()>
     where
         F: Fn(usize) -> Result<Option<Prepared>> + Sync,
     {
+        let done = self.add_batched_inner(phase, sizes, prep);
+        self.poison_on_err(done)
+    }
+
+    fn add_batched_inner<F>(&mut self, phase: &'static str, sizes: &[u64], prep: F) -> Result<()>
+    where
+        F: Fn(usize) -> Result<Option<Prepared>> + Sync,
+    {
+        let reporter = self.reporter();
+        let tracker = Tracker::new(&*reporter, phase, total(sizes), sizes.len() as u64);
         for batch in batch_ranges(sizes, self.opts.batch_bytes) {
-            let prepared: Vec<Result<Option<Prepared>>> =
-                batch.into_par_iter().map(&prep).collect();
+            let prepared: Vec<Result<Option<Prepared>>> = batch
+                .into_par_iter()
+                .map(|k| {
+                    tracker.check()?;
+                    let p = prep(k)?;
+                    tracker.add(sizes[k], 1, p.as_ref().map(|p| p.rel.as_str()));
+                    Ok(p)
+                })
+                .collect();
             for p in prepared {
                 match p? {
                     Some(p) => self.add_prepared(p),
@@ -509,6 +601,7 @@ impl Writer {
             }
             self.flush_sealed()?;
         }
+        tracker.report(None);
         Ok(())
     }
 
@@ -671,6 +764,11 @@ impl Writer {
     /// already had an index, the old one stays as `index.prev` until `finish_commit`
     /// (success) or `rollback_commit` (failure) is called.
     pub(crate) fn commit(mut self) -> Result<IngestReport> {
+        match self.poisoned {
+            Some(true) => return Err(Cancelled.into()),
+            Some(false) => anyhow::bail!("an earlier add failed; not writing a partial index"),
+            None => {}
+        }
         if !self.cur_block.is_empty() {
             self.seal_block();
         }
@@ -767,7 +865,7 @@ pub(crate) fn commit_index(dir: &Path, index: &Index) -> Result<u64> {
 
 /// `fs::rename`, retried briefly on "access denied": on Windows a virus scanner or
 /// indexer that has the target open can make an atomic replace fail for a moment.
-fn rename_retrying(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_retrying(from: &Path, to: &Path) -> std::io::Result<()> {
     let mut tries = 0;
     loop {
         match fs::rename(from, to) {
@@ -802,6 +900,11 @@ pub(crate) fn pack_name(id: u32) -> String {
 
 pub(crate) fn dict_name(id: u32) -> String {
     format!("{id:05}.dict")
+}
+
+/// Sum of `sizes`, saturating.
+fn total(sizes: &[u64]) -> u64 {
+    sizes.iter().fold(0u64, |a, &b| a.saturating_add(b))
 }
 
 /// Split items with these sizes into consecutive batches of about `limit` bytes (at
@@ -902,28 +1005,38 @@ struct StoreSource<'a> {
     store: &'a Store,
     bounds: (u32, u32, u32),
     unreal: bool,
+    /// Only these files of `store` (by index), in this order; `None` = all.
+    files: Option<&'a [usize]>,
+}
+
+impl StoreSource<'_> {
+    /// Index into the store's file list of source file `f`.
+    fn id(&self, f: usize) -> usize {
+        self.files.map_or(f, |files| files[f])
+    }
 }
 
 impl HotSource for StoreSource<'_> {
     fn count(&self) -> usize {
-        self.store.index().files.len()
+        self.files
+            .map_or(self.store.index().files.len(), <[usize]>::len)
     }
     fn path(&self, f: usize) -> &str {
-        &self.store.index().files[f].path
+        &self.store.index().files[self.id(f)].path
     }
     fn size(&self, f: usize) -> u64 {
-        self.store.index().files[f].size
+        self.store.index().files[self.id(f)].size
     }
     fn prepare(&self, f: usize) -> Result<Option<Prepared>> {
-        prepare_from_store(self.store, f, self.bounds, self.unreal).map(Some)
+        prepare_from_store(self.store, self.id(f), self.bounds, self.unreal).map(Some)
     }
     fn ranged(&self, f: usize) -> bool {
         // Stored bytes equal the original only without a transform.
-        self.store.index().files[f].transform == 0
+        self.store.index().files[self.id(f)].transform == 0
     }
     fn read_spans(&self, f: usize, spans: &[(u64, usize)]) -> Result<Vec<Vec<u8>>> {
         let idx = self.store.index();
-        let entry = &idx.files[f];
+        let entry = &idx.files[self.id(f)];
         let mut starts = Vec::with_capacity(entry.chunks.len() + 1);
         let mut at = 0u64;
         starts.push(0);
