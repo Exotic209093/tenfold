@@ -281,6 +281,8 @@ mod tests {
         elevated: bool,
         held: bool,
         purge_status: i32,
+        /// Enabling a privilege fails with this (a failure other than "not held").
+        enable_error: Option<String>,
         calls: RefCell<Vec<String>>,
     }
 
@@ -290,6 +292,7 @@ mod tests {
                 elevated,
                 held,
                 purge_status,
+                enable_error: None,
                 calls: RefCell::default(),
             }
         }
@@ -302,6 +305,9 @@ mod tests {
         }
         fn enable(&self, p: Privilege) -> Result<(), PrivilegeError> {
             self.calls.borrow_mut().push(format!("enable {}", p.name()));
+            if let Some(e) = &self.enable_error {
+                return Err(PrivilegeError::Other(e.clone()));
+            }
             if self.held {
                 Ok(())
             } else {
@@ -344,6 +350,18 @@ mod tests {
             .borrow()
             .iter()
             .any(|c| c.starts_with("memory_list")));
+    }
+
+    #[test]
+    fn privilege_failure_is_reported_and_stops_before_any_change() {
+        let mut f = Fake::new(true, true, 0);
+        f.enable_error = Some("access denied".into());
+        let e = drop_cache(&f).unwrap_err().to_string();
+        assert_eq!(e, "enable SeIncreaseQuotaPrivilege: access denied");
+        assert_eq!(
+            *f.calls.borrow(),
+            ["is_elevated", "enable SeIncreaseQuotaPrivilege"]
+        );
     }
 
     #[test]

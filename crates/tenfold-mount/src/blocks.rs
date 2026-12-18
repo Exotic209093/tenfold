@@ -497,13 +497,19 @@ impl Blocks {
                 return Some((id, Origin::ReadAhead));
             }
             if let Some(p) = self.prewarm.get() {
-                let took = p
-                    .next
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                        (n < p.limit).then_some(n + 1)
-                    });
-                if let Ok(i) = took {
-                    return Some((p.hot.blocks[i], Origin::Prewarm));
+                // Take the next position below the limit. A plain compare-and-swap loop:
+                // the closure-based helper was renamed between Rust releases.
+                let mut n = p.next.load(Ordering::Relaxed);
+                while n < p.limit {
+                    match p.next.compare_exchange_weak(
+                        n,
+                        n + 1,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => return Some((p.hot.blocks[n], Origin::Prewarm)),
+                        Err(seen) => n = seen,
+                    }
                 }
             }
             if !wait {
