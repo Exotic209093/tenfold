@@ -10,7 +10,7 @@ use rayon::prelude::*;
 
 use crate::codec::{self, BlockCodec, Codec};
 use crate::index::{BlockEntry, ChunkEntry, FileEntry, Index};
-use crate::SourceFile;
+use crate::{unreal, SourceFile};
 
 #[derive(Clone, Copy, Debug)]
 pub struct WriteOptions {
@@ -54,8 +54,11 @@ pub struct IngestReport {
 /// One file read, hashed and cut into chunks, ready for the sequential dedup step.
 struct Prepared {
     rel: String,
+    /// Bytes to store: the file, or its transform when `transform != 0`.
     data: Vec<u8>,
+    /// Hash and length of the original file.
     hash: [u8; 32],
+    transform: u8,
     chunks: Vec<(usize, usize, [u8; 32])>,
 }
 
@@ -72,9 +75,17 @@ pub struct Writer {
     pack_len: u64,
     pack_bytes: u64,
     report: IngestReport,
+    unreal: bool,
 }
 
 impl Writer {
+    /// Opt in to format-aware transforms for Unreal packages (`.uasset`, `.umap`): BCn
+    /// texture mips are stored as byte planes. Restores are bit-exact either way.
+    pub fn with_unreal_transform(mut self, on: bool) -> Self {
+        self.unreal = on;
+        self
+    }
+
     /// Create a new store in `dir`, which must be missing or empty.
     pub fn create(dir: &Path, opts: WriteOptions) -> Result<Self> {
         if dir.exists() {
@@ -99,6 +110,7 @@ impl Writer {
             pack_len: 0,
             pack_bytes: 0,
             report: IngestReport::default(),
+            unreal: false,
         })
     }
 
@@ -110,6 +122,7 @@ impl Writer {
             self.opts.chunk_avg,
             self.opts.chunk_avg * 4,
         );
+        let unreal = self.unreal;
         let mut i = 0;
         while i < files.len() {
             let mut j = i;
@@ -120,7 +133,7 @@ impl Writer {
             }
             let prepared: Vec<Option<Prepared>> = files[i..j]
                 .par_iter()
-                .map(|f| prepare(root, f, min, avg, max))
+                .map(|f| prepare(root, f, (min, avg, max), unreal))
                 .collect();
             for p in prepared {
                 match p {
@@ -166,6 +179,7 @@ impl Writer {
             path: p.rel,
             size: p.data.len() as u64,
             hash: p.hash,
+            transform: p.transform,
             chunks: ids,
         });
     }
@@ -268,9 +282,18 @@ pub(crate) fn pack_name(id: u32) -> String {
     format!("{id:05}.pack")
 }
 
-fn prepare(root: &Path, f: &SourceFile, min: u32, avg: u32, max: u32) -> Option<Prepared> {
-    let data = fs::read(root.join(&f.rel)).ok()?;
+fn prepare(
+    root: &Path,
+    f: &SourceFile,
+    (min, avg, max): (u32, u32, u32),
+    unreal: bool,
+) -> Option<Prepared> {
+    let mut data = fs::read(root.join(&f.rel)).ok()?;
     let hash = *blake3::hash(&data).as_bytes();
+    let mut transform = 0;
+    if unreal && unreal::transform::eligible_path(&f.rel) && unreal::transform::apply(&mut data) {
+        transform = unreal::transform::ID;
+    }
     let chunks = if data.is_empty() {
         Vec::new()
     } else {
@@ -285,6 +308,7 @@ fn prepare(root: &Path, f: &SourceFile, min: u32, avg: u32, max: u32) -> Option<
         rel: f.rel.clone(),
         data,
         hash,
+        transform,
         chunks,
     })
 }

@@ -16,6 +16,7 @@ pub mod index;
 pub mod io;
 pub mod read;
 pub mod tfz;
+pub mod unreal;
 pub mod write;
 
 use std::path::Path;

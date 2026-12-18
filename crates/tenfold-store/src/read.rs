@@ -159,12 +159,15 @@ impl Store {
             for (chunks, dst) in parts {
                 self.read_part(chunks, dst, mode)?;
             }
-            Ok(())
         } else {
             parts
                 .into_par_iter()
-                .try_for_each(|(chunks, dst)| self.read_part(chunks, dst, mode))
+                .try_for_each(|(chunks, dst)| self.read_part(chunks, dst, mode))?;
         }
+        if f.transform == crate::unreal::transform::ID {
+            crate::unreal::transform::undo(out)?;
+        }
+        Ok(())
     }
 
     /// If `chunks[k..]` starts with every chunk of one block, in order, return that
@@ -507,6 +510,12 @@ fn validate(index: &Index, packs: &[Mmap]) -> Result<()> {
     }
     for f in &index.files {
         check_rel_path(&f.path)?;
+        ensure!(
+            f.transform == 0 || f.transform == crate::unreal::transform::ID,
+            "file {} uses unknown transform {}",
+            f.path,
+            f.transform
+        );
         let mut total = 0u64;
         for &id in &f.chunks {
             let c = index
