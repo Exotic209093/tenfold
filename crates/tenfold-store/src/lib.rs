@@ -15,6 +15,7 @@ pub mod codec;
 pub mod index;
 pub mod io;
 pub mod read;
+pub mod reader;
 pub mod tfz;
 pub mod write;
 

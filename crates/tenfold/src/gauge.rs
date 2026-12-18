@@ -24,10 +24,21 @@ pub struct Gauge {
     pub threads: usize,
     pub disk_seq_gbps: f64,
     pub disk_seq_bytes: u64,
+    /// Fastest sequential read seen in the sweep (or the fixed run): the disk ceiling.
+    pub disk_best_gbps: f64,
+    pub disk_sweep: Vec<SweepPoint>,
     pub disk_rand4k_qd1_us: f64,
     pub memcpy_gbps: f64,
     pub sample_bytes: u64,
     pub codecs: Vec<CodecGauge>,
+}
+
+/// One point of the queue-depth sweep.
+#[derive(Serialize)]
+pub struct SweepPoint {
+    pub queue_depth: usize,
+    pub request_mib: u64,
+    pub gbps: f64,
 }
 
 #[derive(Serialize)]
@@ -48,7 +59,13 @@ pub fn run(file: &Path, max_gib: u64, threads: usize) -> Result<Gauge> {
     ensure!(span >= REQUEST, "gauge file must be at least 1 MiB");
 
     eprintln!("disk: sequential unbuffered read, {threads} threads...");
-    let disk_seq_gbps = disk_seq(file, span, threads)?;
+    let disk_seq_gbps = disk_seq(file, span, threads, REQUEST)?;
+    eprintln!("disk: queue-depth sweep...");
+    let disk_sweep = disk_sweep(file, span)?;
+    let disk_best_gbps = disk_sweep
+        .iter()
+        .map(|p| p.gbps)
+        .fold(disk_seq_gbps, f64::max);
     eprintln!("disk: 4 KiB random reads at queue depth 1...");
     let disk_rand4k_qd1_us = disk_rand4k(file, span, 4000)?;
     eprintln!("memory: copy bandwidth...");
@@ -75,7 +92,7 @@ pub fn run(file: &Path, max_gib: u64, threads: usize) -> Result<Gauge> {
         Codec::Tfz(5),
     ] {
         let g = codec_gauge(c, &blocks, sample.len())?;
-        let disk_side = disk_seq_gbps * g.0;
+        let disk_side = disk_best_gbps * g.0;
         let (roofline_gbps, limited_by) = [
             (disk_side, "disk"),
             (g.3, "decode"),
@@ -99,6 +116,8 @@ pub fn run(file: &Path, max_gib: u64, threads: usize) -> Result<Gauge> {
         threads,
         disk_seq_gbps,
         disk_seq_bytes: span,
+        disk_best_gbps,
+        disk_sweep,
         disk_rand4k_qd1_us,
         memcpy_gbps,
         sample_bytes: sample.len() as u64,
@@ -115,7 +134,33 @@ impl Gauge {
             self.disk_seq_bytes as f64 / 1e9
         );
         println!(
-            "disk 4 KiB random    {:.0} us per read (QD1)",
+            "disk ceiling         {:.2} GB/s  (best of the sweep below)",
+            self.disk_best_gbps
+        );
+        let mut sizes: Vec<u64> = self.disk_sweep.iter().map(|p| p.request_mib).collect();
+        sizes.dedup();
+        print!("disk sweep GB/s      QD");
+        for s in &sizes {
+            print!("  {:>7}", format!("{s} MiB"));
+        }
+        println!();
+        let mut depths: Vec<usize> = self.disk_sweep.iter().map(|p| p.queue_depth).collect();
+        depths.sort_unstable();
+        depths.dedup();
+        for qd in depths {
+            print!("                     {qd:>2}");
+            for s in &sizes {
+                let g = self
+                    .disk_sweep
+                    .iter()
+                    .find(|p| p.queue_depth == qd && p.request_mib == *s)
+                    .map_or(0.0, |p| p.gbps);
+                print!("  {g:>7.2}");
+            }
+            println!();
+        }
+        println!(
+            "disk 4 KiB random   {:.0} us per read (QD1)",
             self.disk_rand4k_qd1_us
         );
         println!("memory copy          {:.1} GB/s", self.memcpy_gbps);
@@ -144,9 +189,10 @@ impl Gauge {
     }
 }
 
-/// Many threads, each with its own unbuffered handle, read 1 MiB requests.
+/// `threads` threads (queue depth = threads), each with its own unbuffered handle, read
+/// `request`-byte requests; `span` is a multiple of `request`.
 /// Synchronous Windows handles serialise I/O, so handles must not be shared.
-fn disk_seq(file: &Path, span: u64, threads: usize) -> Result<f64> {
+fn disk_seq(file: &Path, span: u64, threads: usize, request: u64) -> Result<f64> {
     let next = AtomicU64::new(0);
     let t = Instant::now();
     std::thread::scope(|s| -> Result<()> {
@@ -154,9 +200,9 @@ fn disk_seq(file: &Path, span: u64, threads: usize) -> Result<f64> {
             .map(|_| {
                 s.spawn(|| -> Result<()> {
                     let f = open_unbuffered(file)?;
-                    let mut buf = AlignedBuf::new(REQUEST as usize);
+                    let mut buf = AlignedBuf::new(request as usize);
                     loop {
-                        let off = next.fetch_add(REQUEST, Ordering::Relaxed);
+                        let off = next.fetch_add(request, Ordering::Relaxed);
                         if off >= span {
                             return Ok(());
                         }
@@ -171,6 +217,31 @@ fn disk_seq(file: &Path, span: u64, threads: usize) -> Result<f64> {
         Ok(())
     })?;
     Ok(span as f64 / 1e9 / t.elapsed().as_secs_f64())
+}
+
+/// Queue depths and request sizes swept to find the disk ceiling.
+const SWEEP_DEPTHS: [usize; 7] = [1, 2, 4, 8, 16, 32, 64];
+const SWEEP_REQUEST_MIB: [u64; 3] = [1, 4, 8];
+/// Bytes read per sweep point at most.
+const SWEEP_BYTES: u64 = 2 << 30;
+
+fn disk_sweep(file: &Path, span: u64) -> Result<Vec<SweepPoint>> {
+    let mut points = Vec::new();
+    for mib in SWEEP_REQUEST_MIB {
+        let request = mib << 20;
+        let bytes = span.min(SWEEP_BYTES) / request * request;
+        if bytes == 0 {
+            continue;
+        }
+        for qd in SWEEP_DEPTHS {
+            points.push(SweepPoint {
+                queue_depth: qd,
+                request_mib: mib,
+                gbps: disk_seq(file, bytes, qd, request)?,
+            });
+        }
+    }
+    Ok(points)
 }
 
 fn disk_rand4k(file: &Path, span: u64, reads: u32) -> Result<f64> {

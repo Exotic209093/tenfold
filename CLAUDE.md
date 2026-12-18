@@ -14,6 +14,8 @@ up to hardware limits. All Rust. Public, MIT. Never commit private measurement d
   `TFZ_PROFILE_FILE=<file> cargo test --release -p tenfold-store --lib profile_phases -- --ignored --nocapture`.
   Compare codecs: `tenfold codecs <file> --mib 64` (single core, light).
 - `crates/tenfold-store/src/io.rs` – unbuffered (FILE_FLAG_NO_BUFFERING) aligned reads.
+- `crates/tenfold-store/src/reader.rs` – reader-thread pool (`TENFOLD_READERS`, default 16): deep-queue
+  unbuffered reads of up to 8 MiB that overlap with decode; used by `ReadMode::Direct`.
 - `crates/tenfold/` – CLI: `ingest`, `restore`, `stats`, `bench`, `gauge` (`src/gauge.rs`:
   disk/memory/codec limits + roofline = min(disk*ratio, decode all-core, memcpy)).
 - `crates/tenfold-probe/` – read-only compressibility survey; `--every N` samples.
