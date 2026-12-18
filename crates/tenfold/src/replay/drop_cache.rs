@@ -24,20 +24,24 @@
 use anyhow::{bail, Result};
 
 /// `SYSTEM_INFORMATION_CLASS::SystemMemoryListInformation`.
+#[cfg(any(windows, test))]
 pub const SYSTEM_MEMORY_LIST_INFORMATION: i32 = 80;
 
 /// NTSTATUS returned when the caller lacks the required privilege.
+#[cfg(any(windows, test))]
 pub const STATUS_PRIVILEGE_NOT_HELD: i32 = 0xC000_0061_u32 as i32;
 
 /// The `SYSTEM_MEMORY_LIST_COMMAND` values used here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
+#[cfg(any(windows, test))]
 pub enum MemoryListCommand {
     FlushModifiedList = 3,
     PurgeStandbyList = 4,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(windows, test))]
 pub enum Privilege {
     /// `SeProfileSingleProcessPrivilege`, for the standby-list purge.
     ProfileSingleProcess,
@@ -45,6 +49,7 @@ pub enum Privilege {
     IncreaseQuota,
 }
 
+#[cfg(any(windows, test))]
 impl Privilege {
     pub fn name(self) -> &'static str {
         match self {
@@ -55,6 +60,7 @@ impl Privilege {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+#[cfg(any(windows, test))]
 pub enum PrivilegeError {
     /// The token does not hold the privilege (not elevated, or removed by policy).
     NotHeld,
@@ -62,6 +68,7 @@ pub enum PrivilegeError {
 }
 
 /// The system calls drop-cache makes.
+#[cfg(any(windows, test))]
 pub trait System {
     /// Whether the process token is elevated (administrator).
     fn is_elevated(&self) -> Result<bool>;
@@ -71,12 +78,14 @@ pub trait System {
     fn memory_list(&self, cmd: MemoryListCommand) -> i32;
 }
 
+#[cfg(any(windows, test))]
 pub const ELEVATION_HELP: &str = "tenfold drop-cache needs administrator rights, because \
 it empties the system-wide file cache. Open an elevated terminal (right-click Windows \
 Terminal or PowerShell, choose \"Run as administrator\") and run `tenfold drop-cache` there. \
 From a normal PowerShell you can also run: \
 Start-Process -Verb RunAs -Wait <path to tenfold.exe> -ArgumentList drop-cache";
 
+#[cfg(any(windows, test))]
 fn status_error(step: &str, status: i32) -> anyhow::Error {
     if status == STATUS_PRIVILEGE_NOT_HELD {
         anyhow::anyhow!("{step}: privilege not held (STATUS_PRIVILEGE_NOT_HELD). {ELEVATION_HELP}")
@@ -86,6 +95,7 @@ fn status_error(step: &str, status: i32) -> anyhow::Error {
 }
 
 /// Run the three steps. Returns a line per completed step.
+#[cfg(any(windows, test))]
 pub fn drop_cache(sys: &dyn System) -> Result<Vec<&'static str>> {
     if !sys.is_elevated()? {
         bail!("{ELEVATION_HELP}");
