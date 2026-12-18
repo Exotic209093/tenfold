@@ -613,6 +613,10 @@ fn main() -> Result<()> {
             println!("files   {}", idx.files.len());
             println!("chunks  {}", idx.chunks.len());
             println!("blocks  {} ({raw} raw)", idx.blocks.len());
+            println!(
+                "codecs  {}",
+                codec_summary(idx.blocks.iter().map(|b| b.codec))
+            );
             if !idx.dicts.is_empty() {
                 let with_dict = idx.blocks.iter().filter(|b| b.dict != 0).count();
                 let bytes: u64 = idx.dicts.iter().map(|d| u64::from(d.len)).sum();
@@ -1117,5 +1121,50 @@ fn gb(b: u64) -> String {
         format!("{:.2} GB", b as f64 / 1e9)
     } else {
         format!("{:.1} MB", b as f64 / 1e6)
+    }
+}
+
+/// Blocks per codec, in block order of first use, each with the index range it spans:
+/// `tfz 2700 (blocks 216..3247), lz4 200 (blocks 0..215), ...`. Shows where a hot tier
+/// (`--hot-codec`) sits in the store.
+fn codec_summary(codecs: impl Iterator<Item = tenfold_store::codec::BlockCodec>) -> String {
+    let mut seen: Vec<(tenfold_store::codec::BlockCodec, usize, usize, usize)> = Vec::new();
+    for (i, c) in codecs.enumerate() {
+        match seen.iter_mut().find(|e| e.0 == c) {
+            Some(e) => {
+                e.1 += 1;
+                e.3 = i;
+            }
+            None => seen.push((c, 1, i, i)),
+        }
+    }
+    let parts: Vec<String> = seen
+        .iter()
+        .map(|(c, n, first, last)| {
+            format!(
+                "{} {n} (blocks {first}..{last})",
+                format!("{c:?}").to_lowercase()
+            )
+        })
+        .collect();
+    if parts.is_empty() {
+        "none".into()
+    } else {
+        parts.join(", ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::codec_summary;
+    use tenfold_store::codec::BlockCodec::{Lz4, Raw, Tfz};
+
+    #[test]
+    fn codec_summary_counts_and_spans() {
+        assert_eq!(
+            codec_summary([Lz4, Raw, Lz4, Tfz, Raw, Tfz].into_iter()),
+            "lz4 2 (blocks 0..2), raw 2 (blocks 1..4), tfz 2 (blocks 3..5)"
+        );
+        assert_eq!(codec_summary(std::iter::empty()), "none");
     }
 }

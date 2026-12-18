@@ -56,28 +56,61 @@ fn unreal_transform_round_trips_through_the_store() {
     assert!(store.index().files.iter().all(|f| f.transform == 0));
 }
 
-/// Write a handful of synthetic texture packages for manual checks, e.g. lazy decode
-/// through the mount (`docs/mount.md`):
+/// Write synthetic texture packages (one to four textures each, up to a few tens of MiB)
+/// for manual checks, e.g. region decode through the mount (`docs/mount.md`):
 /// `TENFOLD_SYNTH_DIR=<empty folder> cargo test --release -p tenfold-store --test unreal
-/// write_synthetic_packages -- --ignored --nocapture`. Prints each file's untouched prefix.
+/// write_synthetic_packages -- --ignored --nocapture`. Packages go to `<dir>/Content`;
+/// `<dir>.regions.tsv` lists each file's size, untouched prefix and texture regions
+/// (`path<TAB>size<TAB>prefix<TAB>start-end,start-end,...`).
 #[test]
 #[ignore = "needs TENFOLD_SYNTH_DIR"]
 fn write_synthetic_packages() {
+    use tenfold_store::unreal::synth::{textures_package, TextureSpec};
+    use tenfold_store::unreal::transform;
     let Ok(dir) = std::env::var("TENFOLD_SYNTH_DIR") else {
         eprintln!("set TENFOLD_SYNTH_DIR to an empty folder");
         return;
     };
-    let dir = std::path::Path::new(&dir).join("Content");
-    fs::create_dir_all(&dir).unwrap();
+    let root = std::path::PathBuf::from(&dir);
+    let content = root.join("Content");
+    fs::create_dir_all(&content).unwrap();
     let kinds = [Bcn::Bc1, Bcn::Bc3, Bcn::Bc4, Bcn::Bc5];
-    for i in 0..8u64 {
-        let kind = kinds[i as usize % kinds.len()];
-        let side = 512 << (i % 3);
-        let pkg = texture_package(kind, side, side, 4, i);
-        let name = format!("T_Synth{i}.uasset");
+    let mut manifest = String::new();
+    for i in 0..12u64 {
+        let count = 1 + (i as usize % 4);
+        let specs: Vec<TextureSpec> = (0..count)
+            .map(|t| {
+                let side = 512u32 << ((i as usize + t) % 4);
+                TextureSpec {
+                    kind: kinds[(i as usize + t) % kinds.len()],
+                    width: side,
+                    height: side,
+                    eof_mips: 3 + t % 2,
+                }
+            })
+            .collect();
+        let pkg = textures_package(&specs, i);
+        let name = format!("Content/T_Multi{i:02}.uasset");
         let head = &pkg[..pkg.len().min(64 << 10)];
-        let prefix = tenfold_store::unreal::transform::untouched_prefix(head, pkg.len());
-        println!("{name}\t{}\tuntouched_prefix={prefix}", pkg.len());
-        fs::write(dir.join(name), pkg).unwrap();
+        let prefix = transform::untouched_prefix(head, pkg.len());
+        let regions = transform::region_table(&pkg);
+        assert!(!regions.is_empty(), "{name}: no regions");
+        let list: Vec<String> = regions
+            .iter()
+            .map(|r| format!("{}-{}", r.range.start, r.range.end))
+            .collect();
+        manifest.push_str(&format!(
+            "{name}\t{}\t{prefix}\t{}\n",
+            pkg.len(),
+            list.join(",")
+        ));
+        println!(
+            "{name}\t{} bytes\t{} textures\t{} regions\tprefix {prefix}",
+            pkg.len(),
+            count,
+            regions.len()
+        );
+        fs::write(root.join(&name), pkg).unwrap();
     }
+    fs::write(format!("{dir}.regions.tsv"), manifest).unwrap();
 }
