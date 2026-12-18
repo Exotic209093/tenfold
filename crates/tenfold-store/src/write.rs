@@ -10,7 +10,7 @@ use rayon::prelude::*;
 
 use crate::codec::{self, BlockCodec, Codec};
 use crate::index::{BlockEntry, ChunkEntry, FileEntry, Index};
-use crate::SourceFile;
+use crate::{SourceFile, Store};
 
 #[derive(Clone, Copy, Debug)]
 pub struct WriteOptions {
@@ -105,25 +105,59 @@ impl Writer {
     /// Add files (paths relative to `root`) in the given order. Unreadable files are
     /// skipped and counted.
     pub fn add_files(&mut self, root: &Path, files: &[SourceFile]) -> Result<()> {
-        let (min, avg, max) = (
+        let bounds = self.chunk_bounds();
+        let sizes: Vec<u64> = files.iter().map(|f| f.size).collect();
+        self.add_batched(&sizes, |k| Ok(prepare(root, &files[k], bounds)))
+    }
+
+    /// Add files of another store (by index into its file list) in the given order,
+    /// without needing the original files. Every file is checked against the BLAKE3
+    /// hash recorded in the source store; a mismatch aborts with an error.
+    pub fn add_from_store(&mut self, src: &Store, files: &[usize]) -> Result<()> {
+        let bounds = self.chunk_bounds();
+        let entries = &src.index().files;
+        let sizes: Vec<u64> = files.iter().map(|&f| entries[f].size).collect();
+        self.add_batched(&sizes, |k| {
+            let entry = &entries[files[k]];
+            let mut data = Vec::new();
+            src.read_file_into(files[k], &mut data)
+                .with_context(|| format!("read {} from source store", entry.path))?;
+            let p = prepare_data(entry.path.clone(), data, bounds);
+            ensure!(
+                p.hash == entry.hash,
+                "{} does not match its hash in the source store",
+                entry.path
+            );
+            Ok(Some(p))
+        })
+    }
+
+    fn chunk_bounds(&self) -> (u32, u32, u32) {
+        (
             (self.opts.chunk_avg / 4).max(64),
             self.opts.chunk_avg,
             self.opts.chunk_avg * 4,
-        );
+        )
+    }
+
+    /// Prepare items `0..sizes.len()` in parallel batches of about `batch_bytes`, then
+    /// add them in order. `None` from `prep` counts as skipped.
+    fn add_batched<F>(&mut self, sizes: &[u64], prep: F) -> Result<()>
+    where
+        F: Fn(usize) -> Result<Option<Prepared>> + Sync,
+    {
         let mut i = 0;
-        while i < files.len() {
+        while i < sizes.len() {
             let mut j = i;
             let mut bytes = 0u64;
-            while j < files.len() && (j == i || bytes + files[j].size <= self.opts.batch_bytes) {
-                bytes += files[j].size;
+            while j < sizes.len() && (j == i || bytes + sizes[j] <= self.opts.batch_bytes) {
+                bytes += sizes[j];
                 j += 1;
             }
-            let prepared: Vec<Option<Prepared>> = files[i..j]
-                .par_iter()
-                .map(|f| prepare(root, f, min, avg, max))
-                .collect();
+            let prepared: Vec<Result<Option<Prepared>>> =
+                (i..j).into_par_iter().map(&prep).collect();
             for p in prepared {
-                match p {
+                match p? {
                     Some(p) => self.add_prepared(p),
                     None => self.report.skipped += 1,
                 }
@@ -268,8 +302,13 @@ pub(crate) fn pack_name(id: u32) -> String {
     format!("{id:05}.pack")
 }
 
-fn prepare(root: &Path, f: &SourceFile, min: u32, avg: u32, max: u32) -> Option<Prepared> {
+fn prepare(root: &Path, f: &SourceFile, bounds: (u32, u32, u32)) -> Option<Prepared> {
     let data = fs::read(root.join(&f.rel)).ok()?;
+    Some(prepare_data(f.rel.clone(), data, bounds))
+}
+
+/// Hash `data` and cut it into content-defined chunks. `bounds` is (min, avg, max).
+fn prepare_data(rel: String, data: Vec<u8>, (min, avg, max): (u32, u32, u32)) -> Prepared {
     let hash = *blake3::hash(&data).as_bytes();
     let chunks = if data.is_empty() {
         Vec::new()
@@ -281,10 +320,10 @@ fn prepare(root: &Path, f: &SourceFile, min: u32, avg: u32, max: u32) -> Option<
             })
             .collect()
     };
-    Some(Prepared {
-        rel: f.rel.clone(),
+    Prepared {
+        rel,
         data,
         hash,
         chunks,
-    })
+    }
 }
