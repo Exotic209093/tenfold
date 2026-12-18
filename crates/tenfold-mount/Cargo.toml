@@ -13,7 +13,7 @@ tenfold-store = { path = "../tenfold-store" }
 
 [target.'cfg(windows)'.dependencies]
 winfsp = { version = "0.13" }
-windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_LibraryLoader"] }
 winfsp-sys = "0.12"
 
 [target.'cfg(windows)'.build-dependencies]

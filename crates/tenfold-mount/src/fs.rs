@@ -847,8 +847,10 @@ impl FileSystemContext for TenfoldFs {
 
 pub fn run() -> Result<()> {
     let args = Args::parse();
-    let _init =
-        winfsp::winfsp_init().context("WinFsp is not installed (winfsp-x64.dll not found)")?;
+    add_winfsp_dll_dir();
+    let _init = winfsp::winfsp_init().context(
+        "WinFsp is not installed (winfsp-x64.dll not found); install it from winfsp.dev",
+    )?;
 
     eprintln!("opening store {}", args.store.display());
     let store = Store::open(&args.store)?;
@@ -962,4 +964,17 @@ fn ctrlc_channel(tx: std::sync::mpsc::Sender<()>) -> Result<()> {
     // touches a process-wide OnceLock.
     unsafe { SetConsoleCtrlHandler(Some(handler), true)? };
     Ok(())
+}
+
+/// Let the loader find an installed WinFsp: `TENFOLD_WINFSP_BIN`, else the default
+/// install folder. A `winfsp-x64.dll` next to the executable still wins.
+fn add_winfsp_dll_dir() {
+    use windows::core::HSTRING;
+    use windows::Win32::System::LibraryLoader::SetDllDirectoryW;
+    let dir = std::env::var("TENFOLD_WINFSP_BIN")
+        .unwrap_or_else(|_| r"C:\Program Files (x86)\WinFsp\bin".to_string());
+    if Path::new(&dir).join("winfsp-x64.dll").exists() {
+        // SAFETY: passes a valid, NUL-terminated wide string that outlives the call.
+        let _ = unsafe { SetDllDirectoryW(&HSTRING::from(dir.as_str())) };
+    }
 }
