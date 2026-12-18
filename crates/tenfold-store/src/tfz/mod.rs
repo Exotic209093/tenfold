@@ -46,7 +46,7 @@ const MIN_HUFFMAN: usize = 256;
 #[derive(Clone, Copy)]
 struct Params {
     hash_bits: u32,
-    /// Hash-chain candidates examined per position.
+    /// Hash-chain candidates, or binary-tree nodes, examined per position.
     depth: u32,
     /// Index every position inside matches (better ratio, slower encode).
     insert_all: bool,
@@ -54,21 +54,36 @@ struct Params {
     lazy: bool,
     /// Step grows with the literal run length: 1 + run >> skip_shift.
     skip_shift: u32,
+    /// Use the binary-tree match finder (levels 5-9) instead of hash chains.
+    bt: bool,
+    /// Match length taken at once, without weighing alternatives.
+    nice: usize,
+    /// Match length at which a tree search stops and splices the new position in.
+    limit: usize,
+    /// Optimal parser: match lengths priced one by one up to this; longer matches are
+    /// priced at their full length only.
+    dense: usize,
 }
 
 impl Params {
     fn for_level(level: u8) -> Self {
+        // Chain finders (levels 1-4) leave `nice` and `dense` unused.
         let (hash_bits, depth, insert_all, lazy, skip_shift) = match level {
             0 | 1 => (15, 1, false, false, 5),
             2 => (16, 4, true, false, 6),
             3 => (16, 16, true, true, 7),
             4 => (17, 64, true, true, 8),
-            5 => (17, 256, true, true, 10),
-            // 6-9 use the optimal parser; depth bounds candidates per position.
-            6 => (17, 32, true, true, 31),
-            7 => (17, 128, true, true, 31),
-            8 => (17, 512, true, true, 31),
-            _ => (17, 1024, true, true, 31),
+            _ => (20, 32, true, true, 31),
+        };
+        // Levels 5-9 use the tree finder; 6-9 the optimal parser, whose `nice` and
+        // `dense` trade speed for ratio, and whose `depth` bounds nodes per position.
+        let (depth, nice, dense) = match level {
+            0..=4 => (depth, 0, 0),
+            5 => (16, 64, 0),
+            6 => (32, 448, 128),
+            7 => (32, 448, usize::MAX),
+            8 => (96, 768, usize::MAX),
+            _ => (192, 1024, usize::MAX),
         };
         Self {
             hash_bits,
@@ -76,6 +91,10 @@ impl Params {
             insert_all,
             lazy,
             skip_shift,
+            bt: level >= 5,
+            nice,
+            limit: TREE_LIMIT,
+            dense,
         }
     }
 }
@@ -128,17 +147,51 @@ fn match_len(s: &[u8], a: usize, b: usize) -> usize {
     len
 }
 
+/// Like `match_len` but compares at most `cap` bytes (`b + cap` must not pass the end).
+#[inline]
+fn match_len_capped(s: &[u8], a: usize, b: usize, cap: usize) -> usize {
+    let mut len = 0;
+    while len + 8 <= cap {
+        let x = read_u64(s, a + len) ^ read_u64(s, b + len);
+        if x != 0 {
+            return len + (x.trailing_zeros() / 8) as usize;
+        }
+        len += 8;
+    }
+    while len < cap && s[a + len] == s[b + len] {
+        len += 1;
+    }
+    len
+}
+
 #[derive(Clone, Copy, Default)]
 struct Found {
     len: usize,
     off: usize,
 }
 
+const NONE: u32 = u32::MAX;
+/// Null link in the binary trees: zero, so the tables come as untouched zero pages.
+/// Position 0 is therefore never indexed (nothing can precede it).
+const TREE_NONE: u32 = 0;
+/// Matches at least this long are indexed only at their tail.
+const LONG_MATCH: usize = 128;
+/// Positions at the end of a long match that are still indexed.
+const LONG_MATCH_TAIL: usize = 64;
+/// Tree searches compare at most this many bytes per node.
+const TREE_LIMIT: usize = 4096;
+
 struct Matcher<'a> {
     src: &'a [u8],
     p: Params,
+    /// Hash chain head, or root of the binary tree for this hash.
     head: Vec<u32>,
+    /// Hash chains: previous position with the same hash.
     prev: Vec<u32>,
+    /// Binary trees: `son[2 * i]` and `son[2 * i + 1]` are the children of position `i`
+    /// (suffixes ordered smaller / larger than `i`'s).
+    son: Vec<u32>,
+    hash_shift: u32,
     /// Next position not yet inserted into the hash structures.
     next_insert: usize,
     /// Positions at or past this are never inserted (a 4-byte read must fit).
@@ -147,27 +200,44 @@ struct Matcher<'a> {
 
 impl<'a> Matcher<'a> {
     fn new(src: &'a [u8], p: Params) -> Self {
+        // A small block gets a small table: clearing 4 MiB per 64 KiB block would dominate.
+        let bits = if p.bt {
+            p.hash_bits
+                .min((usize::BITS - src.len().leading_zeros()).max(10))
+        } else {
+            p.hash_bits
+        };
         Self {
             src,
             p,
-            head: vec![u32::MAX; 1 << p.hash_bits],
-            prev: if p.depth > 1 {
-                vec![u32::MAX; src.len()]
+            head: vec![if p.bt { TREE_NONE } else { NONE }; 1 << bits],
+            prev: if p.depth > 1 && !p.bt {
+                vec![NONE; src.len()]
             } else {
                 Vec::new()
             },
-            next_insert: 0,
+            son: if p.bt {
+                vec![TREE_NONE; 2 * src.len()]
+            } else {
+                Vec::new()
+            },
+            hash_shift: 32 - bits,
+            next_insert: usize::from(p.bt),
             insert_end: src.len().saturating_sub(MIN_MATCH - 1),
         }
     }
 
     #[inline(always)]
     fn hash(&self, i: usize) -> usize {
-        (read_u32(self.src, i).wrapping_mul(0x9E37_79B1) >> (32 - self.p.hash_bits)) as usize
+        (read_u32(self.src, i).wrapping_mul(0x9E37_79B1) >> self.hash_shift) as usize
     }
 
     #[inline]
     fn insert(&mut self, i: usize) {
+        if self.p.bt {
+            self.bt_walk(i, usize::MAX, |_, _| {});
+            return;
+        }
         let h = self.hash(i);
         if self.p.depth > 1 {
             self.prev[i] = self.head[h];
@@ -185,44 +255,102 @@ impl<'a> Matcher<'a> {
         self.next_insert = self.next_insert.max(i + 1);
     }
 
+    /// Index the positions a match of `len` bytes ending at `end` skipped over. Inside a
+    /// long match only the tail is indexed: the matched source offers the same bytes,
+    /// and walking every position of a long run costs a full `nice` compare each.
+    fn insert_after_match(&mut self, end: usize, len: usize) {
+        if self.p.bt && len >= LONG_MATCH {
+            self.next_insert = self.next_insert.max(end.saturating_sub(LONG_MATCH_TAIL));
+        }
+        self.insert_upto(end - 1);
+    }
+
+    /// Insert every position before `i` (tree finder: `i` itself goes in with its search).
+    fn insert_below(&mut self, i: usize) {
+        let end = i.min(self.insert_end);
+        while self.next_insert < end {
+            self.insert(self.next_insert);
+            self.next_insert += 1;
+        }
+        self.next_insert = self.next_insert.max(i);
+    }
+
+    /// Insert `i` into its binary tree while searching it: `hit(len, offset)` is called
+    /// for every node that matches longer than `best` (and than all earlier hits), so
+    /// lengths strictly increase. Lengths are capped at `limit`; the caller extends.
+    /// The search ends at `limit`, after `depth` nodes, or at a null link; in the first
+    /// case `i` takes over the matched node's place, since it is as good and newer.
+    fn bt_walk(&mut self, i: usize, mut best: usize, mut hit: impl FnMut(usize, usize)) {
+        let src = self.src;
+        let limit = self.p.limit.min(src.len() - i);
+        let h = self.hash(i);
+        let mut cand = self.head[h];
+        self.head[h] = i as u32;
+        let (mut lo, mut hi) = (2 * i, 2 * i + 1);
+        let (mut len_lo, mut len_hi) = (0, 0);
+        let mut depth = self.p.depth;
+        loop {
+            if cand == TREE_NONE || depth == 0 {
+                self.son[lo] = TREE_NONE;
+                self.son[hi] = TREE_NONE;
+                return;
+            }
+            depth -= 1;
+            let c = cand as usize;
+            // Everything under this node shares at least the shorter side's prefix.
+            let known = len_lo.min(len_hi);
+            let len = known + match_len_capped(src, c + known, i + known, limit - known);
+            if len > best {
+                best = len;
+                hit(len, i - c);
+            }
+            if len >= limit {
+                self.son[lo] = self.son[2 * c];
+                self.son[hi] = self.son[2 * c + 1];
+                return;
+            }
+            if src[c + len] < src[i + len] {
+                self.son[lo] = cand;
+                lo = 2 * c + 1;
+                len_lo = len;
+                cand = self.son[lo];
+            } else {
+                self.son[hi] = cand;
+                hi = 2 * c;
+                len_hi = len;
+                cand = self.son[hi];
+            }
+        }
+    }
+
     /// Every useful match at `i` (inserting `i` first), in strictly increasing length:
-    /// repeat offsets first, then hash-chain candidates. Needs `depth > 1`.
+    /// repeat offsets first, then tree candidates. Needs the binary-tree finder.
     fn find_all(&mut self, i: usize, reps: &[usize; 3], out: &mut Vec<Found>) {
         out.clear();
         let src = self.src;
-        let mut best = 0;
+        let mut best = MIN_MATCH - 1;
         for &r in reps {
             if r <= i {
                 let l = match_len(src, i - r, i);
-                if l >= MIN_MATCH && l > best {
+                if l > best {
                     out.push(Found { len: l, off: r });
                     best = l;
                 }
             }
         }
-        if i + MIN_MATCH > src.len() {
+        if i == 0 || i >= self.insert_end {
             return;
         }
-        let h = self.hash(i);
-        let mut cand = self.head[h];
-        if self.next_insert <= i {
-            self.insert_upto(i);
-        }
-        let mut depth = self.p.depth;
-        while cand != u32::MAX && depth > 0 {
-            let c = cand as usize;
-            if c >= i {
-                break;
+        self.insert_below(i);
+        let n0 = out.len();
+        self.bt_walk(i, best, |len, off| out.push(Found { len, off }));
+        self.next_insert = i + 1;
+        // The walk stops comparing at `limit`; a match that reached it may run on.
+        if out.len() > n0 {
+            let last = out.last_mut().expect("pushed");
+            if last.len >= self.p.limit {
+                last.len = match_len(src, i - last.off, i);
             }
-            if i + best < src.len() && src[c + best] == src[i + best] {
-                let l = match_len(src, c, i);
-                if l > best && l >= MIN_MATCH {
-                    out.push(Found { len: l, off: i - c });
-                    best = l;
-                }
-            }
-            cand = self.prev[c];
-            depth -= 1;
         }
     }
 
@@ -241,6 +369,26 @@ impl<'a> Matcher<'a> {
         if i + MIN_MATCH > src.len() {
             return best;
         }
+        // A repeat match costs no offset bytes; require a real gain to leave it.
+        let mut bar = if best.len > 0 { best.len + 1 } else { 0 };
+        if self.p.bt {
+            if i == 0 || i >= self.insert_end {
+                return best;
+            }
+            self.insert_below(i);
+            let mut found = None;
+            self.bt_walk(i, bar.max(MIN_MATCH - 1), |len, off| {
+                found = Some(Found { len, off });
+            });
+            self.next_insert = i + 1;
+            if let Some(mut f) = found {
+                if f.len >= self.p.limit {
+                    f.len = match_len(src, i - f.off, i);
+                }
+                best = f;
+            }
+            return best;
+        }
         let h = self.hash(i);
         let mut cand = self.head[h];
         if self.next_insert <= i {
@@ -252,10 +400,8 @@ impl<'a> Matcher<'a> {
                 self.next_insert = i + 1;
             }
         }
-        // A repeat match costs no offset bytes; require a real gain to leave it.
-        let mut bar = if best.len > 0 { best.len + 1 } else { 0 };
         let mut depth = self.p.depth;
-        while cand != u32::MAX && depth > 0 {
+        while cand != NONE && depth > 0 {
             let c = cand as usize;
             if c >= i {
                 break;
@@ -370,16 +516,19 @@ pub fn compress(src: &[u8], level: u8) -> Vec<u8> {
     out
 }
 
-/// Pick the filter that compresses `src` smallest. Fast levels trial a 64 KiB sample
-/// at level 1; high levels trial the whole block at full level.
+/// Pick the filter that compresses `src` smallest, by trial compression of a sample:
+/// 64 KiB at level 1 below level 7, 256 KiB at level 3 from level 7 up.
 fn choose_filter(src: &[u8], level: u8) -> filter::Filter {
     use filter::Filter;
     const SAMPLE: usize = 64 * 1024;
+    const DEEP_SAMPLE: usize = 256 * 1024;
     if src.len() < 4096 {
         return Filter::None;
     }
     let (sample, trial_level) = if level >= 7 {
-        (src, level)
+        let n = DEEP_SAMPLE.min(src.len());
+        let start = ((src.len() - n) / 2) & !15;
+        (&src[start..start + n], 3)
     } else if src.len() <= SAMPLE {
         (src, 1)
     } else {
@@ -404,16 +553,10 @@ fn compress_lz(src: &[u8], level: u8) -> Vec<u8> {
     assert!(src.len() <= MAX_BLOCK, "tfz block larger than 16 MiB");
     let wide = src.len() > 1 << 16;
     let (st, sequences) = if level >= 6 && src.len() >= MIN_MATCH + 8 {
-        // Learn symbol prices from a lazy parse, then parse by price.
-        let (first, _) = parse_lazy(src, Params::for_level(5), wide);
+        // Learn symbol prices from a cheap greedy parse, then parse by price.
+        let (first, _) = parse_lazy(src, Params::for_level(3), wide);
         let prices = optimal::Prices::from_streams(&first);
-        let nice = match level {
-            6 => 64,
-            7 => 128,
-            8 => 256,
-            _ => 512,
-        };
-        optimal::parse(src, Params::for_level(level), nice, &prices, wide)
+        optimal::parse(src, Params::for_level(level), &prices, wide)
     } else {
         parse_lazy(src, Params::for_level(level), wide)
     };
@@ -452,7 +595,7 @@ fn parse_lazy(src: &[u8], p: Params, wide: bool) -> (Streams, u32) {
                 i += 1 + ((i - anchor) >> p.skip_shift);
                 continue;
             }
-            while p.lazy && i + 1 < end {
+            while p.lazy && i + 1 < end && !(p.bt && cur.len >= p.nice) {
                 let next = m.find(i + 1, &reps);
                 if next.len > cur.len + 1 {
                     i += 1;
@@ -466,7 +609,7 @@ fn parse_lazy(src: &[u8], p: Params, wide: bool) -> (Streams, u32) {
             i += cur.len;
             anchor = i;
             if p.insert_all {
-                m.insert_upto(i - 1);
+                m.insert_after_match(i, cur.len);
             } else if i - 2 < m.insert_end {
                 m.insert(i - 2);
                 m.next_insert = m.next_insert.max(i - 1);
@@ -813,7 +956,7 @@ mod tests {
     #[test]
     fn round_trips_all_levels() {
         for data in corpus() {
-            for level in [1, 2, 3, 5, 6, 7, 9] {
+            for level in 1..=9 {
                 let enc = compress(&data, level);
                 let mut out = vec![0u8; data.len()];
                 decompress(&enc, &mut out)

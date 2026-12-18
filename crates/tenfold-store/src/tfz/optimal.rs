@@ -102,7 +102,8 @@ fn rep_kind(reps: &[usize; 3], off: usize) -> u8 {
 
 /// Parse `src` with price-based decisions. `nice` is the match length that is taken
 /// immediately without searching further (it also bounds the window overhang).
-pub(super) fn parse(src: &[u8], p: Params, nice: usize, pr: &Prices, wide: bool) -> (Streams, u32) {
+pub(super) fn parse(src: &[u8], p: Params, pr: &Prices, wide: bool) -> (Streams, u32) {
+    let nice = p.nice;
     let end = src.len() - MIN_MATCH;
     let mut m = Matcher::new(src, p);
     let mut st = Streams::default();
@@ -110,6 +111,15 @@ pub(super) fn parse(src: &[u8], p: Params, nice: usize, pr: &Prices, wide: bool)
     let mut reps = INITIAL_REPS;
     let mut anchor = 0;
     let mut pos = 0;
+
+    // Token + length price for each repeat kind and match length.
+    let stride = nice + 1;
+    let mut len_price = vec![0u32; 4 * stride];
+    for kind in 0..4u8 {
+        for l in MIN_MATCH..=nice {
+            len_price[kind as usize * stride + l] = pr.token_and_length(kind, l);
+        }
+    }
 
     let cap = WINDOW + nice + 1;
     let mut cost = vec![u32::MAX; cap];
@@ -149,8 +159,8 @@ pub(super) fn parse(src: &[u8], p: Params, nice: usize, pr: &Prices, wide: bool)
             for f in &cands {
                 let kind = rep_kind(&r, f.off);
                 let base = c + pr.offset(kind, f.off, wide);
-                for l in from_len..=f.len {
-                    let t = base + pr.token_and_length(kind, l);
+                let mut relax = |l: usize| {
+                    let t = base + len_price[kind as usize * stride + l];
                     let kk = k + l;
                     if t < cost[kk] {
                         cost[kk] = t;
@@ -159,6 +169,15 @@ pub(super) fn parse(src: &[u8], p: Params, nice: usize, pr: &Prices, wide: bool)
                         update_reps(&mut nr, kind, f.off);
                         rstate[kk] = nr;
                     }
+                };
+                // Every length is priced up to `dense`; beyond that only the full length.
+                // The same match, shifted, is found again at the next positions.
+                let dense_end = f.len.min(p.dense);
+                for l in from_len..=dense_end {
+                    relax(l);
+                }
+                if f.len > dense_end.max(from_len - 1) {
+                    relax(f.len);
                 }
                 from_len = f.len + 1;
             }
@@ -185,7 +204,7 @@ pub(super) fn parse(src: &[u8], p: Params, nice: usize, pr: &Prices, wide: bool)
             seqs += 1;
             pos += f.len;
             anchor = pos;
-            m.insert_upto(pos - 1);
+            m.insert_after_match(pos, f.len);
         }
     }
     st.lits.extend_from_slice(&src[anchor..]);
