@@ -27,11 +27,16 @@ type BlockCache = VecDeque<((u64, u32), Vec<u8>)>;
 
 /// Unique blocks fetched per batch inside a part.
 const BATCH_BLOCKS: usize = 32;
-/// Decoded blocks kept per thread. Must be at least 2 * BATCH_BLOCKS so a batch never
-/// evicts a block it is about to copy from.
+/// Decoded bytes per batch (a batch always takes at least one block).
+const BATCH_BYTES: u64 = 16 << 20;
+/// Decoded blocks kept per thread, capped by count and by bytes. The byte cap must
+/// exceed one full batch plus one maximum-size (16 MiB) block, so a batch never evicts
+/// a block it is about to copy from.
 const CACHE_BLOCKS: usize = 2 * BATCH_BLOCKS;
-/// Output bytes per parallel part of one file.
-const PART_BYTES: u64 = 8 << 20;
+const CACHE_BYTES: usize = 48 << 20;
+/// Output bytes per parallel part of one file. Large enough that block-boundary
+/// double decodes stay small with 4-16 MiB blocks.
+const PART_BYTES: u64 = 32 << 20;
 /// Largest single unbuffered read when coalescing neighbouring blocks.
 const MAX_RUN_BYTES: u64 = 8 << 20;
 
@@ -169,14 +174,19 @@ impl Store {
         let mut uniq: Vec<u32> = Vec::with_capacity(BATCH_BLOCKS);
         while i < chunks.len() {
             uniq.clear();
+            let mut batch_bytes = 0u64;
             let mut j = i;
             while j < chunks.len() {
                 let b = self.index.chunks[chunks[j] as usize].block;
                 if !uniq.contains(&b) {
-                    if uniq.len() == BATCH_BLOCKS {
+                    let ulen = u64::from(self.index.blocks[b as usize].ulen);
+                    if uniq.len() == BATCH_BLOCKS
+                        || (!uniq.is_empty() && batch_bytes + ulen > BATCH_BYTES)
+                    {
                         break;
                     }
                     uniq.push(b);
+                    batch_bytes += ulen;
                 }
                 j += 1;
             }
@@ -316,11 +326,16 @@ impl Store {
             let mut cache = cell.borrow_mut();
             for &id in run {
                 let b: &BlockEntry = &self.index.blocks[id as usize];
-                let mut out = if cache.len() >= CACHE_BLOCKS {
-                    cache.pop_back().expect("cache is full").1
-                } else {
-                    Vec::new()
-                };
+                // Evict from the cold end until the new block fits both caps; reuse
+                // the last evicted buffer.
+                let mut held: usize = cache.iter().map(|(_, v)| v.len()).sum();
+                let mut out = Vec::new();
+                while !cache.is_empty()
+                    && (cache.len() >= CACHE_BLOCKS || held + b.ulen as usize > CACHE_BYTES)
+                {
+                    out = cache.pop_back().expect("not empty").1;
+                    held -= out.len();
+                }
                 out.clear();
                 out.resize(b.ulen as usize, 0);
                 let s = (b.offset - base) as usize;
