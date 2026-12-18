@@ -1,0 +1,65 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+      - run: cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check
+
+  # The store has Windows-specific (FILE_FLAG_NO_BUFFERING) and unix (`read_at`) I/O paths,
+  # so lint and test on both.
+  test:
+    name: clippy + test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --locked --release --all-targets -- -D warnings
+      - run: cargo test --locked --release
+
+  # libFuzzer targets in `fuzz/`: build, then a short run of each as a smoke test.
+  # Longer runs: `cargo fuzz run <target>` locally (see CONTRIBUTING.md).
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - run: cargo install cargo-fuzz --locked
+      - run: cargo clippy --manifest-path fuzz/Cargo.toml --lib -- -D warnings
+      - name: Build targets
+        working-directory: fuzz
+        run: cargo fuzz build
+      - name: Run each target for 30 s
+        working-directory: fuzz
+        run: |
+          for t in tfz_decompress tfz_roundtrip huffman_decode filter_undo index_decode codec_decompress; do
+            cargo fuzz run "$t" -- -max_total_time=30 -max_len=70000 -timeout=20
+          done

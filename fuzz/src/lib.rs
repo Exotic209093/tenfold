@@ -1,0 +1,114 @@
+//! Fuzz bodies shared by the libFuzzer targets in `fuzz_targets/` and by the deterministic
+//! in-repo fuzzer (`crates/tenfold-store/tests/fuzz_corrupt.rs`, which includes this file
+//! with `#[path]`). One input format per body, so a libFuzzer artifact replays in the
+//! in-repo fuzzer and the other way round.
+//!
+//! Contract for every body: return normally. Decoders may return an error or wrong bytes;
+//! panics, hangs and unbounded allocation are bugs. The returned `bool` says whether the
+//! input was accepted (decoded without error), which the in-repo fuzzer uses to report
+//! how deep its mutations get.
+
+use tenfold_store::codec::{decompress_into, BlockCodec};
+use tenfold_store::index::Index;
+use tenfold_store::tfz::filter;
+
+/// Largest output a decoder body is asked for.
+pub const MAX_OUT: usize = 1 << 20;
+/// Largest input a round-trip body compresses.
+pub const MAX_ROUNDTRIP_IN: usize = 256 * 1024;
+
+/// `out_len:u32` then a tfz block, decoded into `out_len % (MAX_OUT + 1)` bytes.
+pub fn tfz_decompress(data: &[u8]) -> bool {
+    let Some((head, src)) = data.split_first_chunk::<4>() else {
+        return false;
+    };
+    let out_len = u32::from_le_bytes(*head) as usize % (MAX_OUT + 1);
+    let mut dst = vec![0u8; out_len];
+    tenfold_store::tfz::decompress(src, &mut dst).is_ok()
+}
+
+/// `level:u8` then bytes: compress at `level % 9 + 1`, decompress, compare.
+pub fn tfz_roundtrip(data: &[u8]) -> bool {
+    let Some((&level, input)) = data.split_first() else {
+        return false;
+    };
+    let level = level % 9 + 1;
+    let input = &input[..input.len().min(MAX_ROUNDTRIP_IN)];
+    let enc = tenfold_store::tfz::compress(input, level);
+    let mut out = vec![0u8; input.len()];
+    tenfold_store::tfz::decompress(&enc, &mut out).expect("own output must decode");
+    assert_eq!(out, input, "level {level}");
+    true
+}
+
+/// `count:u32` then a Huffman section payload (`lens[128] len0..2:u32 streams`).
+///
+/// The `huffman` module is private to `tenfold-store`, so the payload is framed as the
+/// literal section of an otherwise empty tfz block and decoded through `tfz::decompress`.
+/// With no tokens the block is valid exactly when the Huffman section decodes to `count`
+/// literals, so acceptance means the payload was a well-formed Huffman section.
+pub fn huffman_decode(data: &[u8]) -> bool {
+    let Some((head, payload)) = data.split_first_chunk::<4>() else {
+        return false;
+    };
+    let count = u32::from_le_bytes(*head) as usize % (MAX_OUT + 1);
+
+    // filter None, version 3, flags 0, sequences 0, then six sections.
+    let mut block = vec![0u8, 3, 0, 0, 0, 0, 0];
+    block.push(1); // literals: Huffman
+    block.extend_from_slice(&(count as u32).to_le_bytes());
+    block.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    block.extend_from_slice(payload);
+    for _ in 0..5 {
+        block.extend_from_slice(&[0; 9]); // empty raw section
+    }
+    let mut dst = vec![0u8; count];
+    tenfold_store::tfz::decompress(&block, &mut dst).is_ok()
+}
+
+/// `filter:u8` then bytes: `undo` accepts any bytes, `apply` then `undo` is the identity
+/// and a wrong output length is an error.
+pub fn filter_undo(data: &[u8]) -> bool {
+    let Some((&sel, bytes)) = data.split_first() else {
+        return false;
+    };
+    let f = filter::ALL[sel as usize % filter::ALL.len()];
+
+    let mut out = vec![0u8; bytes.len()];
+    filter::undo(f, bytes, &mut out).expect("same length");
+
+    let enc = filter::apply(f, bytes);
+    assert_eq!(enc.len(), bytes.len());
+    let mut back = vec![0u8; bytes.len()];
+    filter::undo(f, &enc, &mut back).expect("same length");
+    assert_eq!(back, bytes, "{f:?}");
+
+    let mut wrong = vec![0u8; bytes.len() + 1];
+    assert!(filter::undo(f, bytes, &mut wrong).is_err());
+    true
+}
+
+/// `Index::decode` returns an error, or an index that re-encodes and re-decodes equal.
+pub fn index_decode(data: &[u8]) -> bool {
+    let Ok(index) = Index::decode(data) else {
+        return false;
+    };
+    let mut buf = Vec::new();
+    index.encode(&mut buf).expect("encode to a Vec");
+    assert_eq!(Index::decode(&buf).expect("re-decode"), index);
+    true
+}
+
+/// `tag:u8 out_len:u32` then bytes: any block codec (raw, lz4, zstd, tfz) against
+/// arbitrary input and output length.
+pub fn codec_decompress(data: &[u8]) -> bool {
+    let Some((head, src)) = data.split_first_chunk::<5>() else {
+        return false;
+    };
+    let Ok(tag) = BlockCodec::from_u8(head[0] % 5) else {
+        return false;
+    };
+    let out_len = u32::from_le_bytes([head[1], head[2], head[3], head[4]]) as usize % (MAX_OUT + 1);
+    let mut dst = vec![0u8; out_len];
+    decompress_into(tag, src, &mut dst).is_ok()
+}

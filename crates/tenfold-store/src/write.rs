@@ -10,6 +10,7 @@ use rayon::prelude::*;
 
 use crate::codec::{self, BlockCodec, Codec};
 use crate::index::{BlockEntry, ChunkEntry, FileEntry, Index};
+use crate::read::MAX_BLOCK_ULEN;
 use crate::SourceFile;
 
 #[derive(Clone, Copy, Debug)]
@@ -86,6 +87,14 @@ impl Writer {
         }
         ensure!(opts.chunk_avg >= 256, "chunk size too small");
         ensure!(opts.block_size >= 4096, "block size too small");
+        // `Store::open` rejects blocks over MAX_BLOCK_ULEN, so never write one. A chunk is
+        // at most 4x the average, and a lone chunk can exceed `block_size`.
+        let limit = MAX_BLOCK_ULEN as usize;
+        ensure!(opts.block_size <= limit, "block size over 16 MiB");
+        ensure!(
+            opts.chunk_avg as usize <= limit / 4,
+            "chunk size over 4 MiB"
+        );
         fs::create_dir_all(dir.join("packs"))?;
         Ok(Self {
             dir: dir.to_path_buf(),

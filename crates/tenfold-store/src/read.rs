@@ -37,6 +37,8 @@ const CACHE_BYTES: usize = 48 << 20;
 /// Output bytes per parallel part of one file. Large enough that block-boundary
 /// double decodes stay small with 4-16 MiB blocks.
 const PART_BYTES: u64 = 32 << 20;
+/// Largest decoded block `Store::open` accepts (the writer enforces the same limit).
+pub(crate) const MAX_BLOCK_ULEN: u32 = 16 << 20;
 /// Largest single unbuffered read when coalescing neighbouring blocks.
 const MAX_RUN_BYTES: u64 = 8 << 20;
 
@@ -87,7 +89,9 @@ impl Store {
         let buf = fs::read(dir.join("index.bin"))
             .with_context(|| format!("read index in {}", dir.display()))?;
         let index = Index::decode(&buf)?;
-        let mut packs = Vec::with_capacity(index.packs as usize);
+        // No `with_capacity`: the pack count is untrusted and each missing pack file
+        // ends the loop with an error long before a huge count could matter.
+        let mut packs = Vec::new();
         for p in 0..index.packs {
             let path = dir.join("packs").join(pack_name(p));
             let file = File::open(&path).with_context(|| format!("open {}", path.display()))?;
@@ -130,10 +134,18 @@ impl Store {
 
     /// Read a whole file into `out` (resized to the file length) using `mode`.
     pub fn read_file_with(&self, file: usize, out: &mut Vec<u8>, mode: ReadMode) -> Result<()> {
-        let f = &self.index.files[file];
-        let size = f.size as usize;
+        let f = self
+            .index
+            .files
+            .get(file)
+            .context("no such file in store")?;
+        let size = usize::try_from(f.size).context("file larger than the address space")?;
         // Only zero-fill on growth: buffers are reused across files.
         if out.len() < size {
+            // The size is the sum of chunk lengths from the index: deduplication lets a
+            // small store describe a file far larger than memory. Fail instead of abort.
+            out.try_reserve_exact(size - out.len())
+                .with_context(|| format!("cannot allocate {size} bytes for {}", f.path))?;
             out.resize(size, 0);
         } else {
             out.truncate(size);
@@ -487,9 +499,18 @@ fn validate(index: &Index, packs: &[Mmap]) -> Result<()> {
         let pack = packs
             .get(b.pack as usize)
             .with_context(|| format!("block {i} names missing pack {}", b.pack))?;
+        // checked_add: a corrupt offset near u64::MAX must not wrap past this check.
         ensure!(
-            b.offset + b.clen as u64 <= pack.len() as u64,
+            b.offset
+                .checked_add(u64::from(b.clen))
+                .is_some_and(|end| end <= pack.len() as u64),
             "block {i} extends past the end of its pack"
+        );
+        // The decoded size comes from the index and sizes a buffer, so bound it.
+        ensure!(
+            b.ulen <= MAX_BLOCK_ULEN,
+            "block {i} claims {} decoded bytes, over the {MAX_BLOCK_ULEN} limit",
+            b.ulen
         );
         if b.codec == BlockCodec::Raw {
             ensure!(b.clen == b.ulen, "raw block {i} has mismatched lengths");
