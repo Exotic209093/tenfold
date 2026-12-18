@@ -10,6 +10,13 @@ up to hardware limits. All Rust. Public, MIT. Never commit private measurement d
   parallel compress, packs; hot pass `add_hot_files`/`add_hot_from_store` stores the chunks
   a range trace reads first, in trace order, before `add_files`), `read.rs` (mmap packs, per-thread block LRU, validation),
   `index.rs` (binary index format), `codec.rs` (lz4/zstd, raw fallback).
+- `crates/tenfold-store/src/unreal/` – UE4 packages (`docs/unreal-format.md`): `package.rs`
+  (summary/tables, `parse_head` from a file's first bytes), `texture.rs` (mip locations),
+  `transform.rs` (`--unreal` BCn plane transform; per-mip `Region` table: `region_table`
+  for apply/undo, `region_table_from`/`region_table_head` from header + texture exports
+  only, equal when Ok; `read_extent` = what a range of a transformed file needs, shared by
+  the ingest hot pass and the mount hot list), `synth.rs` (`textures_package`: test
+  packages with several textures).
 - `crates/tenfold-store/src/tfz/` – own codec: `mod.rs` (LZ parse, stream format, decoder),
   `huffman.rs` (11-bit canonical Huffman, 6 interleaved streams, split length/symbol tables), `filter.rs` (reversible pre-filters,
   chosen per block by `choose_filter`; `Spec` = filter id + parameters at the block start),
@@ -56,8 +63,10 @@ up to hardware limits. All Rust. Public, MIT. Never commit private measurement d
   Windows). Cold/warm protocol: `docs/measuring.md`.
 - `crates/tenfold-mount/` – WinFsp mount (see `docs/mount.md`). Library, testable without
   the driver: `blocks.rs` (shared decoded-block cache, background workers, prewarm,
-  load-order read-ahead, unmount counters; lock order `inflight` then `cache`), `hot.rs`
-  (trace to ordered hot block list), `trace.rs` (`--trace`: 64 KiB pages, each logged once).
+  load-order read-ahead, unmount counters; lock order `inflight` then `cache`; transformed
+  files read per texture region: cached region tables, byte-capped region LRU of once-cells,
+  whole-file fallback without a table), `hot.rs` (trace to ordered hot block list),
+  `trace.rs` (`--trace`: 64 KiB pages, each logged once).
   `fs.rs` is the WinFsp glue and has no tests: check it with the smoke test in `docs/mount.md`.
 - `crates/tenfold-probe/` – read-only compressibility survey; `--every N` samples.
 - Corrupt-input hardening: `fuzz/` (libFuzzer targets; bodies in `fuzz/src/lib.rs`, shared

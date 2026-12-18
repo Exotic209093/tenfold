@@ -55,8 +55,9 @@ struct Args {
     /// Shared decoded-block cache size in MiB.
     #[arg(long, default_value_t = 2048)]
     cache_mib: usize,
-    /// Cache of whole decoded files stored with the Unreal texture transform, in MiB.
-    /// Only reads past a package's header and exports need them.
+    /// Cache of decoded texture mips of files stored with the Unreal texture transform,
+    /// in MiB (a read decodes only the mips it overlaps). Also the cap of the whole
+    /// decoded files kept for packages whose region table cannot be built.
     #[arg(long, default_value_t = 1024)]
     file_cache_mib: usize,
     /// Print each block decode and prewarm progress (debugging).
@@ -223,8 +224,8 @@ pub enum Ctx {
         id: usize,
         /// Start offset of each chunk of a store file, plus the file size at the end.
         starts: Option<Arc<Vec<u64>>>,
-        /// The file is stored with a whole-file transform (the Unreal texture
-        /// transform): reads past its untouched prefix need the whole decoded file.
+        /// The file is stored with the Unreal texture transform: reads that overlap a
+        /// texture region need that region decoded (see `Blocks::read_transformed`).
         transformed: bool,
         dir: DirBuffer,
     },
@@ -350,8 +351,9 @@ impl TenfoldFs {
         Ok(written as u32)
     }
 
-    /// Read store file `file`: straight from its blocks, or for a transformed file past
-    /// its untouched prefix, from the whole decoded file.
+    /// Read store file `file`: straight from its blocks; for a transformed file, with
+    /// only the texture regions the read overlaps decoded, or, when its region table
+    /// cannot be built, past its untouched prefix from the whole decoded file.
     fn read_file(
         &self,
         file: usize,
@@ -360,9 +362,26 @@ impl TenfoldFs {
         buffer: &mut [u8],
         offset: u64,
     ) -> winfsp::Result<u32> {
-        let size = self.blocks.store().index().files[file].size;
-        let end = offset.saturating_add(buffer.len() as u64).min(size);
-        if !transformed || end <= self.blocks.untouched_prefix(file, Origin::Foreground) {
+        if !transformed {
+            return self.read_store(file, starts, buffer, offset);
+        }
+        let f = &self.blocks.store().index().files[file];
+        if offset >= f.size {
+            return Err(STATUS_END_OF_FILE.into());
+        }
+        match self
+            .blocks
+            .read_transformed(file, starts, buffer, offset, Origin::Foreground)
+        {
+            Ok(Some((written, next))) => {
+                self.read_ahead(f, next);
+                return Ok(written as u32);
+            }
+            Ok(None) => {}
+            Err(_) => return Err(STATUS_INVALID_PARAMETER.into()),
+        }
+        let end = offset.saturating_add(buffer.len() as u64).min(f.size);
+        if end <= self.blocks.untouched_prefix(file, Origin::Foreground) {
             return self.read_store(file, starts, buffer, offset);
         }
         let data = self.whole_file(file)?;
@@ -912,12 +931,10 @@ pub fn run() -> Result<()> {
     let logical = store.index().logical_bytes();
     let stored = store.stored_bytes();
     let cache_bytes = args.cache_mib << 20;
-    let blocks = Arc::new(Blocks::new(
-        store,
-        cache_bytes,
-        args.readahead_blocks,
-        args.verbose,
-    ));
+    let blocks = Arc::new(
+        Blocks::new(store, cache_bytes, args.readahead_blocks, args.verbose)
+            .with_region_cache(args.file_cache_mib << 20),
+    );
     let bg_threads = args.bg_threads.unwrap_or_else(default_bg_threads).max(1);
     blocks.spawn_workers(bg_threads)?;
     if let Some(path) = &args.prewarm {
