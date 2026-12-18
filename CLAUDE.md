@@ -69,7 +69,8 @@ up to hardware limits. All Rust. Public, MIT. Never commit private measurement d
   `trace.rs` (`--trace`: 64 KiB pages, each logged once),
   `oscache.rs` (`--kernel-cache` decision: WinFsp caches only with FileInfoTimeout = u32::MAX,
   off with `--trace`; `--writable` opens set WinFsp `DisableCache` via `uncached_open` in
-  `fs.rs`; `--prewarm-os` read plan and runner).
+  `fs.rs`; `--prewarm-os` read plan and runner (one thread, trace order); `--open-ahead`:
+  `open_list` + `open_ahead` on `run_parallel` threads; `Settle`, the settled line).
   `fs.rs` is the WinFsp glue and has no tests: check it with the smoke test in `docs/mount.md`.
   Building it needs the MSVC toolchain and `LIBCLANG_PATH` (winfsp-sys runs bindgen).
 - `crates/tenfold-probe/` – read-only compressibility survey; `--every N` samples.
