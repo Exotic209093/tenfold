@@ -23,6 +23,7 @@ pub mod progress;
 pub mod read;
 pub mod reader;
 pub mod repack;
+pub mod slim;
 pub mod study;
 pub mod tfz;
 pub mod unreal;

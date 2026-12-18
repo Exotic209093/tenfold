@@ -9,7 +9,11 @@ up to hardware limits. All Rust. Public, MIT. Never commit private measurement d
 - `crates/tenfold-store/` – engine lib: `write.rs` (FastCDC + BLAKE3 dedup, 256 KiB blocks,
   parallel compress, packs; hot pass `add_hot_files`/`add_hot_from_store` stores the chunks
   a range trace reads first, in trace order, before `add_files`), `read.rs` (mmap packs, per-thread block LRU, validation),
-  `index.rs` (binary index format), `codec.rs` (lz4/zstd, raw fallback).
+  `index.rs` (binary index format; versions 1-4 plus slim version 5: no chunk hashes or
+  mtimes, column deltas + zstd, `decode_slim_body` bounds every count; chunk hashes live
+  in `Index::chunk_hashes`, empty when `slim`), `slim.rs` (`make_slim`: in-place
+  conversion through `commit_index`, CLI `tenfold slim`; `ingest`/`repack --slim-index`;
+  `update` refuses slim, `gc` keeps it), `codec.rs` (lz4/zstd, raw fallback).
 - `crates/tenfold-store/src/unreal/` – UE4 packages (`docs/unreal-format.md`): `package.rs`
   (summary/tables, `parse_head` from a file's first bytes), `texture.rs` (mip locations),
   `transform.rs` (`--unreal` BCn plane transform; per-mip `Region` table: `region_table`
@@ -61,7 +65,8 @@ up to hardware limits. All Rust. Public, MIT. Never commit private measurement d
   `scan_excluding` in `lib.rs`. `read.rs` also has `read_file_parts` (32 MiB parts, whole-file
   BLAKE3 checked) and resumable `restore_with` (temp files in `.tenfold-restore/`, renamed).
 - `crates/tenfold-share/` – sharing a store (`docs/sharing.md`): `manifest.rs`
-  (`manifest.json`: build/write, hostile `Manifest::parse`, `check_store` for synced folders),
+  (`manifest.json`: build/write, hostile `Manifest::parse`, `check_store` for synced folders,
+  `refresh_index_entry` re-hashes only `index.bin` after `tenfold slim`),
   `fetch.rs` (ureq + rustls, `.part` + Range resume, stall timeout, backoff, redirect policy),
   `serve.rs` (std-only HTTP/1.1 server for one store: token prefix, exact route table from the
   manifest, single ranges + ETag/If-Range, caps and timeouts; `ServeEvents` for transfer logs).

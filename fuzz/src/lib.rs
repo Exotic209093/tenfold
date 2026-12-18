@@ -151,6 +151,21 @@ pub fn index_decode(data: &[u8]) -> bool {
     true
 }
 
+/// The uncompressed body of a slim (version 5) index: `decode_slim_body` returns an
+/// error, or an index whose body re-encodes and re-decodes equal.
+pub fn index_slim_body(data: &[u8]) -> bool {
+    let Ok(index) = tenfold_store::index::decode_slim_body(data) else {
+        return false;
+    };
+    assert!(index.slim);
+    let body = index.slim_body();
+    assert_eq!(
+        tenfold_store::index::decode_slim_body(&body).expect("re-decode"),
+        index
+    );
+    true
+}
+
 /// `tag:u8 out_len:u32` then bytes: any block codec (raw, lz4, zstd, tfz) against
 /// arbitrary input and output length.
 pub fn codec_decompress(data: &[u8]) -> bool {

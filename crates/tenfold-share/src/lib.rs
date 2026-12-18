@@ -14,6 +14,6 @@ pub mod serve;
 
 pub use fetch::{fetch, FetchOptions, FetchReport};
 pub use manifest::{
-    build_manifest, check_store, read_manifest, write_manifest, CheckReport, Manifest,
-    ManifestEntry, Problem,
+    build_manifest, check_store, read_manifest, refresh_index_entry, write_manifest, CheckReport,
+    Manifest, ManifestEntry, Problem,
 };
