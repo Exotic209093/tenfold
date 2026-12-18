@@ -123,6 +123,21 @@ impl Store {
         self.packs.iter().map(|m| m.len() as u64).sum()
     }
 
+    /// Decode one whole block into `out` (resized to its length) through the map.
+    /// For callers with their own cache, such as the mount.
+    pub fn decode_block(&self, block: u32, out: &mut Vec<u8>) -> Result<()> {
+        let b = self
+            .index
+            .blocks
+            .get(block as usize)
+            .with_context(|| format!("no block {block}"))?;
+        out.clear();
+        out.resize(b.ulen as usize, 0);
+        let start = b.offset as usize;
+        let src = &self.packs[b.pack as usize][start..start + b.clen as usize];
+        codec::decompress_into(b.codec, src, out)
+    }
+
     /// Read a whole file into `out` (resized to the file length) through the memory map.
     pub fn read_file_into(&self, file: usize, out: &mut Vec<u8>) -> Result<()> {
         self.read_file_with(file, out, ReadMode::Mapped)
