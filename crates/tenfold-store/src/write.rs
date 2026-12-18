@@ -112,6 +112,8 @@ pub struct Writer {
     /// An add failed or was cancelled: the index would be incomplete, so `finish`
     /// refuses. `Some(true)` when it was a cancellation.
     poisoned: Option<bool>,
+    /// Write the index in slim form (see [`Writer::with_slim_index`]).
+    slim_index: bool,
 }
 
 impl Writer {
@@ -153,6 +155,14 @@ impl Writer {
         Ok(self)
     }
 
+    /// Write the index in slim form (format 5, see [`Index::make_slim`]): much smaller
+    /// and without chunk hashes, for a store that will only be read or shared. Such a
+    /// store cannot be updated (`update` refuses it); repack it to get the hashes back.
+    pub fn with_slim_index(mut self, on: bool) -> Self {
+        self.slim_index = on;
+        self
+    }
+
     /// Create a new store in `dir`, which must be missing or empty.
     pub fn create(dir: &Path, opts: WriteOptions) -> Result<Self> {
         if dir.exists() {
@@ -177,6 +187,7 @@ impl Writer {
         mut index: Index,
     ) -> Result<(Self, Vec<FileEntry>)> {
         check_options(&opts)?;
+        index.require_chunk_hashes("update")?;
         ensure!(
             index.dicts.is_empty(),
             "update does not support stores with dictionaries yet"
@@ -187,10 +198,10 @@ impl Writer {
 
     fn with_index(dir: &Path, opts: WriteOptions, index: Index) -> Self {
         let known = index
-            .chunks
+            .chunk_hashes
             .iter()
             .enumerate()
-            .map(|(id, c)| (c.hash, id as u32))
+            .map(|(id, &hash)| (hash, id as u32))
             .collect();
         Self {
             dir: dir.to_path_buf(),
@@ -210,6 +221,7 @@ impl Writer {
             hot_tier: None,
             progress: None,
             poisoned: None,
+            slim_index: false,
         }
     }
 
@@ -649,8 +661,8 @@ impl Writer {
             self.seal_block();
         }
         let id = self.index.chunks.len() as u32;
+        self.index.chunk_hashes.push(hash);
         self.index.chunks.push(ChunkEntry {
-            hash,
             block: self.open_block,
             offset: self.cur_block.len() as u32,
             len: len as u32,
@@ -786,6 +798,9 @@ impl Writer {
             pack.get_ref().sync_all()?;
         }
         let dict_bytes = self.write_dicts()?;
+        if self.slim_index {
+            self.index.make_slim();
+        }
         let index_bytes = commit_index(&self.dir, &self.index)?;
         self.report.pack_bytes = self.pack_bytes;
         self.report.index_bytes = index_bytes;

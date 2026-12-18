@@ -2,9 +2,9 @@
 
 mod corpus;
 mod gauge;
-mod keep_awake;
 mod progress_line;
 mod replay;
+mod study;
 mod unreal_probe;
 
 use std::fs::{self, File};
@@ -15,12 +15,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use keep_awake::KeepAwake;
 use progress_line::ProgressLine;
 use rayon::prelude::*;
 use serde::Serialize;
+use tenfold_share::keep_awake::KeepAwake;
 use tenfold_share::serve::{random_token, ServeEvents, ServeOptions, ServeStats, Server, Transfer};
-use tenfold_share::{check_store, fetch, write_manifest, FetchOptions};
+use tenfold_share::{check_store, fetch, refresh_index_entry, write_manifest, FetchOptions};
 use tenfold_store::dedup::{dedup_report, DedupReport};
 use tenfold_store::dict::{train_set, DictSet, TrainConfig, TrainParams};
 use tenfold_store::gc::{gc, GcOptions};
@@ -63,6 +63,10 @@ enum Cmd {
         hot: HotArgs,
         #[command(flatten)]
         exclude: ExcludeArgs,
+        /// Write the index in slim form (no chunk hashes, compressed): much smaller, for
+        /// a store that will only be read or shared. `update` refuses it.
+        #[arg(long)]
+        slim_index: bool,
     },
     /// Bring a store up to date with a changed source folder (for example a patched
     /// game): only new or changed data is read, chunked and stored.
@@ -111,6 +115,21 @@ enum Cmd {
         /// Transform for --unreal (see `ingest --unreal-transform`).
         #[arg(long, value_enum, default_value_t = UnrealArg::Auto)]
         unreal_transform: UnrealArg,
+        /// Write the new store's index in slim form (no chunk hashes, compressed): much
+        /// smaller, for a store that will only be read or shared. `update` refuses it.
+        #[arg(long)]
+        slim_index: bool,
+    },
+    /// Rewrite a store's index in slim form, in place, without touching the packs: no
+    /// chunk hashes or mtimes, compressed. Reads, restore, verify, the mount, fetch and
+    /// gc work as before; `update` refuses the store afterwards. The old index is kept
+    /// as index.prev until the new one has been read back. Refreshes manifest.json's
+    /// index.bin entry when there is one.
+    Slim {
+        store: PathBuf,
+        /// Also decode every file and check it against its BLAKE3.
+        #[arg(long)]
+        verify: bool,
     },
     /// Turn a Process Monitor CSV export into an order file for `ingest --order-file`.
     Trace {
@@ -381,6 +400,11 @@ enum Cmd {
         #[arg(long)]
         json: Option<PathBuf>,
     },
+    /// Is there dedup or similarity left to take? Ingest a working set of a store's
+    /// near-duplicate files plus an ordinary slice at several chunk sizes, and measure a
+    /// long-window bound on near-duplicate pairs; or (--whole) count unique bytes per
+    /// chunk size over a whole folder. Reads the source in place. See docs/dedup.md.
+    DedupStudy(study::StudyArgs),
     /// Empty the Windows file cache and standby list so the next reads come from
     /// disk (needs an elevated terminal). See docs/measuring.md.
     DropCache,
@@ -589,6 +613,7 @@ fn main() -> Result<()> {
             order_file,
             hot,
             exclude,
+            slim_index,
         } => {
             let scanned = scan_excluding(&src, opts.order(), &exclude.parse()?)?;
             let (mut files, skipped) = (scanned.files, scanned.skipped);
@@ -622,6 +647,7 @@ fn main() -> Result<()> {
             let line = Arc::new(ProgressLine::new());
             let mut w = Writer::create(&store, opts.options())?
                 .with_unreal(opts.unreal())
+                .with_slim_index(slim_index)
                 .with_progress(line.clone());
             if let Some(dicts) = dicts {
                 w = w.with_dicts(dicts);
@@ -708,6 +734,7 @@ fn main() -> Result<()> {
             exclude,
             unreal,
             unreal_transform,
+            slim_index,
         } => {
             let unreal = unreal_transform.choice(unreal, codec);
             let exclude = exclude.parse()?;
@@ -738,6 +765,7 @@ fn main() -> Result<()> {
                     exclude: exclude.clone(),
                     progress: Some(line.clone()),
                     unreal,
+                    slim_index,
                 },
             );
             line.done();
@@ -761,6 +789,31 @@ fn main() -> Result<()> {
             );
             if !trace.is_empty() {
                 print_hot(&r);
+            }
+        }
+        Cmd::Slim { store, verify } => {
+            let r = tenfold_store::slim::make_slim(&store, verify)?;
+            if r.already_slim {
+                println!("index is slim already ({})", gb(r.bytes_before));
+                return Ok(());
+            }
+            println!(
+                "index {} -> {} ({:.1}x smaller) in {:.1}s{}",
+                gb(r.bytes_before),
+                gb(r.bytes_after),
+                r.bytes_before as f64 / r.bytes_after.max(1) as f64,
+                r.seconds,
+                if verify {
+                    format!("; {} files verified", r.files_verified)
+                } else {
+                    String::new()
+                }
+            );
+            let line = ProgressLine::new();
+            let refreshed = refresh_index_entry(&store, &line);
+            line.done();
+            if refreshed? {
+                println!("manifest.json: index.bin entry updated");
             }
         }
         Cmd::Trace {
@@ -976,6 +1029,16 @@ fn main() -> Result<()> {
                 );
             }
             println!("packs   {}", idx.packs);
+            let index_bytes = fs::metadata(store.join("index.bin")).map_or(0, |m| m.len());
+            println!(
+                "index   {}{}",
+                gb(index_bytes),
+                if idx.slim {
+                    " (slim: no chunk hashes; update refuses this store)"
+                } else {
+                    ""
+                }
+            );
             println!(
                 "size    {} -> {} ({:.2}x)",
                 gb(idx.logical_bytes()),
@@ -1147,6 +1210,7 @@ fn main() -> Result<()> {
                 eprintln!("wrote {}", path.display());
             }
         }
+        Cmd::DedupStudy(a) => study::run(&a)?,
         Cmd::DropCache => replay::drop_cache::run()?,
     }
     Ok(())

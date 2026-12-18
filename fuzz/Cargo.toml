@@ -49,6 +49,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "index_slim_body"
+path = "fuzz_targets/index_slim_body.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "codec_decompress"
 path = "fuzz_targets/codec_decompress.rs"
 test = false

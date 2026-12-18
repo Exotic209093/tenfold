@@ -1,0 +1,766 @@
+//! What each screen does, as plain functions over the library, run on a worker thread
+//! by [`crate::job`]. Every long call takes the job's [`Reporter`] for progress and
+//! cancel. Nothing here touches the UI, so the end-to-end test drives these same
+//! functions.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use tenfold_share::manifest::MANIFEST_NAME;
+use tenfold_share::serve::{random_token, ServeEvents, ServeOptions, ServeStats, Server, Transfer};
+use tenfold_share::{
+    check_store, fetch, fetch_manifest, read_manifest, write_manifest, CheckReport, FetchOptions,
+    FetchReport, Manifest,
+};
+use tenfold_store::repack::{repack_opts, verify_store_with, RepackOptions, RepackReport};
+use tenfold_store::unreal::transform::{Choice, ID_MODEL};
+use tenfold_store::{
+    scan, scan_excluding, Exclude, IngestReport, Order, Reporter, RestoreOptions, RestoreReport,
+    Store, Writer,
+};
+
+use crate::errors::NotAStore;
+use crate::presets::Preset;
+use crate::space::{self, Need};
+use crate::tunnel::{self, Tunnel};
+
+// ---------------------------------------------------------------------------- Pack
+
+/// A game folder, as the Pack screen needs it.
+#[derive(Clone, Debug, Default)]
+pub struct SourceInfo {
+    /// Every file (relative path, size), in path order.
+    pub files: Vec<(String, u64)>,
+    pub bytes: u64,
+    /// Unreal Engine packages (`.uasset` / `.umap`) are present.
+    pub unreal: bool,
+    /// Entries that could not be read.
+    pub skipped: u64,
+}
+
+/// Whether `path` is an Unreal Engine package.
+pub fn is_unreal_package(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".uasset") || lower.ends_with(".umap")
+}
+
+/// List a game folder.
+pub fn scan_source(src: &Path) -> Result<SourceInfo> {
+    let (files, skipped) =
+        scan(src, Order::Path).with_context(|| format!("read the folder {}", src.display()))?;
+    let unreal = files.iter().any(|f| is_unreal_package(&f.rel));
+    let bytes = files.iter().fold(0u64, |a, f| a.saturating_add(f.size));
+    Ok(SourceInfo {
+        files: files.into_iter().map(|f| (f.rel, f.size)).collect(),
+        bytes,
+        unreal,
+        skipped,
+    })
+}
+
+#[derive(Clone, Debug)]
+pub struct PackPlan {
+    pub src: PathBuf,
+    pub store: PathBuf,
+    pub preset: Preset,
+    pub exclude: Vec<String>,
+    pub unreal: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Packed {
+    pub ingest: IngestReport,
+    pub excluded_files: u64,
+    pub excluded_bytes: u64,
+    /// Files and bytes of the store, as listed in its new manifest.
+    pub store_files: u64,
+    pub store_bytes: u64,
+}
+
+/// A folder the store may be written into: missing, or empty.
+pub fn check_new_store_dir(store: &Path) -> Result<()> {
+    if store.exists() {
+        let empty = fs::read_dir(store)
+            .with_context(|| format!("read {}", store.display()))?
+            .next()
+            .is_none();
+        if !empty {
+            bail!(
+                "the folder {} already has files in it: choose a new or empty folder for the store",
+                store.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Pack `plan.src` into a new store at `plan.store`, then write its manifest. On failure
+/// or cancel, what was written is removed again (the folder was missing or empty).
+pub fn pack(plan: &PackPlan, progress: Arc<dyn Reporter>) -> Result<Packed> {
+    check_new_store_dir(&plan.store)?;
+    let existed = plan.store.exists();
+    let result = (|| {
+        let exclude = Exclude::new(&plan.exclude)?;
+        let scan = scan_excluding(&plan.src, Order::Extension, &exclude)
+            .with_context(|| format!("read the folder {}", plan.src.display()))?;
+        if scan.files.is_empty() {
+            bail!("there are no files to pack in {}", plan.src.display());
+        }
+        let mut w = Writer::create(&plan.store, plan.preset.write_options())?
+            .with_unreal_transform(plan.unreal)
+            .with_progress(progress.clone());
+        w.add_files(&plan.src, &scan.files)?;
+        let ingest = w.finish()?;
+        let m = write_manifest(&plan.store, &*progress)?;
+        Ok(Packed {
+            ingest,
+            excluded_files: scan.excluded_files,
+            excluded_bytes: scan.excluded_bytes,
+            store_files: m.total_files,
+            store_bytes: m.total_bytes,
+        })
+    })();
+    if result.is_err() {
+        remove_partial_store(&plan.store, existed);
+    }
+    result
+}
+
+/// Undo a failed pack: remove the folder if we made it, else what we put in it.
+fn remove_partial_store(store: &Path, existed: bool) {
+    if !existed {
+        let _ = fs::remove_dir_all(store);
+        return;
+    }
+    if let Ok(rd) = fs::read_dir(store) {
+        for e in rd.flatten() {
+            let p = e.path();
+            let _ = if p.is_dir() {
+                fs::remove_dir_all(&p)
+            } else {
+                fs::remove_file(&p)
+            };
+        }
+    }
+}
+
+/// Files and bytes of the stored (original) files in a store.
+pub fn stored_files(store: &Store) -> Vec<(String, u64)> {
+    store
+        .index()
+        .files
+        .iter()
+        .map(|f| (f.path.clone(), f.size))
+        .collect()
+}
+
+/// Open the store at `dir`, marking failure as "not a store".
+pub fn open_store(dir: &Path) -> Result<Store> {
+    Store::open(dir).context(NotAStore(dir.display().to_string()))
+}
+
+#[derive(Clone, Debug)]
+pub struct CleanPlan {
+    pub src: PathBuf,
+    pub dst: PathBuf,
+    pub preset: Preset,
+    pub exclude: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Cleaned {
+    pub repack: RepackReport,
+    /// The source used the Unreal transform, so the new store does too.
+    pub unreal: bool,
+    pub store_files: u64,
+    pub store_bytes: u64,
+}
+
+/// Write a copy of the store at `plan.src` without the excluded files into `plan.dst`
+/// (keeping the Unreal transform if the source used it), then its manifest.
+pub fn clean(plan: &CleanPlan, progress: Arc<dyn Reporter>) -> Result<Cleaned> {
+    check_new_store_dir(&plan.dst)?;
+    let existed = plan.dst.exists();
+    let result = (|| {
+        let src = open_store(&plan.src)?;
+        // Keep the texture transform the source store was built with.
+        let unreal = match src.index().files.iter().map(|f| f.transform).max() {
+            None | Some(0) => Choice::Off,
+            Some(ID_MODEL) => Choice::Model,
+            Some(_) => Choice::Planes,
+        };
+        let repack = repack_opts(
+            &src,
+            &plan.dst,
+            plan.preset.write_options(),
+            &RepackOptions {
+                exclude: Exclude::new(&plan.exclude)?,
+                progress: Some(progress.clone()),
+                unreal,
+                ..RepackOptions::default()
+            },
+        )?;
+        drop(src);
+        let m = write_manifest(&plan.dst, &*progress)?;
+        Ok(Cleaned {
+            repack,
+            unreal: unreal != Choice::Off,
+            store_files: m.total_files,
+            store_bytes: m.total_bytes,
+        })
+    })();
+    if result.is_err() {
+        remove_partial_store(&plan.dst, existed);
+    }
+    result
+}
+
+/// Rewrite a store's manifest (after it changed, or when it has none).
+pub fn update_manifest(dir: &Path, progress: &dyn Reporter) -> Result<Manifest> {
+    open_store(dir)?;
+    write_manifest(dir, progress)
+}
+
+// ---------------------------------------------------------------------------- Share
+
+/// Transfers the server reported, newest last, and the latest totals.
+#[derive(Default)]
+pub struct ShareLog {
+    inner: Mutex<ShareLogInner>,
+}
+
+#[derive(Default, Clone)]
+pub struct ShareLogInner {
+    pub transfers: Vec<Transfer>,
+    pub completed_files: u64,
+}
+
+/// Transfers kept for display.
+const KEEP_TRANSFERS: usize = 100;
+
+impl ShareLog {
+    pub fn snapshot(&self) -> ShareLogInner {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+}
+
+impl ServeEvents for ShareLog {
+    fn transfer(&self, t: &Transfer) {
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if t.complete && t.end > t.start {
+            g.completed_files += 1;
+        }
+        if g.transfers.len() == KEEP_TRANSFERS {
+            g.transfers.remove(0);
+        }
+        g.transfers.push(t.clone());
+    }
+
+    fn status(&self, _s: &ServeStats) {}
+}
+
+/// The public link, or why there is none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Public {
+    /// No cloudflared, or the user chose not to use it.
+    Off,
+    Starting,
+    Ready(String),
+    Failed(String),
+}
+
+/// A store being served on 127.0.0.1, optionally through a quick tunnel.
+pub struct Sharing {
+    server: Arc<Server>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<Result<()>>>,
+    pub log: Arc<ShareLog>,
+    tunnel: Option<Tunnel>,
+    token: String,
+    /// Page URL on this PC.
+    pub local_url: String,
+    pub files: u64,
+    pub bytes: u64,
+    /// The PC is being kept awake.
+    pub awake: Arc<AtomicBool>,
+}
+
+impl Sharing {
+    /// Serve `store` on a free local port with a new random token, keeping the PC awake;
+    /// with `cloudflared`, also start a quick tunnel to it.
+    pub fn start(store: &Path, cloudflared: Option<&Path>) -> Result<Self> {
+        let token = random_token()?;
+        let server = Server::new(
+            store,
+            ServeOptions {
+                bind: ([127, 0, 0, 1], 0).into(),
+                token: Some(token.clone()),
+                ..ServeOptions::default()
+            },
+        )?;
+        let manifest = read_manifest(store)?;
+        let local_url = server.base_url()?;
+        let server = Arc::new(server);
+        let stop = Arc::new(AtomicBool::new(false));
+        let log = Arc::new(ShareLog::default());
+        let awake = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let (server, stop, log, awake) =
+                (server.clone(), stop.clone(), log.clone(), awake.clone());
+            std::thread::Builder::new()
+                .name("serve".into())
+                .spawn(move || {
+                    // The request belongs to this thread and ends with it.
+                    let keep = tenfold_share::keep_awake::KeepAwake::start();
+                    awake.store(keep.active(), Ordering::Relaxed);
+                    let r = server.run(&stop, &*log, Duration::from_secs(1));
+                    drop(keep);
+                    awake.store(false, Ordering::Relaxed);
+                    r
+                })
+                .context("start the server thread")?
+        };
+        let mut sharing = Self {
+            server,
+            stop,
+            thread: Some(thread),
+            log,
+            tunnel: None,
+            token,
+            local_url,
+            files: manifest.total_files,
+            bytes: manifest.total_bytes,
+            awake,
+        };
+        if let Some(exe) = cloudflared {
+            let origin = format!("http://{}", sharing.server.local_addr()?);
+            sharing.tunnel = Some(Tunnel::start(exe, &origin)?);
+        }
+        Ok(sharing)
+    }
+
+    /// The link to send: the tunnel's https page URL.
+    pub fn public(&mut self) -> Public {
+        let token = self.token.clone();
+        match self.tunnel.as_mut().map(Tunnel::status) {
+            None => Public::Off,
+            Some(tunnel::Status::Starting) => Public::Starting,
+            Some(tunnel::Status::Ready(base)) => Public::Ready(format!("{base}/{token}/")),
+            Some(tunnel::Status::Exited(why)) => Public::Failed(why),
+        }
+    }
+
+    /// The tunnel's recent log, for error details.
+    pub fn tunnel_log(&self) -> Vec<String> {
+        self.tunnel.as_ref().map(Tunnel::log).unwrap_or_default()
+    }
+
+    pub fn stats(&self) -> ServeStats {
+        self.server.stats()
+    }
+
+    /// The server stopped by itself (an error); its result once.
+    pub fn server_error(&mut self) -> Option<anyhow::Error> {
+        if !self.thread.as_ref().is_some_and(JoinHandle::is_finished) {
+            return None;
+        }
+        match self.thread.take()?.join() {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(e),
+            Err(p) => Some(anyhow::anyhow!(crate::errors::Panicked(
+                crate::errors::panic_message(&*p)
+            ))),
+        }
+    }
+
+    /// Stop the tunnel and the server (transfers in progress end; downloads resume
+    /// later from where they were).
+    pub fn stop(&mut self) {
+        if let Some(mut t) = self.tunnel.take() {
+            t.stop();
+        }
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for Sharing {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+// ---------------------------------------------------------------------------- Download
+
+/// Options for checking a link: fail within a minute or so rather than retrying for
+/// many minutes like a download.
+pub fn check_options() -> FetchOptions {
+    FetchOptions {
+        connect_timeout: Duration::from_secs(15),
+        stall_timeout: Duration::from_secs(30),
+        retries: 3,
+        backoff_max: Duration::from_secs(8),
+        ..FetchOptions::default()
+    }
+}
+
+/// Fetch and check the manifest behind a pasted link.
+pub fn check_link(manifest_url: &str, progress: &dyn Reporter) -> Result<Manifest> {
+    fetch_manifest(manifest_url, &check_options(), progress)
+}
+
+/// What is in a download folder already.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderState {
+    /// Missing or empty.
+    Empty,
+    /// Holds (part of) this same download.
+    SameDownload,
+    /// Holds other files: not used, to keep from mixing two stores.
+    Other,
+}
+
+pub fn folder_state(dir: &Path, m: &Manifest) -> FolderState {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return FolderState::Empty;
+    };
+    if rd.into_iter().next().is_none() {
+        return FolderState::Empty;
+    }
+    if read_manifest(dir).is_ok_and(|have| have == *m) {
+        return FolderState::SameDownload;
+    }
+    let ours = m.files.iter().any(|e| {
+        let p = dir.join(&e.path);
+        space::file_len(dir, &format!("{}.part", e.path)).is_some()
+            || fs::metadata(&p).is_ok_and(|md| md.is_file() && md.len() == e.size)
+    });
+    if ours {
+        FolderState::SameDownload
+    } else {
+        FolderState::Other
+    }
+}
+
+/// Room a download of `m` into `dir` still needs.
+pub fn download_need(dir: &Path, m: &Manifest) -> Need {
+    let files: Vec<(String, u64)> = m.files.iter().map(|e| (e.path.clone(), e.size)).collect();
+    space::download_need(
+        &files,
+        |p| space::file_len(dir, p),
+        |p| space::file_len(dir, &format!("{p}.part")),
+    )
+}
+
+#[derive(Clone, Debug)]
+pub struct Downloaded {
+    pub fetch: FetchReport,
+    pub check: CheckReport,
+}
+
+/// Download (or resume) the store at `manifest_url` into `dir`, then check every file
+/// against the manifest.
+pub fn download(manifest_url: &str, dir: &Path, progress: &dyn Reporter) -> Result<Downloaded> {
+    let fetch = fetch(manifest_url, dir, &FetchOptions::default(), progress)?;
+    let check = check_store(dir, progress)?;
+    if !check.is_ok() {
+        bail!(
+            "the downloaded files do not match the manifest: {} missing, {} incomplete, {} corrupt",
+            check.missing.len(),
+            check.incomplete.len(),
+            check.corrupt.len()
+        );
+    }
+    Ok(Downloaded { fetch, check })
+}
+
+/// How long to wait before retrying a download that ran out of retries (`attempt`
+/// counts from 1): 15 s, 30 s, 1 min, 2 min, then every 5 min.
+pub fn retry_delay(attempt: u32) -> Duration {
+    let secs = 15u64.saturating_mul(1 << attempt.saturating_sub(1).min(5));
+    Duration::from_secs(secs.min(300))
+}
+
+// ---------------------------------------------------------------------------- Install
+
+/// A store about to be installed.
+#[derive(Clone, Debug)]
+pub struct StoreInfo {
+    pub dir: PathBuf,
+    pub files: Vec<(String, u64)>,
+    pub bytes: u64,
+    /// Distinct first path components, to match against game folders.
+    pub tops: Vec<String>,
+}
+
+pub fn store_info(dir: &Path) -> Result<StoreInfo> {
+    let store = open_store(dir)?;
+    let files = stored_files(&store);
+    let bytes = files.iter().fold(0u64, |a, (_, s)| a.saturating_add(*s));
+    let tops = crate::steam::top_names(files.iter().map(|(p, _)| p.as_str()));
+    Ok(StoreInfo {
+        dir: dir.to_path_buf(),
+        files,
+        bytes,
+        tops,
+    })
+}
+
+/// Room an install of `info` into `dst` still needs (files already there are kept).
+pub fn install_need(info: &StoreInfo, dst: &Path) -> Need {
+    space::install_need(&info.files, |p| space::file_len(dst, p))
+}
+
+/// Whether `dst` has anything in it.
+pub fn has_files(dst: &Path) -> bool {
+    fs::read_dir(dst).is_ok_and(|mut rd| rd.next().is_some())
+}
+
+/// Restore the store at `store_dir` into `dst`, keeping files that are already correct
+/// (so it also resumes an install that was stopped).
+pub fn install(store_dir: &Path, dst: &Path, progress: &dyn Reporter) -> Result<RestoreReport> {
+    let store = open_store(store_dir)?;
+    store.restore_with(dst, RestoreOptions { resume: true }, progress)
+}
+
+/// What deleting a download removed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Deleted {
+    pub files: u64,
+    pub bytes: u64,
+    /// The folder itself was removed (it held nothing else).
+    pub folder_removed: bool,
+}
+
+/// Delete a downloaded store: only the files its manifest lists (and their `.part`
+/// downloads, the manifest, `index.prev`), then its folders if empty. Anything else
+/// in the folder is left alone. Refuses a folder without a valid manifest.
+pub fn delete_download(dir: &Path) -> Result<Deleted> {
+    let m = read_manifest(dir).context(NotAStore(dir.display().to_string()))?;
+    let mut d = Deleted::default();
+    let mut remove = |p: PathBuf| -> Result<()> {
+        match fs::metadata(&p) {
+            Ok(md) if md.is_file() => {
+                fs::remove_file(&p).with_context(|| format!("delete {}", p.display()))?;
+                d.files += 1;
+                d.bytes += md.len();
+                Ok(())
+            }
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e).with_context(|| format!("stat {}", p.display())),
+        }
+    };
+    for e in &m.files {
+        remove(dir.join(&e.path))?;
+        remove(dir.join(format!("{}.part", e.path)))?;
+    }
+    remove(dir.join("index.prev"))?;
+    remove(dir.join(MANIFEST_NAME))?;
+    for sub in ["packs", "dicts"] {
+        let _ = fs::remove_dir(dir.join(sub));
+    }
+    d.folder_removed = fs::remove_dir(dir).is_ok();
+    Ok(d)
+}
+
+// ---------------------------------------------------------------------------- Verify
+
+#[derive(Clone, Debug)]
+pub struct Verified {
+    /// Files decoded and found correct.
+    pub files: u64,
+    pub bytes: u64,
+    /// The store's own files against its manifest, if it has one.
+    pub manifest: Option<CheckReport>,
+}
+
+/// Decode every file of the store and check it, then check the store's files against
+/// its manifest if there is one.
+pub fn verify(dir: &Path, progress: &dyn Reporter) -> Result<Verified> {
+    let store = open_store(dir)?;
+    let bytes = store.index().logical_bytes();
+    let files = verify_store_with(&store, progress)?;
+    drop(store);
+    let manifest = if dir.join(MANIFEST_NAME).exists() {
+        Some(check_store(dir, progress)?)
+    } else {
+        None
+    };
+    Ok(Verified {
+        files,
+        bytes,
+        manifest,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tenfold_store::NoProgress;
+
+    fn game(dir: &Path) {
+        for (p, n) in [
+            ("Game/Content/data.bin", 300_000usize),
+            ("Game/Saved/Logs/run.log", 1000),
+            ("Game/Binaries/game.exe", 50_000),
+            ("readme.txt", 10),
+        ] {
+            let path = dir.join(p);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let data: Vec<u8> = (0..n).map(|i| (i * 7 % 251) as u8).collect();
+            fs::write(path, data).unwrap();
+        }
+    }
+
+    #[test]
+    fn scan_finds_unreal() {
+        let t = tempfile::tempdir().unwrap();
+        game(t.path());
+        let s = scan_source(t.path()).unwrap();
+        assert_eq!(s.files.len(), 4);
+        assert!(!s.unreal);
+        fs::write(t.path().join("Game/Content/Map.UMAP"), b"x").unwrap();
+        assert!(scan_source(t.path()).unwrap().unreal);
+        assert!(is_unreal_package("a/b.uasset"));
+        assert!(!is_unreal_package("a/b.uexp"));
+    }
+
+    #[test]
+    fn pack_cleans_up_after_failure() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        let store = t.path().join("store");
+        let plan = PackPlan {
+            src: src.clone(),
+            store: store.clone(),
+            preset: Preset::Fast,
+            exclude: vec![],
+            unreal: false,
+        };
+        // Nothing to pack: an error, and no store folder left behind.
+        assert!(pack(&plan, Arc::new(NoProgress)).is_err());
+        assert!(!store.exists());
+        // A folder with files in it is refused and kept.
+        fs::create_dir_all(&store).unwrap();
+        fs::write(store.join("mine.txt"), b"keep").unwrap();
+        game(&src);
+        let e = pack(&plan, Arc::new(NoProgress)).unwrap_err();
+        assert!(e.to_string().contains("already has files"), "{e:#}");
+        assert_eq!(fs::read(store.join("mine.txt")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn pack_clean_verify_delete() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("src");
+        game(&src);
+        let store = t.path().join("store");
+        let packed = pack(
+            &PackPlan {
+                src: src.clone(),
+                store: store.clone(),
+                preset: Preset::Fast,
+                exclude: vec!["Game/Saved".into()],
+                unreal: false,
+            },
+            Arc::new(NoProgress),
+        )
+        .unwrap();
+        assert_eq!(packed.ingest.files, 3);
+        assert_eq!((packed.excluded_files, packed.excluded_bytes), (1, 1000));
+        assert!(store.join(MANIFEST_NAME).exists());
+
+        let v = verify(&store, &NoProgress).unwrap();
+        assert_eq!(v.files, 3);
+        assert!(v.manifest.unwrap().is_ok());
+
+        let cleaned_dir = t.path().join("clean");
+        let c = clean(
+            &CleanPlan {
+                src: store.clone(),
+                dst: cleaned_dir.clone(),
+                preset: Preset::Fast,
+                exclude: vec!["readme.txt".into()],
+            },
+            Arc::new(NoProgress),
+        )
+        .unwrap();
+        assert!(!c.unreal);
+        assert_eq!(c.repack.excluded_files, 1);
+        let info = store_info(&cleaned_dir).unwrap();
+        assert_eq!(info.files.len(), 2);
+        assert_eq!(info.tops, ["Game"]);
+
+        // Delete removes the store's files and leaves anything else.
+        fs::write(cleaned_dir.join("notes.txt"), b"mine").unwrap();
+        let d = delete_download(&cleaned_dir).unwrap();
+        assert!(d.files >= 3 && !d.folder_removed);
+        let left: Vec<_> = fs::read_dir(&cleaned_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(left, ["notes.txt"]);
+        // No manifest: refused.
+        assert!(delete_download(&cleaned_dir).is_err());
+        let d = delete_download(&store).unwrap();
+        assert!(d.folder_removed);
+        assert!(!store.exists());
+    }
+
+    #[test]
+    fn install_resumes_and_needs() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("src");
+        game(&src);
+        let store = t.path().join("store");
+        pack(
+            &PackPlan {
+                src: src.clone(),
+                store: store.clone(),
+                preset: Preset::Fast,
+                exclude: vec![],
+                unreal: false,
+            },
+            Arc::new(NoProgress),
+        )
+        .unwrap();
+        let info = store_info(&store).unwrap();
+        let dst = t.path().join("dst");
+        let n = install_need(&info, &dst);
+        assert_eq!(n.to_write, info.bytes);
+        assert!(!has_files(&dst));
+        let r = install(&store, &dst, &NoProgress).unwrap();
+        assert_eq!(r.written, 4);
+        assert!(has_files(&dst));
+        assert_eq!(install_need(&info, &dst).to_write, 0);
+        // Again: everything kept.
+        let r = install(&store, &dst, &NoProgress).unwrap();
+        assert_eq!((r.written, r.skipped), (0, 4));
+        assert_eq!(
+            fs::read(dst.join("Game/Content/data.bin")).unwrap(),
+            fs::read(src.join("Game/Content/data.bin")).unwrap()
+        );
+        // Not a store.
+        let e = store_info(t.path()).unwrap_err();
+        assert!(e.downcast_ref::<NotAStore>().is_some());
+    }
+
+    #[test]
+    fn retry_delays() {
+        let d: Vec<u64> = (1..=8).map(|a| retry_delay(a).as_secs()).collect();
+        assert_eq!(d, [15, 30, 60, 120, 240, 300, 300, 300]);
+        assert_eq!(retry_delay(0).as_secs(), 15);
+        assert_eq!(retry_delay(u32::MAX).as_secs(), 300);
+    }
+}

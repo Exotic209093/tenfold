@@ -20,5 +20,9 @@ tenfold-store = { path = "../tenfold-store" }
 # (webpki-roots). No gzip: ranges must address the file's own bytes.
 ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 
+[target.'cfg(windows)'.dependencies]
+# keep_awake: SetThreadExecutionState.
+windows-sys = { version = "0.61", features = ["Win32_System_Power"] }
+
 [dev-dependencies]
 tempfile = "3"

@@ -266,14 +266,8 @@ fn index() -> impl Strategy<Value = Index> {
             0..6,
         ),
         vec(
-            (any::<[u8; 32]>(), any::<u32>(), any::<u32>(), any::<u32>()).prop_map(
-                |(hash, block, offset, len)| ChunkEntry {
-                    hash,
-                    block,
-                    offset,
-                    len,
-                },
-            ),
+            (any::<[u8; 32]>(), any::<u32>(), any::<u32>(), any::<u32>())
+                .prop_map(|(hash, block, offset, len)| (ChunkEntry { block, offset, len }, hash)),
             0..6,
         ),
         vec(
@@ -293,23 +287,30 @@ fn index() -> impl Strategy<Value = Index> {
                 }),
             0..4,
         ),
+        any::<u64>(),
         vec(
             ("[a-z]{0,8}", 1..=MAX_DICT_LEN as u32, any::<[u8; 32]>())
                 .prop_map(|(ext, len, hash)| DictEntry { ext, len, hash }),
             0..3,
         ),
     )
-        .prop_map(|(packs, mut blocks, chunks, files, dicts)| {
+        .prop_map(|(packs, mut blocks, chunks, mut files, mtime, dicts)| {
             // A block may only name a dictionary the index lists (0 = none).
             for b in &mut blocks {
                 b.dict %= dicts.len() as u16 + 1;
             }
+            for f in &mut files {
+                f.mtime = mtime;
+            }
+            let (chunks, chunk_hashes) = chunks.into_iter().unzip();
             Index {
                 packs,
                 blocks,
                 chunks,
+                chunk_hashes,
                 files,
                 dicts,
+                slim: false,
             }
         })
 }
@@ -318,7 +319,11 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 
     #[test]
-    fn index_round_trips(idx in index()) {
+    fn index_round_trips(idx in index(), slim in any::<bool>()) {
+        let mut idx = idx;
+        if slim {
+            idx.make_slim();
+        }
         let mut buf = Vec::new();
         idx.encode(&mut buf).unwrap();
         prop_assert_eq!(&Index::decode(&buf).unwrap(), &idx);
@@ -328,6 +333,11 @@ proptest! {
                 prop_assert!(Index::decode(&buf[..cut]).is_err());
             }
         }
+    }
+
+    #[test]
+    fn slim_body_decode_never_panics(bytes in vec(any::<u8>(), 0..2048)) {
+        let _ = tenfold_store::index::decode_slim_body(&bytes);
     }
 
     #[test]
@@ -439,6 +449,68 @@ proptest! {
                 fs::read(out.join(&f.rel)).unwrap(),
                 fs::read(src.join(&f.rel)).unwrap()
             );
+        }
+    }
+
+    /// A store with a full index, the same store converted to slim in place, and one
+    /// written slim from the start restore identical files, equal to the source.
+    #[test]
+    fn slim_and_full_indexes_restore_identical_files(
+        files in store_files(),
+        codec in select(vec![Codec::Lz4, Codec::Zstd(1), Codec::Tfz(2)]),
+        chunk_avg in select(vec![256u32, 1024, 8192]),
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir_all(src.join("d")).unwrap();
+        for (i, data) in files.iter().enumerate() {
+            let dir = if i % 2 == 0 { "d/" } else { "" };
+            fs::write(src.join(format!("{dir}f{i}.{}", i % 3)), data).unwrap();
+        }
+        let (list, _) = scan(&src, Order::Extension).unwrap();
+        let opts = WriteOptions {
+            codec,
+            chunk_avg,
+            block_size: 16 * 1024,
+            pack_size: 32 * 1024,
+            batch_bytes: 64 * 1024,
+        };
+        let write = |dir: &std::path::Path, slim: bool| {
+            let mut w = Writer::create(dir, opts).unwrap().with_slim_index(slim);
+            w.add_files(&src, &list).unwrap();
+            w.finish().unwrap()
+        };
+        let (full, converted, written) = (
+            tmp.path().join("full"),
+            tmp.path().join("converted"),
+            tmp.path().join("written"),
+        );
+        let full_report = write(&full, false);
+        write(&converted, false);
+        let r = tenfold_store::slim::make_slim(&converted, true).unwrap();
+        prop_assert_eq!(r.files_verified, list.len() as u64);
+        prop_assert!(!converted.join("index.prev").exists());
+        let written_report = write(&written, true);
+        prop_assert_eq!(written_report.pack_bytes, full_report.pack_bytes);
+        prop_assert!(written_report.index_bytes <= full_report.index_bytes + 64);
+
+        let stores: Vec<Store> = [&full, &converted, &written]
+            .iter()
+            .map(|d| Store::open(d).unwrap())
+            .collect();
+        prop_assert!(!stores[0].index().slim);
+        prop_assert!(stores[1].index().slim && stores[2].index().slim);
+        prop_assert_eq!(stores[1].index(), stores[2].index());
+        prop_assert_eq!(&stores[1].index().chunks, &stores[0].index().chunks);
+        for (k, s) in stores.iter().enumerate() {
+            let out = tmp.path().join(format!("out{k}"));
+            s.restore_all(&out).unwrap();
+            for f in &list {
+                prop_assert_eq!(
+                    fs::read(out.join(&f.rel)).unwrap(),
+                    fs::read(src.join(&f.rel)).unwrap()
+                );
+            }
         }
     }
 }

@@ -635,3 +635,51 @@ fn check_reports_missing_incomplete_corrupt_and_extra() {
     fs::write(store.join("manifest.json"), vec![b' '; (16 << 20) + 1]).unwrap();
     assert!(check_store(&store, &NoProgress).is_err());
 }
+
+#[test]
+fn slim_conversion_refreshes_the_manifest_and_the_store_fetches() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = make_store(tmp.path());
+    let before = tenfold_share::read_manifest(&store).unwrap();
+
+    tenfold_store::slim::make_slim(&store, false).unwrap();
+    // A manifest written before the conversion no longer matches index.bin: the check
+    // flags it (the slim index is shorter, so it shows as incomplete), not silently ok.
+    let stale = check_store(&store, &NoProgress).unwrap();
+    assert!(!stale.is_ok());
+    let flagged: Vec<&str> = stale
+        .incomplete
+        .iter()
+        .chain(&stale.corrupt)
+        .map(|p| p.path.as_str())
+        .collect();
+    assert_eq!(flagged, ["index.bin"]);
+
+    assert!(tenfold_share::refresh_index_entry(&store, &NoProgress).unwrap());
+    let after = tenfold_share::read_manifest(&store).unwrap();
+    assert_eq!(
+        after,
+        tenfold_share::build_manifest(&store, &NoProgress).unwrap()
+    );
+    assert_eq!(after.files[1..], before.files[1..], "packs unchanged");
+    assert!(after.total_bytes < before.total_bytes);
+    assert!(check_store(&store, &NoProgress).unwrap().is_ok());
+
+    let srv = Server::start();
+    srv.serve_store(&store);
+    let dst = tmp.path().join("got");
+    let r = fetch(
+        &format!("{}manifest.json", srv.base),
+        &dst,
+        &opts(),
+        &NoProgress,
+    )
+    .unwrap();
+    assert_eq!(r.verified_files, 3);
+    assert_same_store(&store, &dst);
+    assert!(Store::open(&dst).unwrap().index().slim);
+
+    // No manifest: nothing to refresh.
+    fs::remove_file(dst.join("manifest.json")).unwrap();
+    assert!(!tenfold_share::refresh_index_entry(&dst, &NoProgress).unwrap());
+}

@@ -3,6 +3,7 @@
 How to hand a compressed game to someone else, over a slow or unreliable connection,
 so that they end up with the real files on their own machine. Every step checks
 BLAKE3 hashes, and every long step can be interrupted and run again to continue.
+The desktop app ([app.md](app.md)) does the same steps in a window.
 
 1. Pack the game, leaving out personal files (`ingest --exclude`), or clean an
    existing store (`repack --exclude`).

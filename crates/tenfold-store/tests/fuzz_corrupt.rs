@@ -757,12 +757,12 @@ fn sample_index() -> Index {
             .collect(),
         chunks: (0..8)
             .map(|i| ChunkEntry {
-                hash: [i as u8; 32],
                 block: i / 2,
                 offset: (i % 2) * 2000,
                 len: 2000,
             })
             .collect(),
+        chunk_hashes: (0..8).map(|i| [i as u8; 32]).collect(),
         files: vec![
             FileEntry {
                 path: "a/b.txt".into(),
@@ -782,6 +782,7 @@ fn sample_index() -> Index {
             },
         ],
         dicts: Vec::new(),
+        slim: false,
     }
 }
 
@@ -814,14 +815,35 @@ fn sample_dict_index() -> Index {
     idx
 }
 
+/// The sample indexes, full and slim (version 5).
+fn sample_indexes() -> Vec<Index> {
+    let mut out = Vec::new();
+    for idx in [Index::default(), sample_index(), sample_dict_index()] {
+        let mut slim = idx.clone();
+        slim.make_slim();
+        out.push(idx);
+        out.push(slim);
+    }
+    out
+}
+
 fn index_seeds() -> Vec<Vec<u8>> {
     let mut seeds = Vec::new();
-    for idx in [Index::default(), sample_index(), sample_dict_index()] {
+    for idx in sample_indexes() {
         let mut buf = Vec::new();
         idx.encode(&mut buf).unwrap();
         seeds.push(buf);
     }
     seeds
+}
+
+/// Uncompressed slim bodies, so mutations reach the column decoder rather than zstd.
+fn slim_body_seeds() -> Vec<Vec<u8>> {
+    sample_indexes()
+        .into_iter()
+        .filter(|i| i.slim)
+        .map(|i| i.slim_body())
+        .collect()
 }
 
 fn filter_seeds() -> Vec<Vec<u8>> {
@@ -942,6 +964,12 @@ fn targets() -> Vec<Target> {
             name: "index_decode",
             body: bodies::index_decode,
             seeds: index_seeds(),
+            mutator: generic,
+        },
+        Target {
+            name: "index_slim_body",
+            body: bodies::index_slim_body,
+            seeds: slim_body_seeds(),
             mutator: generic,
         },
         Target {
@@ -1136,7 +1164,7 @@ fn build_store_image(codec: Codec, base: &Path, with_dict: bool) -> StoreImage {
 fn run_store(seed: u64, budget: Budget) -> Result<Stats, String> {
     spawn_watchdog();
     let base = tempfile::tempdir().unwrap();
-    let images: Vec<StoreImage> = [
+    let mut images: Vec<StoreImage> = [
         (Codec::Tfz(3), false),
         (Codec::Zstd(3), false),
         (Codec::Lz4, false),
@@ -1145,6 +1173,18 @@ fn run_store(seed: u64, budget: Budget) -> Result<Stats, String> {
     .into_iter()
     .map(|(c, d)| build_store_image(c, base.path(), d))
     .collect();
+    // The same stores with slim (version 5) indexes.
+    for k in 0..images.len() {
+        let mut idx = Index::decode(&images[k].index).unwrap();
+        idx.make_slim();
+        let mut index = Vec::new();
+        idx.encode(&mut index).unwrap();
+        images.push(StoreImage {
+            index,
+            packs: images[k].packs.clone(),
+            dicts: images[k].dicts.clone(),
+        });
+    }
     let work = base.path().join("work");
     fs::create_dir_all(work.join("packs")).unwrap();
     let pack_path = |p: usize| work.join("packs").join(format!("{p:05}.pack"));

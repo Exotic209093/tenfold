@@ -352,3 +352,47 @@ fn unlistable_source_is_refused() {
     let gone = src.join("nope");
     assert!(update(&store, &gone, update_opts()).is_err());
 }
+
+#[test]
+fn slim_store_refuses_update_but_reads_and_collects_garbage() {
+    let (_tmp, src, store) = setup();
+    fs::remove_file(src.join("a.bin")).unwrap();
+    fs::remove_file(src.join("c.bin")).unwrap();
+    update(&store, &src, update_opts()).unwrap();
+    let expected = snapshot(&src);
+    let before = fs::metadata(store.join("index.bin")).unwrap().len();
+
+    let r = tenfold_store::slim::make_slim(&store, true).unwrap();
+    assert!(!r.already_slim);
+    assert_eq!(r.files_verified, expected.len() as u64);
+    assert_eq!(r.bytes_before, before);
+    assert!(r.bytes_after < before, "{r:?}");
+    assert!(!store.join("index.prev").exists());
+    assert!(!store.join("index.tmp").exists());
+    assert!(Store::open(&store).unwrap().index().slim);
+    assert_store_matches(&store, &expected);
+    let again = tenfold_store::slim::make_slim(&store, false).unwrap();
+    assert!(again.already_slim);
+
+    // Matching new data against stored chunks needs their hashes: refused, untouched.
+    let packs = pack_files(&store);
+    let index = fs::read(store.join("index.bin")).unwrap();
+    put(&src.join("g.bin"), &noise(10_000, 8));
+    let err = update(&store, &src, update_opts()).unwrap_err().to_string();
+    assert!(err.contains("slim"), "{err}");
+    assert_eq!(pack_files(&store), packs);
+    assert_eq!(fs::read(store.join("index.bin")).unwrap(), index);
+
+    // gc does not need the hashes, and the store stays slim.
+    let r = gc(
+        &store,
+        GcOptions {
+            pack_size: 128 * 1024,
+            ..GcOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(r.packs_rewritten > 0, "{r:?}");
+    assert!(Store::open(&store).unwrap().index().slim);
+    assert_store_matches(&store, &expected);
+}

@@ -9,7 +9,11 @@ up to hardware limits. All Rust. Public, MIT. Never commit private measurement d
 - `crates/tenfold-store/` – engine lib: `write.rs` (FastCDC + BLAKE3 dedup, 256 KiB blocks,
   parallel compress, packs; hot pass `add_hot_files`/`add_hot_from_store` stores the chunks
   a range trace reads first, in trace order, before `add_files`), `read.rs` (mmap packs, per-thread block LRU, validation),
-  `index.rs` (binary index format), `codec.rs` (lz4/zstd, raw fallback).
+  `index.rs` (binary index format; versions 1-4 plus slim version 5: no chunk hashes or
+  mtimes, column deltas + zstd, `decode_slim_body` bounds every count; chunk hashes live
+  in `Index::chunk_hashes`, empty when `slim`), `slim.rs` (`make_slim`: in-place
+  conversion through `commit_index`, CLI `tenfold slim`; `ingest`/`repack --slim-index`;
+  `update` refuses slim, `gc` keeps it), `codec.rs` (lz4/zstd, raw fallback).
 - `crates/tenfold-store/src/unreal/` – UE4 packages (`docs/unreal-format.md`): `package.rs`
   (summary/tables, `parse_head` from a file's first bytes), `texture.rs` (mip locations),
   `transform.rs` (`--unreal` BCn plane transform; per-mip `Region` table: `region_table`
@@ -49,7 +53,9 @@ up to hardware limits. All Rust. Public, MIT. Never commit private measurement d
 - `crates/tenfold-store/src/repack.rs` – `repack(src_store, dst, opts)`: recompress a store
   into another codec/block size without the original files, BLAKE3-verified
   (`Writer::add_from_store` in `write.rs`; `repack_hot` = repack with a trace). `dedup.rs` – `dedup_report(index)`: whole-file
-  dups, chunk savings, near-duplicates. `order.rs` – traces (`Touch`, `parse_trace`,
+  dups, chunk savings, near-duplicates. `study.rs` – `unique_by_chunk_size`, `pair_bound`
+  behind `tenfold dedup-study` (`crates/tenfold/src/study.rs`); result in `docs/dedup.md`:
+  smaller chunks and similarity grouping are worth under 1% on ARK, not built. `order.rs` – traces (`Touch`, `parse_trace`,
   `trace_line`: `path` or `path<TAB>offset<TAB>length`), `parse_order_file`/`apply_order`,
   `PathMatcher`/`resolve_touches`, and Process Monitor CSV parsers `procmon_paths` and
   `procmon_ranges` (64 KiB pages from `ReadFile` Detail). Format and use: `docs/trace.md`.
@@ -66,11 +72,24 @@ up to hardware limits. All Rust. Public, MIT. Never commit private measurement d
   `scan_excluding` in `lib.rs`. `read.rs` also has `read_file_parts` (32 MiB parts, whole-file
   BLAKE3 checked) and resumable `restore_with` (temp files in `.tenfold-restore/`, renamed).
 - `crates/tenfold-share/` – sharing a store (`docs/sharing.md`): `manifest.rs`
-  (`manifest.json`: build/write, hostile `Manifest::parse`, `check_store` for synced folders),
+  (`manifest.json`: build/write, hostile `Manifest::parse`, `check_store` for synced folders,
+  `refresh_index_entry` re-hashes only `index.bin` after `tenfold slim`),
   `fetch.rs` (ureq + rustls, `.part` + Range resume, stall timeout, backoff, redirect policy),
   `serve.rs` (std-only HTTP/1.1 server for one store: token prefix, exact route table from the
   manifest, single ranges + ETag/If-Range, caps and timeouts; `ServeEvents` for transfer logs).
+  `fetch_manifest`; `GaveUp` marks a fetch that gave up on network failures (`gave_up`).
+  `keep_awake.rs` (`KeepAwake`, used by `serve` and the app).
   Tests run std-only HTTP servers on 127.0.0.1 (`tests/fetch.rs`, `tests/serve.rs`).
+- `crates/tenfold-app/` – Windows desktop app (`docs/app.md`; eframe/egui 0.38, stub `main` on
+  other OSes; window code in `src/ui/` and `src/win.rs` is `cfg(windows)`). Plain tested
+  modules: `job.rs` (`Job` worker thread + `Op` state machine, panics caught), `download.rs`
+  (download flow: check, pause, auto-retry, resume after restart), `ops.rs` (pack, clean,
+  `Sharing` server + tunnel, download, install, delete, verify), `steam.rs` (KeyValues,
+  libraries, best match), `tunnel.rs` (cloudflared quick tunnel), `link.rs`, `space.rs`,
+  `errors.rs` (`explain`: plain-language errors), `presets.rs`, `suggest.rs`. Tests:
+  `tests/e2e.rs` (127.0.0.1 only), `tests/ui.rs` (egui_kittest; ignored `screenshots`,
+  `TENFOLD_SHOTS=<dir>`). Env overrides `TENFOLD_APP_SETTINGS|STEAM|DOWNLOADS`. Release exe:
+  `tools/dist-app.ps1` (static CRT, baseline x86-64, `dist/`).
 - `crates/tenfold-store/src/reader.rs` – reader-thread pool (`TENFOLD_READERS`, default 16): deep-queue
   unbuffered reads of up to 8 MiB that overlap with decode; used by `ReadMode::Direct`.
 - `crates/tenfold/` – CLI: `ingest [--exclude pat --order-file list --hot-codec lz4 --hot-block-kib 256]`,
