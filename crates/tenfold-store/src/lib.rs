@@ -20,6 +20,7 @@ pub mod read;
 pub mod reader;
 pub mod repack;
 pub mod tfz;
+pub mod unreal;
 pub mod write;
 
 use std::path::Path;

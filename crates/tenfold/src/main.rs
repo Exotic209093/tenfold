@@ -1,6 +1,7 @@
 //! tenfold CLI.
 
 mod gauge;
+mod unreal_probe;
 
 use std::fs::{self, File};
 use std::io::Read;
@@ -99,6 +100,44 @@ enum Cmd {
         #[command(flatten)]
         args: CodecArgs,
     },
+    /// Split UE4 packages into header / export / bulk regions and report each
+    /// region's share and tfz compressibility over a sample of files. Read-only.
+    UnrealProbe {
+        dir: PathBuf,
+        /// Extensions to include (comma-separated).
+        #[arg(long, value_delimiter = ',', default_value = "uasset")]
+        ext: Vec<String>,
+        /// Take every Nth matching file.
+        #[arg(long, default_value_t = 50)]
+        every: usize,
+        /// Stop after this many files.
+        #[arg(long, default_value_t = 200)]
+        max_files: usize,
+        /// Skip files larger than this many MiB.
+        #[arg(long, default_value_t = 256)]
+        max_mib: u64,
+        /// tfz level used for the measurement.
+        #[arg(long, default_value_t = 5)]
+        level: u8,
+        #[arg(long, default_value_t = 4)]
+        threads: usize,
+    },
+    /// Compare BCn planar-transform variants on the texture mips of UE4 packages.
+    UnrealBcn {
+        dir: PathBuf,
+        #[arg(long, value_delimiter = ',', default_value = "uasset")]
+        ext: Vec<String>,
+        #[arg(long, default_value_t = 50)]
+        every: usize,
+        #[arg(long, default_value_t = 100)]
+        max_files: usize,
+        #[arg(long, default_value_t = 64)]
+        max_mib: u64,
+        #[arg(long, default_value_t = 3)]
+        level: u8,
+        #[arg(long, default_value_t = 4)]
+        threads: usize,
+    },
     /// Measure hardware limits (disk, memory, codec speed) using one large file,
     /// and print the best read speed each codec could reach. Read-only.
     Gauge {
@@ -150,6 +189,9 @@ struct WriteArgs {
     /// File packing order.
     #[arg(long, value_enum, default_value_t = OrderArg::Ext)]
     order: OrderArg,
+    /// Store BCn texture mips of .uasset/.umap files as byte planes (lossless).
+    #[arg(long)]
+    unreal: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -198,7 +240,7 @@ fn main() -> Result<()> {
                 );
             }
             let t = Instant::now();
-            let mut w = Writer::create(&store, opts.options())?;
+            let mut w = Writer::create(&store, opts.options())?.with_unreal_transform(opts.unreal);
             w.add_files(&src, &files)?;
             let r = w.finish()?;
             println!(
@@ -312,6 +354,40 @@ fn main() -> Result<()> {
                 &args.codecs,
             )?;
         }
+        Cmd::UnrealProbe {
+            dir,
+            ext,
+            every,
+            max_files,
+            max_mib,
+            level,
+            threads,
+        } => unreal_probe::run(&unreal_probe::Options {
+            dir: &dir,
+            exts: ext,
+            every,
+            max_files,
+            max_mib,
+            level,
+            threads,
+        })?,
+        Cmd::UnrealBcn {
+            dir,
+            ext,
+            every,
+            max_files,
+            max_mib,
+            level,
+            threads,
+        } => unreal_probe::run_bcn(&unreal_probe::Options {
+            dir: &dir,
+            exts: ext,
+            every,
+            max_files,
+            max_mib,
+            level,
+            threads,
+        })?,
         Cmd::Gauge {
             file,
             max_gib,
@@ -484,7 +560,9 @@ fn bench(src: &Path, dir: &Path, opts: &WriteArgs) -> Result<BenchResult> {
     eprintln!("native warm read done");
 
     let t = Instant::now();
-    let mut w = Writer::create(dir, opts.options()).context("create bench store")?;
+    let mut w = Writer::create(dir, opts.options())
+        .context("create bench store")?
+        .with_unreal_transform(opts.unreal);
     w.add_files(src, &files)?;
     let report = w.finish()?;
     let ingest_secs = t.elapsed().as_secs_f64();

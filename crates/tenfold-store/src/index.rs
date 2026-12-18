@@ -4,7 +4,8 @@
 //! magic[8] packs:u32
 //! blocks:u64 then per block  pack:u32 offset:u64 clen:u32 ulen:u32 codec:u8
 //! chunks:u64 then per chunk  hash[32] block:u32 offset:u32 len:u32
-//! files:u64  then per file   path_len:u32 path[path_len] size:u64 hash[32] n:u32 chunk_id:u32 * n
+//! files:u64  then per file   path_len:u32 path[path_len] size:u64 hash[32] transform:u8 n:u32 chunk_id:u32 * n
+//! (magic version 1 files have no `transform` byte)
 
 use std::io::Write;
 
@@ -12,7 +13,9 @@ use anyhow::{ensure, Context, Result};
 
 use crate::codec::BlockCodec;
 
-pub const MAGIC: &[u8; 8] = b"TFIDX\0\0\x01";
+/// Current format. Version 1 (no per-file transform byte) is still readable.
+pub const MAGIC: &[u8; 8] = b"TFIDX\0\0\x02";
+const MAGIC_V1: &[u8; 8] = b"TFIDX\0\0\x01";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockEntry {
@@ -38,6 +41,9 @@ pub struct FileEntry {
     pub size: u64,
     /// BLAKE3 of the whole file, used for verification.
     pub hash: [u8; 32],
+    /// Reversible pre-transform applied before chunking (0 = none; see
+    /// `unreal::transform::ID`). `hash` and `size` describe the original file.
+    pub transform: u8,
     pub chunks: Vec<u32>,
 }
 
@@ -78,6 +84,7 @@ impl Index {
             w.write_all(f.path.as_bytes())?;
             w.write_all(&f.size.to_le_bytes())?;
             w.write_all(&f.hash)?;
+            w.write_all(&[f.transform])?;
             w.write_all(&(f.chunks.len() as u32).to_le_bytes())?;
             for id in &f.chunks {
                 w.write_all(&id.to_le_bytes())?;
@@ -89,7 +96,9 @@ impl Index {
     /// Parse an index. Structural cross-checks happen in `Store::open`.
     pub fn decode(buf: &[u8]) -> Result<Index> {
         let mut r = Reader { buf, pos: 0 };
-        ensure!(r.take(8)? == MAGIC, "not a tenfold index (bad magic)");
+        let magic = r.take(8)?;
+        let v2 = magic == MAGIC;
+        ensure!(v2 || magic == MAGIC_V1, "not a tenfold index (bad magic)");
         let packs = r.u32()?;
 
         let n = r.count(21)?;
@@ -122,6 +131,7 @@ impl Index {
             let path = String::from_utf8(r.take(len)?.to_vec()).context("file path not UTF-8")?;
             let size = r.u64()?;
             let hash = r.hash()?;
+            let transform = if v2 { r.u8()? } else { 0 };
             let n = r.u32()? as usize;
             ensure!(n.saturating_mul(4) <= r.remaining(), "index truncated");
             let mut ids = Vec::with_capacity(n);
@@ -132,6 +142,7 @@ impl Index {
                 path,
                 size,
                 hash,
+                transform,
                 chunks: ids,
             });
         }
@@ -214,6 +225,7 @@ mod tests {
                 path: "a/b.txt".into(),
                 size: 20,
                 hash: [9; 32],
+                transform: 1,
                 chunks: vec![0],
             }],
         };

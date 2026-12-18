@@ -193,6 +193,9 @@ pub enum Ctx {
         id: usize,
         /// Start offset of each chunk of a store file, plus the file size at the end.
         starts: Option<Arc<Vec<u64>>>,
+        /// Whole decoded file, for files stored with a whole-file transform (the
+        /// Unreal texture transform), which byte ranges of blocks cannot serve.
+        whole: Option<Arc<Vec<u8>>>,
         dir: DirBuffer,
     },
     Pass {
@@ -531,9 +534,21 @@ impl FileSystemContext for TenfoldFs {
                     NodeKind::File(i) => Some(self.chunk_starts(*i)),
                     _ => None,
                 };
+                let whole = match &self.tree.nodes[id].kind {
+                    NodeKind::File(i) if self.blocks.store.index().files[*i].transform != 0 => {
+                        let mut buf = Vec::new();
+                        self.blocks
+                            .store
+                            .read_file_into(*i, &mut buf)
+                            .map_err(|_| winfsp::FspError::from(STATUS_INVALID_PARAMETER))?;
+                        Some(Arc::new(buf))
+                    }
+                    _ => None,
+                };
                 Ok(Ctx::Node {
                     id,
                     starts,
+                    whole,
                     dir: DirBuffer::new(),
                 })
             }
@@ -779,6 +794,16 @@ impl FileSystemContext for TenfoldFs {
 
     fn read(&self, context: &Ctx, buffer: &mut [u8], offset: u64) -> winfsp::Result<u32> {
         match context {
+            Ctx::Node {
+                whole: Some(data), ..
+            } => {
+                let Some(rest) = data.get(offset as usize..).filter(|r| !r.is_empty()) else {
+                    return Err(STATUS_END_OF_FILE.into());
+                };
+                let n = rest.len().min(buffer.len());
+                buffer[..n].copy_from_slice(&rest[..n]);
+                Ok(n as u32)
+            }
             Ctx::Node { id, starts, .. } => match (&self.tree.nodes[*id].kind, starts) {
                 (NodeKind::File(i), Some(s)) => self.read_store(*i, s, buffer, offset),
                 (NodeKind::Extra(data), _) => {

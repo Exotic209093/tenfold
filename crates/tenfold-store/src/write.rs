@@ -10,7 +10,7 @@ use rayon::prelude::*;
 
 use crate::codec::{self, BlockCodec, Codec};
 use crate::index::{BlockEntry, ChunkEntry, FileEntry, Index};
-use crate::{SourceFile, Store};
+use crate::{unreal, SourceFile, Store};
 
 #[derive(Clone, Copy, Debug)]
 pub struct WriteOptions {
@@ -54,8 +54,11 @@ pub struct IngestReport {
 /// One file read, hashed and cut into chunks, ready for the sequential dedup step.
 struct Prepared {
     rel: String,
+    /// Bytes to store: the file, or its transform when `transform != 0`.
     data: Vec<u8>,
+    /// Hash and length of the original file.
     hash: [u8; 32],
+    transform: u8,
     chunks: Vec<(usize, usize, [u8; 32])>,
 }
 
@@ -72,9 +75,17 @@ pub struct Writer {
     pack_len: u64,
     pack_bytes: u64,
     report: IngestReport,
+    unreal: bool,
 }
 
 impl Writer {
+    /// Opt in to format-aware transforms for Unreal packages (`.uasset`, `.umap`): BCn
+    /// texture mips are stored as byte planes. Restores are bit-exact either way.
+    pub fn with_unreal_transform(mut self, on: bool) -> Self {
+        self.unreal = on;
+        self
+    }
+
     /// Create a new store in `dir`, which must be missing or empty.
     pub fn create(dir: &Path, opts: WriteOptions) -> Result<Self> {
         if dir.exists() {
@@ -99,6 +110,7 @@ impl Writer {
             pack_len: 0,
             pack_bytes: 0,
             report: IngestReport::default(),
+            unreal: false,
         })
     }
 
@@ -107,7 +119,8 @@ impl Writer {
     pub fn add_files(&mut self, root: &Path, files: &[SourceFile]) -> Result<()> {
         let bounds = self.chunk_bounds();
         let sizes: Vec<u64> = files.iter().map(|f| f.size).collect();
-        self.add_batched(&sizes, |k| Ok(prepare(root, &files[k], bounds)))
+        let unreal = self.unreal;
+        self.add_batched(&sizes, |k| Ok(prepare(root, &files[k], bounds, unreal)))
     }
 
     /// Add files of another store (by index into its file list) in the given order,
@@ -115,6 +128,7 @@ impl Writer {
     /// hash recorded in the source store; a mismatch aborts with an error.
     pub fn add_from_store(&mut self, src: &Store, files: &[usize]) -> Result<()> {
         let bounds = self.chunk_bounds();
+        let unreal = self.unreal;
         let entries = &src.index().files;
         let sizes: Vec<u64> = files.iter().map(|&f| entries[f].size).collect();
         self.add_batched(&sizes, |k| {
@@ -122,7 +136,7 @@ impl Writer {
             let mut data = Vec::new();
             src.read_file_into(files[k], &mut data)
                 .with_context(|| format!("read {} from source store", entry.path))?;
-            let p = prepare_data(entry.path.clone(), data, bounds);
+            let p = prepare_data(entry.path.clone(), data, bounds, unreal);
             ensure!(
                 p.hash == entry.hash,
                 "{} does not match its hash in the source store",
@@ -200,6 +214,7 @@ impl Writer {
             path: p.rel,
             size: p.data.len() as u64,
             hash: p.hash,
+            transform: p.transform,
             chunks: ids,
         });
     }
@@ -302,14 +317,24 @@ pub(crate) fn pack_name(id: u32) -> String {
     format!("{id:05}.pack")
 }
 
-fn prepare(root: &Path, f: &SourceFile, bounds: (u32, u32, u32)) -> Option<Prepared> {
+fn prepare(root: &Path, f: &SourceFile, bounds: (u32, u32, u32), unreal: bool) -> Option<Prepared> {
     let data = fs::read(root.join(&f.rel)).ok()?;
-    Some(prepare_data(f.rel.clone(), data, bounds))
+    Some(prepare_data(f.rel.clone(), data, bounds, unreal))
 }
 
-/// Hash `data` and cut it into content-defined chunks. `bounds` is (min, avg, max).
-fn prepare_data(rel: String, data: Vec<u8>, (min, avg, max): (u32, u32, u32)) -> Prepared {
+/// Hash `data` (the original bytes), optionally apply the Unreal transform, and cut it
+/// into content-defined chunks. `bounds` is (min, avg, max).
+fn prepare_data(
+    rel: String,
+    mut data: Vec<u8>,
+    (min, avg, max): (u32, u32, u32),
+    unreal: bool,
+) -> Prepared {
     let hash = *blake3::hash(&data).as_bytes();
+    let mut transform = 0;
+    if unreal && unreal::transform::eligible_path(&rel) && unreal::transform::apply(&mut data) {
+        transform = unreal::transform::ID;
+    }
     let chunks = if data.is_empty() {
         Vec::new()
     } else {
@@ -324,6 +349,7 @@ fn prepare_data(rel: String, data: Vec<u8>, (min, avg, max): (u32, u32, u32)) ->
         rel,
         data,
         hash,
+        transform,
         chunks,
     }
 }
