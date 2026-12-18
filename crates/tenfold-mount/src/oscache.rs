@@ -6,7 +6,12 @@
 //! I/O never reach the file system process) only when the volume's `FileInfoTimeout`
 //! is `FspTimeoutInfinity32` (`u32::MAX`), the open is not unbuffered, and the open
 //! response does not set `DisableCache` (WinFsp `src/sys/create.c`). The user-mode
-//! API never sets `DisableCache`, so caching is all or nothing per volume. The same
+//! API never sets `DisableCache` itself; the mount sets it for `--writable` files
+//! from its Open/Create handlers (the response is reachable through
+//! `FspFileSystemGetOperationContext`), so their reads and writes always reach the
+//! real files while store files stay cached. Without it, passthrough files were
+//! cached write-behind (the real file held zeros until the lazy writer ran) and
+//! missed changes made outside the mount (measured with WinFsp 2.2). The same
 //! timeout also governs file, volume, directory and security info, because the
 //! per-kind overrides apply only with their `*TimeoutValid` bits set, which the
 //! `winfsp` crate's setters do not set.
@@ -31,20 +36,14 @@ pub enum CacheOff {
     Requested,
     /// `--trace`: the trace must log the program's reads, not the cache manager's.
     Trace,
-    /// `--writable`: caching is per volume, and passthrough files would be cached
-    /// write-behind (the real file holds zeros until the lazy writer runs) and would
-    /// not see changes made outside the mount (measured with WinFsp 2.2).
-    Writable,
 }
 
 /// The kernel-cache decision: `Ok(())` = on, else why it is off.
-pub fn kernel_cache(requested: bool, tracing: bool, writable: bool) -> Result<(), CacheOff> {
+pub fn kernel_cache(requested: bool, tracing: bool) -> Result<(), CacheOff> {
     if !requested {
         Err(CacheOff::Requested)
     } else if tracing {
         Err(CacheOff::Trace)
-    } else if writable {
-        Err(CacheOff::Writable)
     } else {
         Ok(())
     }
@@ -240,12 +239,10 @@ mod tests {
 
     #[test]
     fn cache_on_unless_off_or_tracing() {
-        assert_eq!(kernel_cache(true, false, false), Ok(()));
-        assert_eq!(kernel_cache(true, true, false), Err(CacheOff::Trace));
-        assert_eq!(kernel_cache(true, false, true), Err(CacheOff::Writable));
-        assert_eq!(kernel_cache(true, true, true), Err(CacheOff::Trace));
-        assert_eq!(kernel_cache(false, false, false), Err(CacheOff::Requested));
-        assert_eq!(kernel_cache(false, true, true), Err(CacheOff::Requested));
+        assert_eq!(kernel_cache(true, false), Ok(()));
+        assert_eq!(kernel_cache(true, true), Err(CacheOff::Trace));
+        assert_eq!(kernel_cache(false, false), Err(CacheOff::Requested));
+        assert_eq!(kernel_cache(false, true), Err(CacheOff::Requested));
         assert_eq!(file_info_timeout(Ok(())), u32::MAX);
         assert_eq!(file_info_timeout(Err(CacheOff::Trace)), 1000);
     }

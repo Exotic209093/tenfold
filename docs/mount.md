@@ -13,7 +13,7 @@ small stores built in temp directories.
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--writable <path>=<folder>` | none | Map a folder inside the mount to a real, writable folder (game saves). Repeatable. |
+| `--writable <path>=<folder>` | none | Map a folder inside the mount to a real, writable folder (game saves). Repeatable. Its files are always opened uncached (below). |
 | `--extra-file <path>=<text>` | none | Extra in-memory read-only file. Repeatable. |
 | `--cache-mib N` | 2048 | Shared decoded-block cache. |
 | `--file-cache-mib N` | 1024 | Cache of decoded texture mips of files stored with the Unreal texture transform (and of whole decoded files for packages without a region table). |
@@ -23,7 +23,7 @@ small stores built in temp directories.
 | `--prefetch-mib N` | 4096 | Compressed bytes of hot blocks past the prewarm budget to page in (0 = off). |
 | `--bg-threads N` | a quarter of the logical cores, 2 to 4 | Background decode threads (prewarm and read-ahead). |
 | `--readahead-blocks N` | 32 | Load-order read-ahead window, in hot-list blocks (0 = off). |
-| `--kernel-cache true\|false` | true | Let the Windows cache manager cache store files (below). Forced off by `--trace` and `--writable`. |
+| `--kernel-cache true\|false` | true | Let the Windows cache manager cache store files (below). Forced off by `--trace`. |
 | `--prewarm-os N` | off | With `--prewarm` and the kernel cache: after prewarm, read up to N MiB of the traced ranges through the volume, into the Windows cache (below). |
 | `--verbose` | off | Print each block decode, and the counters once the prewarm thread has finished paging in. |
 
@@ -102,7 +102,10 @@ served in the kernel and never reach this process) only when all three hold (Win
   crate's `file_info_timeout` documents `u32::MAX` as enabling the cache manager);
 - the open is not unbuffered (`FILE_NO_INTERMEDIATE_BUFFERING`);
 - the open response does not set `DisableCache`. The user-mode WinFsp API never sets
-  it, so caching is all or nothing for the volume.
+  it itself, but an Open or Create handler can: `FspFileSystemGetOperationContext()`
+  returns the dispatcher thread's request and response, and the response is zeroed per
+  request (`src/dll/fs.c`). The mount sets it for every `--writable` open (`uncached_open`
+  in `fs.rs`).
 
 `FileInfoTimeout` also covers file, volume, directory and security information
 (`fsctl.h`). The separate `VolumeInfoTimeout`, `DirInfoTimeout`, `SecurityTimeout`,
@@ -112,16 +115,35 @@ infinite timeout covers them all. That is correct for the store: it never change
 while mounted.
 
 With `--kernel-cache true` (the default) the timeout is infinite; otherwise it is
-1000 ms and every read is a round trip into this process. Kernel caching is forced off:
+1000 ms and every read is a round trip into this process. Kernel caching is forced off
+**with `--trace`**: the cache manager reads ahead and serves repeat reads itself, so the
+trace would log its fetches instead of the program's reads.
 
-- **with `--trace`**: the cache manager reads ahead and serves repeat reads itself, so
-  the trace would log its fetches instead of the program's reads;
-- **with `--writable`**: passthrough files are real files that change. With caching on
-  (WinFsp 2.2), a file written through the mount was write-behind (right after close the
-  real file held zeros of the new size until the lazy writer ran), and changes made
-  outside the mount were never seen through it, even after reopening; setting
-  `FlushAndPurgeOnCleanup` fixed the first but not the second. With no per-file opt-out,
-  a mount with `--writable` runs uncached.
+**`--writable` files are opened uncached, the rest of the volume stays cached.**
+Passthrough files are real files that change. Cached (WinFsp 2.2), a file written
+through the mount was write-behind (right after close the real file held zeros of the
+new size until the lazy writer ran), and changes made outside the mount were not seen
+through it, even after reopening; `FlushAndPurgeOnCleanup` fixed only the first. With
+`DisableCache` on their opens, both are gone: writes reach the real file before the
+write call returns, a native rewrite (same size, longer, shorter), create or delete
+shows through the mount, and a handle held open through the mount reads data appended
+natively. Rename, `os.replace` (temp file then replace), append, mkdir, recursive
+listing by `cmd dir` and `Get-ChildItem`, and deletes work as in a native folder, while a
+second replay of store files in the same session never reaches this process.
+
+Rejected alternative, a link: presenting each writable folder as a reparse point
+(`ReparsePoints` volume flag; a junction or absolute symbolic link to the real folder,
+served by `GetReparsePointByName`) kept the kernel cache on and passed create, write,
+read and native-change checks, but every rename inside the folder by full path
+(`MoveFileEx`, `os.rename`, `os.replace`, `SetFileInformationByHandle` with a full
+target) failed with `ERROR_NOT_SAME_DEVICE`. The I/O manager opens the rename target's
+directory with a kernel-mode open; WinFsp skips the access check for kernel-mode opens
+that ask for no security descriptor (`FspAccessCheckEx`, `src/dll/security.c`), so that
+open is never reparsed and lands on the mount while the source file is on the real
+volume. An Open handler cannot answer with a reparse instead. A native NTFS junction to
+another volume does not have the problem, so it is specific to reparse points served by
+WinFsp. Save-file code that writes a temp file and renames it would break, so the link
+was not shipped.
 
 Consequences:
 

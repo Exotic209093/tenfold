@@ -46,8 +46,10 @@ struct Args {
     /// exist yet (WinFsp creates it).
     mount: String,
     /// Writable folder: `<path inside the mount>=<real folder>`, e.g.
-    /// `ShooterGame/Saved=C:\ark-saved`. Repeatable. Reads and writes under that path
-    /// go to the real folder.
+    /// `ShooterGame/Saved=C:\ark-saved`. Repeatable. Every operation under that path is
+    /// forwarded to the real folder, and its files are opened uncached even with
+    /// `--kernel-cache`, so the real files hold writes at once and changes made outside
+    /// the mount show through it; the store's files stay cached.
     #[arg(long = "writable")]
     writable: Vec<String>,
     /// Extra in-memory read-only file: `<path inside the mount>=<contents>`. Repeatable.
@@ -92,8 +94,8 @@ struct Args {
     /// Let the Windows cache manager cache store files (WinFsp FileInfoTimeout =
     /// infinite): repeat reads and read-ahead are served in the kernel without a round
     /// trip to this process. Always off with `--trace`, which must log the program's
-    /// own reads, and with `--writable`, whose real files would be cached write-behind
-    /// and miss changes made outside the mount. `--kernel-cache false` turns it off.
+    /// own reads. `--writable` files are never cached. `--kernel-cache false` turns it
+    /// off.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     kernel_cache: bool,
     /// After prewarm has decoded the hot blocks within its budget, read the traced
@@ -583,6 +585,7 @@ impl FileSystemContext for TenfoldFs {
             Some(Target::Pass(path)) => {
                 let meta = fs::metadata(&path)
                     .map_err(|_| winfsp::FspError::from(STATUS_OBJECT_NAME_NOT_FOUND))?;
+                uncached_open();
                 if meta.is_dir() && create_options & FILE_NON_DIRECTORY_FILE != 0 {
                     return Err(STATUS_FILE_IS_A_DIRECTORY.into());
                 }
@@ -631,6 +634,7 @@ impl FileSystemContext for TenfoldFs {
                 None => write_protected(),
             };
         };
+        uncached_open();
         let file = if create_options & FILE_DIRECTORY_FILE != 0 {
             fs::create_dir(&path).map_err(|e| {
                 if e.kind() == std::io::ErrorKind::AlreadyExists {
@@ -986,11 +990,7 @@ pub fn run() -> Result<()> {
         },
     };
 
-    let cache = oscache::kernel_cache(
-        args.kernel_cache,
-        args.trace.is_some(),
-        !args.writable.is_empty(),
-    );
+    let cache = oscache::kernel_cache(args.kernel_cache, args.trace.is_some());
     let mut params = VolumeParams::new();
     params
         .sector_size(4096)
@@ -1008,9 +1008,6 @@ pub fn run() -> Result<()> {
         Err(CacheOff::Trace) => {
             eprintln!("kernel cache: off (--trace logs the program's own reads)")
         }
-        Err(CacheOff::Writable) => eprintln!(
-            "kernel cache: off (--writable folders would be cached write-behind and miss outside changes)"
-        ),
         Err(CacheOff::Requested) => eprintln!("kernel cache: off"),
     }
     let mut host = FileSystemHost::<TenfoldFs, FineGuard>::new(params, fsys)
@@ -1064,6 +1061,23 @@ pub fn run() -> Result<()> {
         eprintln!("{}", os_stats.report());
     }
     Ok(())
+}
+
+/// Mark the open being answered as uncached (`Rsp.Create.Opened.DisableCache`): Windows
+/// then sends every read and write of it to the mount, so a passthrough file always
+/// shows the real file, while the store's files keep the kernel cache. Must run inside an
+/// Open/Create callback, on the WinFsp dispatcher thread that owns the response.
+fn uncached_open() {
+    // SAFETY: the dispatcher sets this thread-local context to its own request and
+    // response buffers before calling a handler (WinFsp `FspFileSystemDispatcherThread`)
+    // and zeroes the response per request; within a Create-kind handler `Rsp.Create.Opened`
+    // is the active union member, and only this flag bit is written.
+    unsafe {
+        let ctx = winfsp_sys::FspFileSystemGetOperationContext();
+        if let Some(rsp) = ctx.as_ref().and_then(|c| c.Response.as_mut()) {
+            rsp.Rsp.Create.Opened.set_DisableCache(1);
+        }
+    }
 }
 
 /// A quarter of the logical cores, between 2 and 4: the mounted program keeps the rest.
