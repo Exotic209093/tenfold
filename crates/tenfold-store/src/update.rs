@@ -99,7 +99,7 @@ pub fn update(store: &Path, src: &Path, opts: UpdateOptions) -> Result<UpdateRep
     let bounds = w.bounds();
     let unreal = w.unreal();
     let sizes: Vec<u64> = candidates.iter().map(|(f, _)| f.size).collect();
-    w.add_batched(&sizes, |k| {
+    w.add_batched("update", &sizes, |k| {
         let (f, old) = candidates[k];
         let Ok(data) = fs::read(src.join(&f.rel)) else {
             unreadable.fetch_add(1, Ordering::Relaxed);

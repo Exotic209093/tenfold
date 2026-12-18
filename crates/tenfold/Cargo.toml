@@ -8,16 +8,19 @@ repository.workspace = true
 
 [dependencies]
 anyhow = "1"
+# serve: stop cleanly on Ctrl+C.
+ctrlc = "3.5"
 clap = { version = "4", features = ["derive"] }
 rayon = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tenfold-share = { path = "../tenfold-share" }
 tenfold-store = { path = "../tenfold-store" }
 zstd = "0.13"
 
 [target.'cfg(windows)'.dependencies]
-# drop-cache: token privileges and the file cache flush.
-windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Memory", "Win32_System_Threading"] }
+# drop-cache: token privileges and the file cache flush; serve --keep-awake: power state.
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Memory", "Win32_System_Power", "Win32_System_Threading"] }
 
 [dev-dependencies]
 tempfile = "3"
