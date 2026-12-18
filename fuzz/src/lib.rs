@@ -164,3 +164,49 @@ pub fn codec_decompress(data: &[u8]) -> bool {
     let mut dst = vec![0u8; out_len];
     decompress_into(tag, src, &mut dst).is_ok()
 }
+
+/// Largest texture region the BCn bodies decode (the model codes a few MB/s).
+pub const MAX_REGION: usize = 64 * 1024;
+
+/// Texture region kinds, picked by a selector byte.
+const BCN_KINDS: [tenfold_store::unreal::texture::Bcn; 4] = {
+    use tenfold_store::unreal::texture::Bcn;
+    [Bcn::Bc1, Bcn::Bc3, Bcn::Bc4, Bcn::Bc5]
+};
+
+/// `id:u8 kind:u8 blocks_x:u16` then stored region bytes (at most `MAX_REGION`): undo
+/// transform `id` (planes, the BCn model, or an unknown id) on one region.
+pub fn unreal_region_undo(data: &[u8]) -> bool {
+    use tenfold_store::unreal::transform::Region;
+    let Some((head, stored)) = data.split_first_chunk::<4>() else {
+        return false;
+    };
+    let stored = &stored[..stored.len().min(MAX_REGION)];
+    let region = Region {
+        kind: BCN_KINDS[head[1] as usize % 4],
+        blocks_x: usize::from(u16::from_le_bytes([head[2], head[3]])),
+        range: 0..stored.len(),
+    };
+    let mut out = vec![0u8; stored.len()];
+    let ok = region.undo(head[0] % 4, stored, &mut out).is_ok();
+    let mut wrong = vec![0u8; stored.len() + 1];
+    assert!(region.undo(head[0] % 4, stored, &mut wrong).is_err());
+    ok
+}
+
+/// `kind:u8 blocks_x:u8` then mip bytes (at most `MAX_REGION`): the BCn model codes any
+/// bytes and decodes them back exactly.
+pub fn bcn_model_roundtrip(data: &[u8]) -> bool {
+    use tenfold_store::unreal::bcnmodel;
+    let Some((head, mip)) = data.split_first_chunk::<2>() else {
+        return false;
+    };
+    let mip = &mip[..mip.len().min(MAX_REGION)];
+    let kind = BCN_KINDS[head[0] as usize % 4];
+    let blocks_x = usize::from(head[1]);
+    let stream = bcnmodel::encode(kind, blocks_x, mip);
+    let mut out = vec![0u8; mip.len()];
+    bcnmodel::decode(kind, blocks_x, &stream, &mut out).expect("own stream decodes");
+    assert_eq!(out, mip);
+    true
+}

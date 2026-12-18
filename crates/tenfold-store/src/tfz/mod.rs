@@ -27,7 +27,7 @@
 //!
 //! The decoder is safe Rust: corrupt input returns an error or wrong bytes, never UB.
 
-mod cm;
+pub(crate) mod cm;
 pub mod filter;
 mod huffman;
 mod lanes;

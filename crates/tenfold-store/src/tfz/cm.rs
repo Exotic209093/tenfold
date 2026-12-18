@@ -96,16 +96,16 @@ const fn build_rate() -> [u32; 1024] {
 }
 
 /// Logistic squash: stretch-domain value (+-2047, 8 fractional bits) to a 12-bit probability.
-static SQUASH: [u16; 4096] = build_squash();
+pub(crate) static SQUASH: [u16; 4096] = build_squash();
 /// Inverse of `SQUASH`: 12-bit probability to the stretch domain.
-static STRETCH: [i16; 4096] = build_stretch();
+pub(crate) static STRETCH: [i16; 4096] = build_stretch();
 /// Counter adaptation rate by hit count: about 1 / (n + 1.5).
 static RATE: [u32; 1024] = build_rate();
 
 /// A counter slot after coding `bit`: the probability moves toward the bit by the rate
 /// for its hit count, and the count grows up to `limit`.
 #[inline(always)]
-fn next_slot(v: u32, bit: u32, limit: u32) -> u32 {
+pub(crate) fn next_slot(v: u32, bit: u32, limit: u32) -> u32 {
     let n = v & 1023;
     let p = (v >> 10) as i32;
     let diff = ((bit as i32) << 22) - p;
@@ -128,18 +128,18 @@ fn hash2(a: u32, b: u32) -> u32 {
 
 /// A binary arithmetic coder end: `code` encodes `bit` (encoder) or ignores it and
 /// returns the decoded bit (decoder). `p` is P(bit = 1) in 1..=4095.
-pub(super) trait BitIo {
+pub(crate) trait BitIo {
     fn code(&mut self, bit: u32, p: u32) -> u32;
 }
 
-pub(super) struct Encoder {
+pub(crate) struct Encoder {
     x1: u32,
     x2: u32,
     out: Vec<u8>,
 }
 
 impl Encoder {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             x1: 0,
             x2: u32::MAX,
@@ -147,7 +147,7 @@ impl Encoder {
         }
     }
 
-    pub(super) fn finish(mut self) -> Vec<u8> {
+    pub(crate) fn finish(mut self) -> Vec<u8> {
         self.out.extend_from_slice(&self.x1.to_be_bytes());
         self.out
     }
@@ -171,7 +171,7 @@ impl BitIo for Encoder {
     }
 }
 
-pub(super) struct Decoder<'a> {
+pub(crate) struct Decoder<'a> {
     x1: u32,
     x2: u32,
     x: u32,
@@ -180,7 +180,7 @@ pub(super) struct Decoder<'a> {
 }
 
 impl<'a> Decoder<'a> {
-    pub(super) fn new(buf: &'a [u8]) -> Self {
+    pub(crate) fn new(buf: &'a [u8]) -> Self {
         let mut d = Self {
             x1: 0,
             x2: u32::MAX,
@@ -202,7 +202,7 @@ impl<'a> Decoder<'a> {
     }
 
     /// A valid stream is consumed exactly: the encoder emits one byte per shift plus four.
-    pub(super) fn finish(self) -> Result<()> {
+    pub(crate) fn finish(self) -> Result<()> {
         ensure!(self.pos == self.buf.len(), "tfz cm stream length mismatch");
         Ok(())
     }

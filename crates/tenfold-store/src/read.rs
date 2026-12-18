@@ -262,9 +262,7 @@ impl Store {
                 .into_par_iter()
                 .try_for_each(|(chunks, dst)| self.read_part(chunks, dst, mode))?;
         }
-        if f.transform == crate::unreal::transform::ID {
-            crate::unreal::transform::undo(out)?;
-        }
+        crate::unreal::transform::undo_id(out, f.transform)?;
         Ok(())
     }
 
@@ -972,7 +970,7 @@ fn validate(index: &Index, packs: &HashMap<u32, Mmap>) -> Result<()> {
     for f in &index.files {
         check_rel_path(&f.path)?;
         ensure!(
-            f.transform == 0 || f.transform == crate::unreal::transform::ID,
+            crate::unreal::transform::known(f.transform),
             "file {} uses unknown transform {}",
             f.path,
             f.transform

@@ -68,3 +68,17 @@ path = "fuzz_targets/tfz_dict_roundtrip.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "unreal_region_undo"
+path = "fuzz_targets/unreal_region_undo.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bcn_model_roundtrip"
+path = "fuzz_targets/bcn_model_roundtrip.rs"
+test = false
+doc = false
+bench = false

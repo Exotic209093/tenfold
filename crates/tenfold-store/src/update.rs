@@ -21,6 +21,7 @@ use std::time::Instant;
 use anyhow::{ensure, Context, Result};
 
 use crate::index::FileEntry;
+use crate::unreal::transform::Choice;
 use crate::write::{
     cut, finish_commit, prepare_data, rollback_commit, Prepared, WriteOptions, Writer,
 };
@@ -32,7 +33,7 @@ pub struct UpdateOptions {
     /// built with so new chunks line up with the old ones.
     pub write: WriteOptions,
     /// Apply the Unreal package transform to new and changed files.
-    pub unreal: bool,
+    pub unreal: Choice,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -72,7 +73,7 @@ pub fn update(store: &Path, src: &Path, opts: UpdateOptions) -> Result<UpdateRep
     );
 
     let (w, old_files) = Writer::open_append(store, opts.write, before.clone())?;
-    let mut w = w.with_unreal_transform(opts.unreal);
+    let mut w = w.with_unreal(opts.unreal);
     let old_pos: HashMap<&str, usize> = old_files
         .iter()
         .enumerate()
