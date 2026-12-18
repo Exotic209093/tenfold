@@ -23,6 +23,8 @@ small stores built in temp directories.
 | `--prefetch-mib N` | 4096 | Compressed bytes of hot blocks past the prewarm budget to page in (0 = off). |
 | `--bg-threads N` | a quarter of the logical cores, 2 to 4 | Background decode threads (prewarm and read-ahead). |
 | `--readahead-blocks N` | 32 | Load-order read-ahead window, in hot-list blocks (0 = off). |
+| `--kernel-cache true\|false` | true | Let the Windows cache manager cache store files (below). Forced off by `--trace` and `--writable`. |
+| `--prewarm-os N` | off | With `--prewarm` and the kernel cache: after prewarm, read up to N MiB of the traced ranges through the volume, into the Windows cache (below). |
 | `--verbose` | off | Print each block decode, and the counters once the prewarm thread has finished paging in. |
 
 ## `--trace`: recording what a program reads
@@ -90,6 +92,69 @@ at the front of the list, so it also runs ahead of the prewarm decoders.
 read-ahead goes first, because it follows where the program is now. The default leaves
 at least three quarters of the cores to the program.
 
+## `--kernel-cache`: letting Windows cache the volume
+
+WinFsp marks a file cacheable (`FO_CACHE_SUPPORTED`, so cached reads and fast I/O are
+served in the kernel and never reach this process) only when all three hold (WinFsp
+`src/sys/create.c`, `FspFsvolCreateComplete`):
+
+- the volume's `FileInfoTimeout` is `FspTimeoutInfinity32` (`u32::MAX`; the `winfsp`
+  crate's `file_info_timeout` documents `u32::MAX` as enabling the cache manager);
+- the open is not unbuffered (`FILE_NO_INTERMEDIATE_BUFFERING`);
+- the open response does not set `DisableCache`. The user-mode WinFsp API never sets
+  it, so caching is all or nothing for the volume.
+
+`FileInfoTimeout` also covers file, volume, directory and security information
+(`fsctl.h`). The separate `VolumeInfoTimeout`, `DirInfoTimeout`, `SecurityTimeout`,
+`StreamInfoTimeout` and `EaTimeout` apply only with their `*TimeoutValid` bits set,
+which the crate's setters do not set; unset, they follow `FileInfoTimeout`, so one
+infinite timeout covers them all. That is correct for the store: it never changes
+while mounted.
+
+With `--kernel-cache true` (the default) the timeout is infinite; otherwise it is
+1000 ms and every read is a round trip into this process. Kernel caching is forced off:
+
+- **with `--trace`**: the cache manager reads ahead and serves repeat reads itself, so
+  the trace would log its fetches instead of the program's reads;
+- **with `--writable`**: passthrough files are real files that change. With caching on
+  (WinFsp 2.2), a file written through the mount was write-behind (right after close the
+  real file held zeros of the new size until the lazy writer ran), and changes made
+  outside the mount were never seen through it, even after reopening; setting
+  `FlushAndPurgeOnCleanup` fixed the first but not the second. With no per-file opt-out,
+  a mount with `--writable` runs uncached.
+
+Consequences:
+
+- **Memory is held twice**: decoded blocks in this process's block cache, and the same
+  bytes in the Windows cache (standby list) for files read through the volume. The block
+  cache default is unchanged.
+- **Counters see only reads that reach this process.** A read the Windows cache serves
+  is not counted as a foreground read, hit or miss; the cache manager's own reads (with
+  read-ahead) are.
+- Unbuffered opens (`FILE_FLAG_NO_BUFFERING`, `replay --unbuffered`) bypass the Windows
+  cache and always reach this process.
+- The Windows cache for a file outlives its handles: a file closed and reopened in the
+  same mount session is still served from it.
+
+## `--prewarm-os`: prewarming the Windows cache
+
+With `--prewarm <trace>` and the kernel cache on, `--prewarm-os N` reads the traced
+ranges through the mounted volume itself once prewarm has decoded the blocks within its
+budget: in trace order, each range clamped to its file, bytes already read skipped,
+pieces of at most 1 MiB, up to N MiB. The data then sits in the Windows cache, and the
+program's reads of it never leave the kernel. It is skipped (with a message) when the
+kernel cache is off.
+
+The reads run on their own thread, started after the WinFsp dispatcher, never on a
+dispatcher thread, and hold none of the mount's locks while they wait: to the dispatcher
+they are reads from another program. Ctrl+C stops the thread between reads and joins
+it before the dispatcher stops, so a read in flight completes. Files are opened one at a
+time and closed after their reads; the cache outlives the handle. Running
+`tenfold replay <trace> --root <mount>` after mounting does the same job from outside.
+
+Files opened this way are also scanned by an on-access virus scanner, which moves that
+cost out of the program's first opens.
+
 ## Read-ahead
 
 - **Along the load order.** When a foreground read needs the block at hot-list
@@ -149,7 +214,12 @@ prewarm: hot list <n> blocks (<MiB>), <n> within budget, <seconds | not finished
          (or "prewarm: off (no hot list)" without --prewarm, or before the hot list is ready)
 texture regions: <n> decoded (<MiB>), <n> cache hits (<n> after waiting for a decode in flight), errors <n>; region tables for <n> files, <n> files without one
 whole-file decodes: <n> (<MiB>), <n> from cached blocks
+prewarm-os: <reads> reads, <MiB> of <MiB> planned read through the volume, <seconds | not finished>, errors <n>
 ```
+
+The last line appears only with `--prewarm-os` (it is also printed when those reads
+finish). With the kernel cache on, every counter covers only reads that reached this
+process (see `--kernel-cache`).
 
 - **foreground reads**: read requests for store files and the bytes returned.
 - **hits / misses**: block lookups by foreground reads. A hit was served from the
@@ -176,8 +246,10 @@ Nothing is printed per read unless `--verbose` is set.
 ```sh
 # 1. Record: mount with a trace, start the game, reach the menu, quit, Ctrl+C.
 tenfold-mount store T: --trace load.trace
-# 2. Play from the store with prewarm along the recorded load.
-tenfold-mount store T: --prewarm load.trace
+#    (--trace turns the kernel cache off, so the trace holds the game's own reads.)
+# 2. Play from the store with prewarm along the recorded load, and the traced data
+#    already in the Windows cache.
+tenfold-mount store T: --prewarm load.trace --prewarm-os 1024
 ```
 
 The same trace feeds `tenfold ingest`, which can place the traced ranges at the front

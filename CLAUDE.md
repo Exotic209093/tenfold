@@ -66,8 +66,11 @@ up to hardware limits. All Rust. Public, MIT. Never commit private measurement d
   load-order read-ahead, unmount counters; lock order `inflight` then `cache`; transformed
   files read per texture region: cached region tables, byte-capped region LRU of once-cells,
   whole-file fallback without a table), `hot.rs` (trace to ordered hot block list),
-  `trace.rs` (`--trace`: 64 KiB pages, each logged once).
+  `trace.rs` (`--trace`: 64 KiB pages, each logged once),
+  `oscache.rs` (`--kernel-cache` decision: WinFsp caches only with FileInfoTimeout = u32::MAX,
+  off with `--trace`/`--writable`; `--prewarm-os` read plan and runner).
   `fs.rs` is the WinFsp glue and has no tests: check it with the smoke test in `docs/mount.md`.
+  Building it needs the MSVC toolchain and `LIBCLANG_PATH` (winfsp-sys runs bindgen).
 - `crates/tenfold-probe/` – read-only compressibility survey; `--every N` samples.
 - Corrupt-input hardening: `fuzz/` (libFuzzer targets; bodies in `fuzz/src/lib.rs`, shared
   with `crates/tenfold-store/tests/fuzz_corrupt.rs`, a deterministic mutator fuzzer with a

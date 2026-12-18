@@ -5,7 +5,7 @@ use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
 use std::os::windows::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -13,8 +13,9 @@ use anyhow::{bail, Context, Result};
 use clap::Parser;
 use tenfold_mount::blocks::{Blocks, Origin};
 use tenfold_mount::hot;
+use tenfold_mount::oscache::{self, CacheOff, OsStats};
 use tenfold_mount::trace::TraceLog;
-use tenfold_store::order::parse_trace;
+use tenfold_store::order::{parse_trace, Touch};
 use tenfold_store::Store;
 use windows::Win32::Foundation::{
     STATUS_DIRECTORY_NOT_EMPTY, STATUS_END_OF_FILE, STATUS_FILE_IS_A_DIRECTORY,
@@ -88,6 +89,18 @@ struct Args {
     /// (0 = off).
     #[arg(long, default_value_t = 32)]
     readahead_blocks: usize,
+    /// Let the Windows cache manager cache store files (WinFsp FileInfoTimeout =
+    /// infinite): repeat reads and read-ahead are served in the kernel without a round
+    /// trip to this process. Always off with `--trace`, which must log the program's
+    /// own reads, and with `--writable`, whose real files would be cached write-behind
+    /// and miss changes made outside the mount. `--kernel-cache false` turns it off.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    kernel_cache: bool,
+    /// After prewarm has decoded the hot blocks within its budget, read the traced
+    /// ranges through the mounted volume itself, in trace order, up to this many MiB,
+    /// so they sit in the Windows cache. Needs `--prewarm` and the kernel cache.
+    #[arg(long = "prewarm-os", value_name = "MIB", requires = "prewarm")]
+    prewarm_os_mib: Option<u64>,
 }
 
 enum NodeKind {
@@ -973,6 +986,11 @@ pub fn run() -> Result<()> {
         },
     };
 
+    let cache = oscache::kernel_cache(
+        args.kernel_cache,
+        args.trace.is_some(),
+        !args.writable.is_empty(),
+    );
     let mut params = VolumeParams::new();
     params
         .sector_size(4096)
@@ -983,8 +1001,18 @@ pub fn run() -> Result<()> {
         .unicode_on_disk(true)
         .persistent_acls(false)
         .post_cleanup_when_modified_only(true)
-        .file_info_timeout(1000)
+        .file_info_timeout(oscache::file_info_timeout(cache))
         .filesystem_name("tenfold");
+    match cache {
+        Ok(()) => eprintln!("kernel cache: on (Windows caches file data and info)"),
+        Err(CacheOff::Trace) => {
+            eprintln!("kernel cache: off (--trace logs the program's own reads)")
+        }
+        Err(CacheOff::Writable) => eprintln!(
+            "kernel cache: off (--writable folders would be cached write-behind and miss outside changes)"
+        ),
+        Err(CacheOff::Requested) => eprintln!("kernel cache: off"),
+    }
     let mut host = FileSystemHost::<TenfoldFs, FineGuard>::new(params, fsys)
         .context("create WinFsp file system")?;
     host.mount(args.mount.as_str()).context("mount")?;
@@ -999,14 +1027,42 @@ pub fn run() -> Result<()> {
         logical as f64 / stored.max(1) as f64
     );
 
+    // Started only now that the dispatcher runs: its reads go through the volume.
+    let os_stop = Arc::new(AtomicBool::new(false));
+    let os_stats = Arc::new(OsStats::default());
+    let mut os_thread = None;
+    if let (Some(trace), Some(mib)) = (&args.prewarm, args.prewarm_os_mib) {
+        if cache.is_err() {
+            eprintln!("prewarm-os: skipped, the kernel cache is off");
+        } else if mib > 0 {
+            os_thread = Some(spawn_prewarm_os(
+                blocks.clone(),
+                trace.clone(),
+                args.mount.clone(),
+                mib << 20,
+                os_stop.clone(),
+                os_stats.clone(),
+            )?);
+        }
+    }
+
     let (tx, rx) = std::sync::mpsc::channel();
     ctrlc_channel(tx)?;
     let _ = rx.recv();
     eprintln!("unmounting");
+    // Stop and join prewarm-os while the dispatcher still serves its read in flight.
+    os_stop.store(true, Ordering::Relaxed);
+    let os_ran = os_thread.is_some();
+    if let Some(t) = os_thread {
+        let _ = t.join();
+    }
     host.stop();
     host.unmount();
     blocks.stop();
     eprintln!("{}", blocks.stats().report());
+    if os_ran {
+        eprintln!("{}", os_stats.report());
+    }
     Ok(())
 }
 
@@ -1017,6 +1073,90 @@ fn default_bg_threads() -> usize {
 
 /// Largest `--prewarm` trace read (a hostile or runaway file is refused, not loaded).
 const MAX_TRACE_BYTES: u64 = 256 << 20;
+
+/// Read and parse a `--prewarm` trace; a missing, unreadable or oversized file is
+/// reported (prefixed with `who`) and gives None.
+fn read_trace(path: &Path, who: &str) -> Option<Vec<Touch>> {
+    match fs::metadata(path) {
+        Ok(m) if m.len() > MAX_TRACE_BYTES => {
+            eprintln!(
+                "{who}: {} is over {} MiB, ignored",
+                path.display(),
+                MAX_TRACE_BYTES >> 20
+            );
+            None
+        }
+        Ok(_) => match fs::read(path) {
+            Ok(b) => Some(parse_trace(&String::from_utf8_lossy(&b))),
+            Err(e) => {
+                eprintln!("{who}: read {}: {e}", path.display());
+                None
+            }
+        },
+        Err(e) => {
+            eprintln!("{who}: {}: {e}", path.display());
+            None
+        }
+    }
+}
+
+/// `--prewarm-os`: once prewarm has decoded its budgeted blocks, read the trace's
+/// ranges through the mounted volume (`root`), so the Windows cache holds them. Runs
+/// on its own thread, never a WinFsp dispatcher thread, and holds none of the mount's
+/// locks while it reads, so the dispatcher serves these reads like any other
+/// program's. Checks `stop` between reads; join it before stopping the dispatcher.
+fn spawn_prewarm_os(
+    blocks: Arc<Blocks>,
+    trace: PathBuf,
+    root: String,
+    budget: u64,
+    stop: Arc<AtomicBool>,
+    stats: Arc<OsStats>,
+) -> Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("tenfold-prewarm-os".into())
+        .spawn(move || {
+            let Some(touches) = read_trace(&trace, "prewarm-os") else {
+                return;
+            };
+            // Wait for the block prewarm (its budgeted blocks decoded), so these reads
+            // copy from the block cache instead of decoding on dispatcher threads.
+            while blocks.stats().prewarm_ms.load(Ordering::Relaxed) == u64::MAX {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let idx = blocks.store().index();
+            let paths = hot::path_map(idx);
+            let plan = oscache::plan(
+                &touches,
+                |p| paths.get(&hot::path_key(p)).map(|&i| idx.files[i].size),
+                budget,
+            );
+            let root = root.trim_end_matches(['\\', '/']).to_string();
+            let mut open: Option<(String, File)> = None;
+            oscache::run(&plan, &stop, &stats, |path, offset, buf| {
+                if open.as_ref().map(|(p, _)| p.as_str()) != Some(path) {
+                    open = None; // close the previous file before opening the next
+                    let full = format!("{root}\\{}", path.replace('/', "\\"));
+                    open = Some((path.to_string(), File::open(full)?));
+                }
+                let (_, f) = open.as_ref().expect("opened above");
+                let mut done = 0;
+                while done < buf.len() {
+                    let n = f.seek_read(&mut buf[done..], offset + done as u64)?;
+                    if n == 0 {
+                        return Err(std::io::ErrorKind::UnexpectedEof.into());
+                    }
+                    done += n;
+                }
+                Ok(())
+            });
+            eprintln!("{}", stats.report());
+        })
+        .context("spawn prewarm-os thread")
+}
 
 /// In the background: read the trace, resolve it to the hot list, start prewarm on the
 /// workers, then page in the compressed bytes of hot blocks. Mounting does not wait.
@@ -1033,28 +1173,9 @@ fn spawn_prewarm(
         .name("tenfold-prewarm".into())
         .spawn(move || {
             let t0 = Instant::now();
-            let text = match fs::metadata(&path) {
-                Ok(m) if m.len() > MAX_TRACE_BYTES => {
-                    eprintln!(
-                        "prewarm: {} is over {} MiB, ignored",
-                        path.display(),
-                        MAX_TRACE_BYTES >> 20
-                    );
-                    return;
-                }
-                Ok(_) => match fs::read(&path) {
-                    Ok(b) => String::from_utf8_lossy(&b).into_owned(),
-                    Err(e) => {
-                        eprintln!("prewarm: read {}: {e}", path.display());
-                        return;
-                    }
-                },
-                Err(e) => {
-                    eprintln!("prewarm: {}: {e}", path.display());
-                    return;
-                }
+            let Some(touches) = read_trace(&path, "prewarm") else {
+                return;
             };
-            let touches = parse_trace(&text);
             let hot = blocks.resolve_hot(&touches, threads);
             eprintln!(
                 "prewarm: {} trace lines -> {} hot blocks in {:.2} s ({} unmatched, {} empty, {} whole transformed files); budget {} MiB",
