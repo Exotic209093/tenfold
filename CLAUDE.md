@@ -7,7 +7,8 @@ up to hardware limits. All Rust. Public, MIT. Never commit private measurement d
 ## Map
 
 - `crates/tenfold-store/` – engine lib: `write.rs` (FastCDC + BLAKE3 dedup, 256 KiB blocks,
-  parallel compress, packs), `read.rs` (mmap packs, per-thread block LRU, validation),
+  parallel compress, packs; hot pass `add_hot_files`/`add_hot_from_store` stores the chunks
+  a range trace reads first, in trace order, before `add_files`), `read.rs` (mmap packs, per-thread block LRU, validation),
   `index.rs` (binary index format), `codec.rs` (lz4/zstd, raw fallback).
 - `crates/tenfold-store/src/tfz/` – own codec: `mod.rs` (LZ parse, stream format, decoder),
   `huffman.rs` (11-bit canonical Huffman, 6 interleaved streams, split length/symbol tables), `filter.rs` (reversible pre-filters,
@@ -33,9 +34,11 @@ up to hardware limits. All Rust. Public, MIT. Never commit private measurement d
 - `crates/tenfold-store/src/io.rs` – unbuffered (FILE_FLAG_NO_BUFFERING) aligned reads.
 - `crates/tenfold-store/src/repack.rs` – `repack(src_store, dst, opts)`: recompress a store
   into another codec/block size without the original files, BLAKE3-verified
-  (`Writer::add_from_store` in `write.rs`). `dedup.rs` – `dedup_report(index)`: whole-file
-  dups, chunk savings, near-duplicates. `order.rs` – order-file parsing/`apply_order` and
-  `procmon_paths` (Process Monitor CSV parser).
+  (`Writer::add_from_store` in `write.rs`; `repack_hot` = repack with a trace). `dedup.rs` – `dedup_report(index)`: whole-file
+  dups, chunk savings, near-duplicates. `order.rs` – traces (`Touch`, `parse_trace`,
+  `trace_line`: `path` or `path<TAB>offset<TAB>length`), `parse_order_file`/`apply_order`,
+  `PathMatcher`/`resolve_touches`, and Process Monitor CSV parsers `procmon_paths` and
+  `procmon_ranges` (64 KiB pages from `ReadFile` Detail). Format and use: `docs/trace.md`.
 - `crates/tenfold-store/src/update.rs` – `update(store, src, opts)`: incremental re-pack after a game patch
   (size+mtime fast path, BLAKE3 confirm, only unseen chunks appended in new packs; index v3 stores
   per-file mtime, v1/v2 still read). `gc.rs` – `gc(store, opts)`: rewrites mostly-garbage packs at
