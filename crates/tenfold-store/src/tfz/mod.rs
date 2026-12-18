@@ -24,6 +24,7 @@
 
 pub mod filter;
 mod huffman;
+mod optimal;
 
 use std::cell::RefCell;
 
@@ -63,6 +64,10 @@ impl Params {
             3 => (16, 16, true, true, 7),
             4 => (17, 64, true, true, 8),
             5 => (17, 256, true, true, 10),
+            // 6-9 use the optimal parser; depth bounds candidates per position.
+            6 => (17, 32, true, true, 31),
+            7 => (17, 128, true, true, 31),
+            8 => (17, 512, true, true, 31),
             _ => (17, 1024, true, true, 31),
         };
         Self {
@@ -178,6 +183,47 @@ impl<'a> Matcher<'a> {
             self.next_insert += 1;
         }
         self.next_insert = self.next_insert.max(i + 1);
+    }
+
+    /// Every useful match at `i` (inserting `i` first), in strictly increasing length:
+    /// repeat offsets first, then hash-chain candidates. Needs `depth > 1`.
+    fn find_all(&mut self, i: usize, reps: &[usize; 3], out: &mut Vec<Found>) {
+        out.clear();
+        let src = self.src;
+        let mut best = 0;
+        for &r in reps {
+            if r <= i {
+                let l = match_len(src, i - r, i);
+                if l >= MIN_MATCH && l > best {
+                    out.push(Found { len: l, off: r });
+                    best = l;
+                }
+            }
+        }
+        if i + MIN_MATCH > src.len() {
+            return;
+        }
+        let h = self.hash(i);
+        let mut cand = self.head[h];
+        if self.next_insert <= i {
+            self.insert_upto(i);
+        }
+        let mut depth = self.p.depth;
+        while cand != u32::MAX && depth > 0 {
+            let c = cand as usize;
+            if c >= i {
+                break;
+            }
+            if i + best < src.len() && src[c + best] == src[i + best] {
+                let l = match_len(src, c, i);
+                if l > best && l >= MIN_MATCH {
+                    out.push(Found { len: l, off: i - c });
+                    best = l;
+                }
+            }
+            cand = self.prev[c];
+            depth -= 1;
+        }
     }
 
     /// Best match at `i` (inserting `i` first), preferring repeat offsets.
@@ -356,8 +402,41 @@ fn choose_filter(src: &[u8], level: u8) -> filter::Filter {
 /// LZ-compress one block without a filter.
 fn compress_lz(src: &[u8], level: u8) -> Vec<u8> {
     assert!(src.len() <= MAX_BLOCK, "tfz block larger than 16 MiB");
-    let p = Params::for_level(level);
     let wide = src.len() > 1 << 16;
+    let (st, sequences) = if level >= 6 && src.len() >= MIN_MATCH + 8 {
+        // Learn symbol prices from a lazy parse, then parse by price.
+        let (first, _) = parse_lazy(src, Params::for_level(5), wide);
+        let prices = optimal::Prices::from_streams(&first);
+        let nice = match level {
+            6 => 64,
+            7 => 128,
+            8 => 256,
+            _ => 512,
+        };
+        optimal::parse(src, Params::for_level(level), nice, &prices, wide)
+    } else {
+        parse_lazy(src, Params::for_level(level), wide)
+    };
+
+    let mut out = Vec::with_capacity(src.len() / 2 + 64);
+    out.push(VERSION);
+    out.push(if wide { FLAG_WIDE_OFFSETS } else { 0 });
+    out.extend_from_slice(&sequences.to_le_bytes());
+    for s in [
+        &st.lits,
+        &st.tokens,
+        &st.off_lo,
+        &st.off_hi,
+        &st.off_top,
+        &st.extras,
+    ] {
+        write_section(&mut out, s);
+    }
+    out
+}
+
+/// Greedy/lazy hash-chain parse. Returns the streams and the sequence count.
+fn parse_lazy(src: &[u8], p: Params, wide: bool) -> (Streams, u32) {
     let mut st = Streams::default();
     let mut sequences = 0u32;
     let mut anchor = 0;
@@ -395,22 +474,7 @@ fn compress_lz(src: &[u8], level: u8) -> Vec<u8> {
         }
     }
     st.lits.extend_from_slice(&src[anchor..]);
-
-    let mut out = Vec::with_capacity(src.len() / 2 + 64);
-    out.push(VERSION);
-    out.push(if wide { FLAG_WIDE_OFFSETS } else { 0 });
-    out.extend_from_slice(&sequences.to_le_bytes());
-    for s in [
-        &st.lits,
-        &st.tokens,
-        &st.off_lo,
-        &st.off_hi,
-        &st.off_top,
-        &st.extras,
-    ] {
-        write_section(&mut out, s);
-    }
-    out
+    (st, sequences)
 }
 
 struct Cursor<'a> {
@@ -749,7 +813,7 @@ mod tests {
     #[test]
     fn round_trips_all_levels() {
         for data in corpus() {
-            for level in [1, 2, 3, 5, 9] {
+            for level in [1, 2, 3, 5, 6, 7, 9] {
                 let enc = compress(&data, level);
                 let mut out = vec![0u8; data.len()];
                 decompress(&enc, &mut out)

@@ -28,6 +28,10 @@ struct Args {
     #[arg(long, default_value_t = 64)]
     max_file_mib: u64,
 
+    /// Only measure files with this extension (case-insensitive, without the dot).
+    #[arg(long)]
+    ext: Option<String>,
+
     /// Measure only every Nth file, to sample very large folders cheaply.
     /// Dedup across files is underestimated when sampling.
     #[arg(long, default_value_t = 1)]
@@ -254,6 +258,11 @@ fn main() -> Result<()> {
         };
         if !entry.file_type().is_file() {
             continue;
+        }
+        if let Some(want) = &args.ext {
+            if extension_key(entry.path()) != want.to_ascii_lowercase() {
+                continue;
+            }
         }
         seen_files += 1;
         if !(seen_files - 1).is_multiple_of(args.every.max(1)) {
