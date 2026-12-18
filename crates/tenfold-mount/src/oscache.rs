@@ -1,6 +1,9 @@
 //! Windows file-cache support for the mount: whether WinFsp lets the cache manager
-//! serve reads (`--kernel-cache`), and the read plan of `--prewarm-os`, which reads
-//! traced ranges through the mounted volume so they sit in the Windows cache.
+//! serve reads (`--kernel-cache`), the read plan of `--prewarm-os`, which reads
+//! traced ranges through the mounted volume so they sit in the Windows cache,
+//! `--open-ahead`, which opens each traced file once on several threads so the
+//! on-access scanner's first-open check is paid at mount, and [`Settle`], which tells
+//! when all of the background phases have finished.
 //!
 //! WinFsp enables caching for a file (`FO_CACHE_SUPPORTED`, so cached reads and fast
 //! I/O never reach the file system process) only when the volume's `FileInfoTimeout`
@@ -16,9 +19,10 @@
 //! per-kind overrides apply only with their `*TimeoutValid` bits set, which the
 //! `winfsp` crate's setters do not set.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use tenfold_store::order::Touch;
 
@@ -148,39 +152,203 @@ impl OsStats {
     }
 }
 
-/// Perform `plan` in order with `read(path, offset, buf)` (fills `buf`, or fails),
-/// checking `stop` before each read. A failed read is counted and skipped.
-pub fn run(
+/// Run `f` on every item on `threads` threads (at least one, at most one per item),
+/// each with its own state from `init`. Items are claimed in order, so one thread runs
+/// them in order and more threads start the earliest first. `stop` is checked before
+/// each item. Returns when all claimed items are done.
+pub fn run_parallel<T: Sync, S>(
+    items: &[T],
+    threads: usize,
+    stop: &AtomicBool,
+    init: impl Fn() -> S + Sync,
+    f: impl Fn(&mut S, &T) + Sync,
+) {
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut state = init();
+        while !stop.load(Ordering::Relaxed) {
+            let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                break;
+            };
+            f(&mut state, item);
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 1..threads.clamp(1, items.len().max(1)) {
+            // A thread that cannot be started leaves its share to the others.
+            let _ = std::thread::Builder::new()
+                .name("tenfold-os-worker".into())
+                .spawn_scoped(s, work);
+        }
+        work();
+    });
+}
+
+/// Perform `plan` with `read(state, path, offset, buf)` (fills `buf`, or fails) on
+/// `threads` threads, claimed in plan order (see [`run_parallel`]); each thread keeps
+/// its own `state` from `init` (an open file). A failed read is counted and skipped.
+pub fn run<S>(
     plan: &[OsRead],
+    threads: usize,
     stop: &AtomicBool,
     stats: &OsStats,
-    mut read: impl FnMut(&str, u64, &mut [u8]) -> std::io::Result<()>,
+    init: impl Fn() -> S + Sync,
+    read: impl Fn(&mut S, &str, u64, &mut [u8]) -> std::io::Result<()> + Sync,
 ) {
-    let t0 = std::time::Instant::now();
+    let t0 = Instant::now();
     stats.planned.store(
         plan.iter().map(|r| r.range.end - r.range.start).sum(),
         Ordering::Relaxed,
     );
-    let mut buf = vec![0u8; PIECE as usize];
-    for r in plan {
-        if stop.load(Ordering::Relaxed) {
-            return;
-        }
-        let n = (r.range.end - r.range.start) as usize;
-        match read(&r.path, r.range.start, &mut buf[..n]) {
+    run_parallel(
+        plan,
+        threads,
+        stop,
+        || (init(), vec![0u8; PIECE as usize]),
+        |(state, buf), r| {
+            let n = (r.range.end - r.range.start) as usize;
+            match read(state, &r.path, r.range.start, &mut buf[..n]) {
+                Ok(()) => {
+                    stats.reads.fetch_add(1, Ordering::Relaxed);
+                    stats.bytes.fetch_add(n as u64, Ordering::Relaxed);
+                }
+                Err(_) => {
+                    stats.errors.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        },
+    );
+    if !stop.load(Ordering::Relaxed) {
+        stats
+            .ms
+            .store(t0.elapsed().as_millis() as u64, Ordering::Relaxed);
+        stats.done.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The files open-ahead opens: each trace path in the store (`known`), once, in order
+/// of first touch.
+pub fn open_list(touches: &[Touch], known: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut seen = HashSet::new();
+    touches
+        .iter()
+        .filter(|t| known(&t.path) && seen.insert(crate::hot::path_key(&t.path)))
+        .map(|t| t.path.clone())
+        .collect()
+}
+
+/// Open-ahead counters, printed at unmount.
+#[derive(Default)]
+pub struct OpenStats {
+    pub opened: AtomicU64,
+    pub errors: AtomicU64,
+    pub planned: AtomicU64,
+    pub threads: AtomicU64,
+    /// Milliseconds the opens took once started; valid when `done`.
+    pub ms: AtomicU64,
+    pub done: AtomicBool,
+}
+
+impl OpenStats {
+    pub fn report(&self) -> String {
+        let g = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        let state = if self.done.load(Ordering::Relaxed) {
+            format!("{:.2} s", g(&self.ms) as f64 / 1000.0)
+        } else {
+            "not finished".into()
+        };
+        format!(
+            "open-ahead: {} of {} files opened on {} threads, {}, errors {}",
+            g(&self.opened),
+            g(&self.planned),
+            g(&self.threads),
+            state,
+            g(&self.errors)
+        )
+    }
+}
+
+/// Open (and close) every file of `files` once with `open`, on `threads` threads, so
+/// an on-access scanner sees each file before the program does.
+pub fn open_ahead(
+    files: &[String],
+    threads: usize,
+    stop: &AtomicBool,
+    stats: &OpenStats,
+    open: impl Fn(&str) -> std::io::Result<()> + Sync,
+) {
+    let t0 = Instant::now();
+    stats.planned.store(files.len() as u64, Ordering::Relaxed);
+    stats.threads.store(
+        threads.clamp(1, files.len().max(1)) as u64,
+        Ordering::Relaxed,
+    );
+    run_parallel(
+        files,
+        threads,
+        stop,
+        || (),
+        |_, path| match open(path) {
             Ok(()) => {
-                stats.reads.fetch_add(1, Ordering::Relaxed);
-                stats.bytes.fetch_add(n as u64, Ordering::Relaxed);
+                stats.opened.fetch_add(1, Ordering::Relaxed);
             }
             Err(_) => {
                 stats.errors.fetch_add(1, Ordering::Relaxed);
             }
+        },
+    );
+    if !stop.load(Ordering::Relaxed) {
+        stats
+            .ms
+            .store(t0.elapsed().as_millis() as u64, Ordering::Relaxed);
+        stats.done.store(true, Ordering::Relaxed);
+    }
+}
+
+/// When the mount is settled: every background phase (block prewarm, open-ahead, OS
+/// prewarm) has finished. Each phase calls [`Settle::finish`] once, also when it gives up.
+pub struct Settle {
+    start: Instant,
+    pending: AtomicUsize,
+    /// Milliseconds from `start` to the last phase finishing; `u64::MAX` until then.
+    ms: AtomicU64,
+}
+
+impl Settle {
+    pub fn new(start: Instant, phases: usize) -> Self {
+        Self {
+            start,
+            pending: AtomicUsize::new(phases),
+            ms: AtomicU64::new(u64::MAX),
         }
     }
-    stats
-        .ms
-        .store(t0.elapsed().as_millis() as u64, Ordering::Relaxed);
-    stats.done.store(true, Ordering::Relaxed);
+
+    /// Mark one phase finished. The call that finishes the last one gets the time
+    /// since `start` (zero if `start` is still ahead); every other call gets None.
+    pub fn finish(&self) -> Option<Duration> {
+        let left = self.pending.fetch_sub(1, Ordering::AcqRel);
+        if left != 1 {
+            if left == 0 {
+                // More calls than phases: undo, and stay settled.
+                self.pending.store(0, Ordering::Release);
+            }
+            return None;
+        }
+        // Whole milliseconds, so the settled line and the unmount report agree.
+        let ms = Instant::now()
+            .saturating_duration_since(self.start)
+            .as_millis() as u64;
+        self.ms.store(ms, Ordering::Relaxed);
+        Some(Duration::from_millis(ms))
+    }
+
+    /// The time to settle, once settled.
+    pub fn settled(&self) -> Option<Duration> {
+        match self.ms.load(Ordering::Relaxed) {
+            u64::MAX => None,
+            ms => Some(Duration::from_millis(ms)),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -200,17 +368,24 @@ mod tests {
         );
         let stats = OsStats::default();
         let stop = AtomicBool::new(false);
-        let mut seen = Vec::new();
-        run(&plan, &stop, &stats, |p, off, buf| {
-            seen.push((p.to_string(), off, buf.len()));
-            if p == "b" {
-                Err(std::io::Error::other("x"))
-            } else {
-                Ok(())
-            }
-        });
+        let seen = std::sync::Mutex::new(Vec::new());
+        run(
+            &plan,
+            1,
+            &stop,
+            &stats,
+            || (),
+            |_, p, off, buf| {
+                seen.lock().unwrap().push((p.to_string(), off, buf.len()));
+                if p == "b" {
+                    Err(std::io::Error::other("x"))
+                } else {
+                    Ok(())
+                }
+            },
+        );
         assert_eq!(
-            seen,
+            seen.into_inner().unwrap(),
             [
                 ("a".to_string(), 0, 1 << 20),
                 ("a".to_string(), 1 << 20, 3),
@@ -225,9 +400,134 @@ mod tests {
 
         let stats = OsStats::default();
         stop.store(true, Ordering::Relaxed);
-        run(&plan, &stop, &stats, |_, _, _| panic!("read after stop"));
+        run(
+            &plan,
+            4,
+            &stop,
+            &stats,
+            || (),
+            |_, _, _, _| panic!("read after stop"),
+        );
         assert!(!stats.done.load(Ordering::Relaxed));
         assert!(stats.report().contains("not finished"));
+    }
+
+    #[test]
+    fn run_parallel_does_each_item_once_with_per_thread_state() {
+        let items: Vec<usize> = (0..1000).collect();
+        let stop = AtomicBool::new(false);
+        let done: Vec<AtomicUsize> = items.iter().map(|_| AtomicUsize::new(0)).collect();
+        let states = AtomicUsize::new(0);
+        run_parallel(
+            &items,
+            8,
+            &stop,
+            || states.fetch_add(1, Ordering::Relaxed),
+            |_, &i| {
+                done[i].fetch_add(1, Ordering::Relaxed);
+            },
+        );
+        assert!(done.iter().all(|c| c.load(Ordering::Relaxed) == 1));
+        let n = states.load(Ordering::Relaxed);
+        assert!((1..=8).contains(&n), "{n} thread states");
+        // Never more threads than items; zero threads still runs on the caller's.
+        let states = AtomicUsize::new(0);
+        let count = AtomicUsize::new(0);
+        run_parallel(
+            &items[..2],
+            0,
+            &stop,
+            || states.fetch_add(1, Ordering::Relaxed),
+            |_, _| {
+                count.fetch_add(1, Ordering::Relaxed);
+            },
+        );
+        assert_eq!(count.load(Ordering::Relaxed), 2);
+        assert_eq!(states.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn run_parallel_stops_between_items() {
+        let items: Vec<usize> = (0..10_000).collect();
+        let stop = AtomicBool::new(false);
+        let count = AtomicUsize::new(0);
+        run_parallel(
+            &items,
+            4,
+            &stop,
+            || (),
+            |_, _| {
+                if count.fetch_add(1, Ordering::Relaxed) == 10 {
+                    stop.store(true, Ordering::Relaxed);
+                }
+            },
+        );
+        // Each thread finishes at most the item it already claimed.
+        assert!(count.load(Ordering::Relaxed) <= 11 + 4);
+    }
+
+    #[test]
+    fn open_list_keeps_first_touch_order_once_per_file() {
+        let got = open_list(
+            &[
+                t("b", Some(0..10)),
+                t("missing", None),
+                t("A", None),
+                t("/b", Some(20..30)),
+                t("a", Some(1..2)),
+                t("e", None),
+            ],
+            |p| sizes(p).is_some(),
+        );
+        assert_eq!(got, ["b", "A", "e"]);
+    }
+
+    #[test]
+    fn open_ahead_counts_and_reports() {
+        let files: Vec<String> = ["a", "b", "bad", "c"].map(String::from).to_vec();
+        let stats = OpenStats::default();
+        let stop = AtomicBool::new(false);
+        open_ahead(&files, 3, &stop, &stats, |p| {
+            if p == "bad" {
+                Err(std::io::ErrorKind::NotFound.into())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(stats.opened.load(Ordering::Relaxed), 3);
+        assert_eq!(stats.errors.load(Ordering::Relaxed), 1);
+        let r = stats.report();
+        assert!(
+            r.starts_with("open-ahead: 3 of 4 files opened on 3 threads, "),
+            "{r}"
+        );
+        assert!(r.ends_with("errors 1"), "{r}");
+
+        let stats = OpenStats::default();
+        stop.store(true, Ordering::Relaxed);
+        open_ahead(&files, 2, &stop, &stats, |_| panic!("open after stop"));
+        assert!(stats
+            .report()
+            .contains("0 of 4 files opened on 2 threads, not finished"));
+    }
+
+    #[test]
+    fn settle_reports_once_when_the_last_phase_finishes() {
+        let s = Settle::new(Instant::now(), 3);
+        assert!(s.finish().is_none());
+        assert!(s.finish().is_none());
+        assert!(s.settled().is_none());
+        let took = s.finish();
+        assert!(took.is_some());
+        assert_eq!(s.settled(), took);
+        // Extra calls never report again.
+        assert!(s.finish().is_none());
+        assert!(s.finish().is_none());
+        assert!(s.settled().is_some());
+        // A start in the future gives zero, not a panic.
+        let later = Instant::now() + Duration::from_secs(60);
+        let s = Settle::new(later, 1);
+        assert_eq!(s.finish(), Some(Duration::ZERO));
     }
 
     fn t(path: &str, r: Option<Range<u64>>) -> Touch {
