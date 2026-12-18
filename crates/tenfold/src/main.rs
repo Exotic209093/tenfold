@@ -201,6 +201,9 @@ enum Cmd {
         /// Rows to list in the dedup report.
         #[arg(long, default_value_t = 10)]
         top: usize,
+        /// Also list where the stored bytes go, by file extension (`--top` rows).
+        #[arg(long)]
+        by_ext: bool,
     },
     /// Measure size and read speed against reading the original files.
     Bench {
@@ -885,7 +888,12 @@ fn main() -> Result<()> {
                 println!("store opens: ok (use --verify to also decode and check every file)");
             }
         }
-        Cmd::Stats { store, dedup, top } => {
+        Cmd::Stats {
+            store,
+            dedup,
+            top,
+            by_ext,
+        } => {
             let s = Store::open(&store)?;
             let idx = s.index();
             let raw = idx
@@ -920,6 +928,9 @@ fn main() -> Result<()> {
                 gb(s.stored_bytes()),
                 ratio(idx.logical_bytes(), s.stored_bytes())
             );
+            if by_ext {
+                print_by_ext(idx, top);
+            }
             if dedup {
                 print_dedup(&dedup_report(idx, top, 0.5));
             }
@@ -1146,6 +1157,85 @@ fn serve_cmd(store: &Path, opts: ServeOptions, keep_awake: bool) -> Result<()> {
     println!("stopped");
     drop(awake);
     Ok(())
+}
+
+/// Per file extension: logical bytes, bytes left after dedup and an estimate of the
+/// stored bytes. A chunk counts for the first file that lists it (later uses are
+/// dedup), and takes its share of its block's compressed size by length.
+#[derive(Default, Clone, Copy)]
+struct ExtRow {
+    files: u64,
+    logical: u64,
+    unique: u64,
+    stored: f64,
+}
+
+fn by_ext(idx: &tenfold_store::index::Index) -> Vec<(String, ExtRow)> {
+    let mut rows: std::collections::HashMap<String, ExtRow> = std::collections::HashMap::new();
+    let mut seen = vec![false; idx.chunks.len()];
+    for f in &idx.files {
+        let name = f.path.rsplit('/').next().unwrap_or(&f.path);
+        let ext = name
+            .rsplit_once('.')
+            .map_or(String::new(), |(_, e)| e.to_ascii_lowercase());
+        let row = rows.entry(ext).or_default();
+        row.files += 1;
+        row.logical += f.size;
+        for &c in &f.chunks {
+            let (Some(chunk), Some(first)) = (idx.chunks.get(c as usize), seen.get_mut(c as usize))
+            else {
+                continue;
+            };
+            if std::mem::replace(first, true) {
+                continue;
+            }
+            row.unique += u64::from(chunk.len);
+            if let Some(b) = idx.blocks.get(chunk.block as usize) {
+                row.stored += f64::from(b.clen) * f64::from(chunk.len) / f64::from(b.ulen.max(1));
+            }
+        }
+    }
+    let mut rows: Vec<_> = rows.into_iter().collect();
+    rows.sort_by(|a, b| {
+        b.1.stored
+            .total_cmp(&a.1.stored)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    rows
+}
+
+fn print_by_ext(idx: &tenfold_store::index::Index, top: usize) {
+    let rows = by_ext(idx);
+    let total: f64 = rows.iter().map(|r| r.1.stored).sum();
+    println!(
+        "\nstored bytes by extension (estimate; a chunk counts for the first file that has it)"
+    );
+    println!(
+        "{:<14} {:>8} {:>11} {:>11} {:>11} {:>6} {:>7} {:>7}",
+        "ext", "files", "logical", "unique", "stored", "share", "codec", "total"
+    );
+    for (ext, r) in rows.iter().take(top) {
+        println!(
+            "{:<14} {:>8} {:>11} {:>11} {:>11} {:>5.1}% {:>6.2}x {:>6.2}x",
+            if ext.is_empty() { "(none)" } else { ext },
+            r.files,
+            gb(r.logical),
+            gb(r.unique),
+            gb(r.stored as u64),
+            100.0 * r.stored / total.max(1.0),
+            r.unique as f64 / r.stored.max(1.0),
+            r.logical as f64 / r.stored.max(1.0),
+        );
+    }
+    if rows.len() > top {
+        let rest: f64 = rows.iter().skip(top).map(|r| r.1.stored).sum();
+        println!(
+            "{} more extensions: {} stored ({:.1}%)",
+            rows.len() - top,
+            gb(rest as u64),
+            100.0 * rest / total.max(1.0)
+        );
+    }
 }
 
 fn print_dedup(r: &DedupReport) {
