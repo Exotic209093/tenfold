@@ -2,6 +2,7 @@
 
 mod corpus;
 mod gauge;
+mod keep_awake;
 mod progress_line;
 mod replay;
 mod unreal_probe;
@@ -14,9 +15,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use keep_awake::KeepAwake;
 use progress_line::ProgressLine;
 use rayon::prelude::*;
 use serde::Serialize;
+use tenfold_share::serve::{random_token, ServeEvents, ServeOptions, ServeStats, Server, Transfer};
 use tenfold_share::{check_store, fetch, write_manifest, FetchOptions};
 use tenfold_store::dedup::{dedup_report, DedupReport};
 use tenfold_store::dict::{train_set, DictSet, TrainConfig, TrainParams};
@@ -134,6 +137,36 @@ enum Cmd {
         /// are present and correct.
         #[arg(long)]
         check: bool,
+    },
+    /// Serve one store over HTTP for `fetch`: a page with the fetch command,
+    /// manifest.json and the files it lists, under a random token. For a short-lived
+    /// personal transfer behind a tunnel or forwarded port; see docs/sharing.md.
+    Serve {
+        store: PathBuf,
+        /// Address to listen on (default 127.0.0.1:8080, for a tunnel client on this
+        /// machine). Only set it to listen on another interface on purpose.
+        #[arg(long)]
+        bind: Option<std::net::SocketAddr>,
+        /// Use this token (8+ letters, digits, '-' or '_') instead of a new random one,
+        /// so the URL stays the same across restarts and downloads can resume.
+        #[arg(long, conflicts_with = "no_token")]
+        token: Option<String>,
+        /// Serve without a token: anyone who finds the address can download.
+        #[arg(long)]
+        no_token: bool,
+        /// Public base URL to show (for example the tunnel's https:// address).
+        #[arg(long)]
+        public_url: Option<String>,
+        /// Extra download listed on the page, as NAME=PATH (repeatable), for example
+        /// --file tenfold.exe=target/release/tenfold.exe.
+        #[arg(long = "file", value_name = "NAME=PATH")]
+        files: Vec<String>,
+        /// Connections served at once.
+        #[arg(long, default_value_t = 32)]
+        max_connections: usize,
+        /// Keep the computer from sleeping while serving (Windows).
+        #[arg(long)]
+        keep_awake: bool,
     },
     /// Download a store from the URL of its manifest.json into a folder, resumably:
     /// run it again after any failure to continue.
@@ -766,6 +799,39 @@ fn main() -> Result<()> {
                 );
             }
         }
+        Cmd::Serve {
+            store,
+            bind,
+            token,
+            no_token,
+            public_url,
+            files,
+            max_connections,
+            keep_awake,
+        } => serve_cmd(
+            &store,
+            ServeOptions {
+                bind: bind.unwrap_or(ServeOptions::default().bind),
+                token: match (token, no_token) {
+                    (_, true) => None,
+                    (Some(t), false) => Some(t),
+                    (None, false) => Some(random_token()?),
+                },
+                public_url,
+                extra_files: files
+                    .iter()
+                    .map(|f| {
+                        let (name, path) = f
+                            .split_once('=')
+                            .with_context(|| format!("--file {f:?}: expected NAME=PATH"))?;
+                        Ok((name.to_string(), PathBuf::from(path)))
+                    })
+                    .collect::<Result<_>>()?,
+                max_connections,
+                ..ServeOptions::default()
+            },
+            keep_awake,
+        )?,
         Cmd::Fetch {
             url,
             dir,
@@ -984,6 +1050,80 @@ fn main() -> Result<()> {
         }
         Cmd::DropCache => replay::drop_cache::run()?,
     }
+    Ok(())
+}
+
+/// Prints one line per finished or aborted transfer and a periodic total.
+struct ServeLog {
+    start: Instant,
+}
+
+impl ServeEvents for ServeLog {
+    fn transfer(&self, t: &Transfer) {
+        let mib = t.sent as f64 / (1024.0 * 1024.0);
+        println!(
+            "[{:>7.0}s] {} {} bytes {}-{} sent {:.1} MiB in {:.1}s ({:.1} MiB/s){}",
+            self.start.elapsed().as_secs_f64(),
+            t.client,
+            t.path,
+            t.start,
+            t.end.saturating_sub(1),
+            mib,
+            t.seconds,
+            mib / t.seconds.max(0.001),
+            if t.complete { "" } else { " ABORTED" }
+        );
+    }
+
+    fn status(&self, s: &ServeStats) {
+        println!(
+            "[{:>7.0}s] total {} sent, {} requests, {} connections open",
+            self.start.elapsed().as_secs_f64(),
+            gb(s.bytes_sent),
+            s.requests,
+            s.connections
+        );
+    }
+}
+
+fn serve_cmd(store: &Path, opts: ServeOptions, keep_awake: bool) -> Result<()> {
+    let tokenless = opts.token.is_none();
+    let server = Server::new(store, opts)?;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = stop.clone();
+    ctrlc::set_handler(move || {
+        // A second Ctrl+C exits at once.
+        if flag.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            std::process::exit(130);
+        }
+    })
+    .context("install Ctrl+C handler")?;
+    let awake = keep_awake.then(KeepAwake::start);
+    match &awake {
+        Some(k) if k.active() => println!("keeping the computer awake while serving"),
+        Some(_) => eprintln!("--keep-awake is not supported here: disable sleep yourself"),
+        None => {}
+    }
+    let url = server.base_url()?;
+    println!(
+        "serving {} on http://{}",
+        store.display(),
+        server.local_addr()?
+    );
+    if tokenless {
+        eprintln!("warning: no token: anyone who can reach this address can download");
+    }
+    println!("give your friend this command:");
+    println!("  tenfold fetch {url}manifest.json <folder>");
+    println!("page: {url}");
+    println!("Ctrl+C to stop");
+    let log = ServeLog {
+        start: Instant::now(),
+    };
+    server.run(&stop, &log, Duration::from_secs(60))?;
+    log.status(&server.stats());
+    println!("stopped");
+    drop(awake);
     Ok(())
 }
 

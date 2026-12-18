@@ -60,12 +60,15 @@ up to hardware limits. All Rust. Public, MIT. Never commit private measurement d
   BLAKE3 checked) and resumable `restore_with` (temp files in `.tenfold-restore/`, renamed).
 - `crates/tenfold-share/` – sharing a store (`docs/sharing.md`): `manifest.rs`
   (`manifest.json`: build/write, hostile `Manifest::parse`, `check_store` for synced folders),
-  `fetch.rs` (ureq + rustls, `.part` + Range resume, stall timeout, backoff, redirect policy).
-  Tests run a std-only HTTP server on 127.0.0.1 (`tests/fetch.rs`).
+  `fetch.rs` (ureq + rustls, `.part` + Range resume, stall timeout, backoff, redirect policy),
+  `serve.rs` (std-only HTTP/1.1 server for one store: token prefix, exact route table from the
+  manifest, single ranges + ETag/If-Range, caps and timeouts; `ServeEvents` for transfer logs).
+  Tests run std-only HTTP servers on 127.0.0.1 (`tests/fetch.rs`, `tests/serve.rs`).
 - `crates/tenfold-store/src/reader.rs` – reader-thread pool (`TENFOLD_READERS`, default 16): deep-queue
   unbuffered reads of up to 8 MiB that overlap with decode; used by `ReadMode::Direct`.
 - `crates/tenfold/` – CLI: `ingest [--exclude pat --order-file list --hot-codec lz4 --hot-block-kib 256]`,
-  `repack --exclude`, `restore --resume`, `verify`, `manifest [--check]`, `fetch <url> <dir>`
+  `repack --exclude`, `restore --resume`, `verify`, `manifest [--check]`, `fetch <url> <dir>`,
+  `serve <store> [--token --bind --public-url --file N=P --keep-awake]` (`src/keep_awake.rs`)
   (progress line on stderr: `src/progress_line.rs`),
   (hot tier: `Writer::with_hot_tier`, `repack::repack_tiered`), `repack <src> <dst> [--codec
   tfz:6 --block-kib 16384]`, `stats [--dedup]`, `trace <procmon.csv> --root <dir>`

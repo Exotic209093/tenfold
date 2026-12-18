@@ -7,8 +7,8 @@ BLAKE3 hashes, and every long step can be interrupted and run again to continue.
 1. Pack the game, leaving out personal files (`ingest --exclude`), or clean an
    existing store (`repack --exclude`).
 2. Write the manifest (`manifest`).
-3. Transfer the store folder: upload it to a web host and `fetch` it, or copy it any
-   other way and `manifest --check` it.
+3. Transfer the store folder: upload it to a web host (or `serve` it from your own
+   computer) and `fetch` it, or copy it any other way and `manifest --check` it.
 4. Restore real files (`restore --resume`).
 5. Let the game's launcher verify its files.
 
@@ -95,6 +95,47 @@ tenfold fetch https://files.example.org/mygame/manifest.json "D:/Downloads/mygam
 - At the end the manifest is saved into the folder and the store is opened;
   `--verify` also decodes every file of the store and checks its hash.
 
+## 3a'. Or serve it from your own computer
+
+Instead of a web host, the owner can serve the store folder directly to one friend:
+
+```sh
+tenfold serve "E:/share/mygame" --keep-awake --file tenfold.exe=C:/tools/tenfold.exe
+```
+
+It prints the command to give the friend, for example
+`tenfold fetch http://127.0.0.1:8080/3f9c.../manifest.json <folder>`, and one line per
+finished or aborted transfer (file, byte range, bytes sent, seconds, client address),
+plus a total every minute. Ctrl+C stops it cleanly (a second Ctrl+C exits at once).
+
+- **What it serves:** a small page with the fetch command, `manifest.json`, the files
+  the manifest lists, and any `--file NAME=PATH` extras (for example the tenfold
+  executable). Nothing else: requests are looked up in a fixed table built at
+  start-up, never mapped onto the disk, and there are no folder listings. It refuses
+  to start if `manifest.json` is missing or its sizes do not match the folder: run
+  `tenfold manifest` first.
+- **Token:** everything is under `/<token>/`, a random 128-bit token made at start-up;
+  any other URL is a bare 404. The token changes every start, which breaks a friend's
+  resume after a restart, so pass `--token <value>` (8+ letters, digits, `-`, `_`) to
+  keep the same URL. `--no-token` turns it off (anyone who finds the address can
+  download).
+- **Reaching it:** it listens on `127.0.0.1:8080`, so only this computer can connect.
+  Put a tunnel in front (a tunnel client on this machine that gives you a public
+  `https://` address; pass that address as `--public-url` so the printed command uses
+  it), or forward a router port and listen on all interfaces with `--bind
+  0.0.0.0:8080`.
+- **Security:** plain HTTP protects the files' integrity only through the manifest
+  hashes (`fetch` rejects anything that does not match), not their privacy: anyone
+  on the path can read the traffic and the token. Prefer a tunnel that adds HTTPS.
+  The server is for a short-lived personal transfer, not a public mirror: stop it when
+  the download is done. It accepts only GET and HEAD, single byte ranges (with
+  `ETag`/`If-Range`, so a resumed download can never mix two versions of a file),
+  limits connections (`--max-connections`, default 32), request size and header
+  time, and never reads a request body.
+- **Sleep:** a computer that goes to sleep drops the transfer. `--keep-awake` asks
+  Windows to stay awake while serving (the screen may still turn off). On other
+  systems it prints that it is not supported: disable sleep yourself.
+
 ## 3b. Transfer any other way, and check
 
 If the folder arrives by a sync client (Google Drive for Desktop, Dropbox, OneDrive),
@@ -146,6 +187,7 @@ functions that take a `tenfold_store::Reporter` (progress snapshots and a
 `cancelled()` query) and return an error recognised by `tenfold_store::is_cancelled`
 when cancelled: `Writer::with_progress`, `Store::restore_with`,
 `repack::verify_store_with`, `repack::repack_with`, and in `tenfold-share`
-`write_manifest`, `check_store` and `fetch`. A cancelled ingest never leaves a folder
+`write_manifest`, `check_store` and `fetch`; `serve::Server` runs until a stop flag is
+set and reports transfers through `serve::ServeEvents`. A cancelled ingest never leaves a folder
 that opens as a store; a cancelled restore leaves only complete files at real paths;
 a cancelled fetch keeps its `.part` files for the next run.
