@@ -167,16 +167,108 @@ impl Store {
         }
     }
 
-    /// Fill `out` with the bytes of `chunks`, fetching blocks in batches.
+    /// If `chunks[k..]` starts with every chunk of one block, in order, return that
+    /// block and the index after its last chunk.
+    fn full_block_at(&self, chunks: &[u32], k: usize) -> Option<(u32, usize)> {
+        let first = &self.index.chunks[chunks[k] as usize];
+        if first.offset != 0 {
+            return None;
+        }
+        let ulen = self.index.blocks[first.block as usize].ulen;
+        let mut acc = 0u32;
+        for (t, &cid) in chunks.iter().enumerate().skip(k) {
+            let c = &self.index.chunks[cid as usize];
+            if c.block != first.block || c.offset != acc {
+                return None;
+            }
+            acc += c.len;
+            if acc == ulen {
+                return Some((first.block, t + 1));
+            }
+        }
+        None
+    }
+
+    /// Decode whole blocks straight into their place in `out`, skipping the cache.
+    /// `runs` are (block, output position) for blocks that are adjacent in one pack.
+    fn decode_direct(&self, runs: &[(u32, usize)], out: &mut [u8], mode: ReadMode) -> Result<()> {
+        let first = &self.index.blocks[runs[0].0 as usize];
+        let last = &self.index.blocks[runs[runs.len() - 1].0 as usize];
+        let span_start = first.offset;
+        let span_end = last.offset + u64::from(last.clen);
+        let decode = |span: &[u8], out: &mut [u8]| -> Result<()> {
+            for &(id, p) in runs {
+                let b = &self.index.blocks[id as usize];
+                let s = (b.offset - span_start) as usize;
+                codec::decompress_into(
+                    b.codec,
+                    &span[s..s + b.clen as usize],
+                    &mut out[p..p + b.ulen as usize],
+                )?;
+            }
+            Ok(())
+        };
+        match mode {
+            ReadMode::Mapped => {
+                let map = &self.packs[first.pack as usize];
+                decode(&map[span_start as usize..span_end as usize], out)
+            }
+            ReadMode::Direct => DIRECT.with(|cell| {
+                let mut state = cell.borrow_mut();
+                let DirectState { handles, buf } = &mut *state;
+                let span = read_direct(
+                    &self.dir, self.id, first.pack, span_start, span_end, handles, buf,
+                )?;
+                decode(span, out)
+            }),
+        }
+    }
+
+    /// Fill `out` with the bytes of `chunks`. Whole blocks used in order are decoded
+    /// straight into `out`; everything else goes through the per-thread cache.
     fn read_part(&self, chunks: &[u32], out: &mut [u8], mode: ReadMode) -> Result<()> {
         let mut pos = 0;
         let mut i = 0;
         let mut uniq: Vec<u32> = Vec::with_capacity(BATCH_BLOCKS);
+        let mut runs: Vec<(u32, usize)> = Vec::new();
         while i < chunks.len() {
+            // Fast path: a run of whole blocks, adjacent on disk.
+            runs.clear();
+            let (mut k, mut p) = (i, pos);
+            while k < chunks.len() {
+                let Some((b, next)) = self.full_block_at(chunks, k) else {
+                    break;
+                };
+                let blk = &self.index.blocks[b as usize];
+                if let Some(&(prev, _)) = runs.last() {
+                    let pb = &self.index.blocks[prev as usize];
+                    let first = &self.index.blocks[runs[0].0 as usize];
+                    let adjacent =
+                        blk.pack == pb.pack && blk.offset == pb.offset + u64::from(pb.clen);
+                    if !adjacent || blk.offset + u64::from(blk.clen) - first.offset > MAX_RUN_BYTES
+                    {
+                        break;
+                    }
+                }
+                runs.push((b, p));
+                p += blk.ulen as usize;
+                k = next;
+            }
+            if !runs.is_empty() {
+                self.decode_direct(&runs, out, mode)?;
+                pos = p;
+                i = k;
+                continue;
+            }
+
             uniq.clear();
             let mut batch_bytes = 0u64;
             let mut j = i;
             while j < chunks.len() {
+                // Stop the batch where a whole block starts, so the fast path takes it.
+                if j > i && self.full_block_at(chunks, j).is_some() {
+                    break;
+                }
                 let b = self.index.chunks[chunks[j] as usize].block;
                 if !uniq.contains(&b) {
                     let ulen = u64::from(self.index.blocks[b as usize].ulen);
@@ -283,38 +375,10 @@ impl Store {
             ReadMode::Direct => DIRECT.with(|cell| {
                 let mut state = cell.borrow_mut();
                 let DirectState { handles, buf } = &mut *state;
-                let key = (self.id, first.pack);
-                let idx = match handles.iter().position(|(k, _)| *k == key) {
-                    Some(i) => i,
-                    None => {
-                        let path = self.dir.join("packs").join(pack_name(first.pack));
-                        handles.push((key, open_unbuffered(&path)?));
-                        handles.len() - 1
-                    }
-                };
-                let aligned_start = span_start as usize / ALIGN * ALIGN;
-                let want = round_up(span_end as usize, ALIGN) - aligned_start;
-                if buf.as_ref().is_none_or(|x| x.len() < want) {
-                    *buf = Some(AlignedBuf::new(want));
-                }
-                let buf = buf.as_mut().expect("allocated above");
-                let need = span_end as usize - aligned_start;
-                let mut got = 0;
-                while got < need {
-                    let n = read_at(
-                        &handles[idx].1,
-                        (aligned_start + got) as u64,
-                        &mut buf.as_mut_slice()[got..want],
-                    )?;
-                    ensure!(n > 0, "pack ended before block end");
-                    got += n;
-                }
-                let lead = span_start as usize - aligned_start;
-                self.decode_run(
-                    run,
-                    &buf.as_slice()[lead..lead + (span_end - span_start) as usize],
-                    span_start,
-                )
+                let span = read_direct(
+                    &self.dir, self.id, first.pack, span_start, span_end, handles, buf,
+                )?;
+                self.decode_run(run, span, span_start)
             }),
         }
     }
@@ -374,6 +438,47 @@ impl Store {
             })
             .sum()
     }
+}
+
+/// Read pack bytes `[start, end)` with one unbuffered, sector-aligned read, reusing
+/// this thread's handle for the pack and its staging buffer.
+fn read_direct<'b>(
+    dir: &Path,
+    store_id: u64,
+    pack: u32,
+    start: u64,
+    end: u64,
+    handles: &mut Vec<((u64, u32), File)>,
+    buf: &'b mut Option<AlignedBuf>,
+) -> Result<&'b [u8]> {
+    let key = (store_id, pack);
+    let idx = match handles.iter().position(|(k, _)| *k == key) {
+        Some(i) => i,
+        None => {
+            let path = dir.join("packs").join(pack_name(pack));
+            handles.push((key, open_unbuffered(&path)?));
+            handles.len() - 1
+        }
+    };
+    let aligned_start = start as usize / ALIGN * ALIGN;
+    let want = round_up(end as usize, ALIGN) - aligned_start;
+    if buf.as_ref().is_none_or(|x| x.len() < want) {
+        *buf = Some(AlignedBuf::new(want));
+    }
+    let buf = buf.as_mut().expect("allocated above");
+    let need = end as usize - aligned_start;
+    let mut got = 0;
+    while got < need {
+        let n = read_at(
+            &handles[idx].1,
+            (aligned_start + got) as u64,
+            &mut buf.as_mut_slice()[got..want],
+        )?;
+        ensure!(n > 0, "pack ended before block end");
+        got += n;
+    }
+    let lead = start as usize - aligned_start;
+    Ok(&buf.as_slice()[lead..lead + (end - start) as usize])
 }
 
 /// Check every cross-reference so reads can index without panicking on a bad store.
