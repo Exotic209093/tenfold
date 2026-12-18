@@ -56,6 +56,72 @@ fn unreal_transform_round_trips_through_the_store() {
     assert!(store.index().files.iter().all(|f| f.transform == 0));
 }
 
+#[test]
+fn repack_keeps_the_transform_only_when_asked() {
+    use tenfold_store::repack::{repack_opts, RepackOptions};
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir_all(src.join("Content")).unwrap();
+    for (i, kind) in [Bcn::Bc1, Bcn::Bc3].into_iter().enumerate() {
+        let pkg = texture_package(kind, 256, 128, 5, i as u64);
+        fs::write(src.join(format!("Content/T{i}.uasset")), pkg).unwrap();
+    }
+    fs::write(src.join("Content/notes.txt"), b"plain file").unwrap();
+    let first = tmp.path().join("first");
+    ingest(&src, &first, true);
+    let store = Store::open(&first).unwrap();
+    assert_eq!(
+        store
+            .index()
+            .files
+            .iter()
+            .filter(|f| f.transform != 0)
+            .count(),
+        2
+    );
+
+    let opts = WriteOptions {
+        codec: Codec::Tfz(5),
+        ..WriteOptions::default()
+    };
+    let mut sizes = Vec::new();
+    for (name, unreal, expect) in [("kept", true, 2), ("dropped", false, 0)] {
+        let dst = tmp.path().join(name);
+        let how = RepackOptions {
+            unreal,
+            ..RepackOptions::default()
+        };
+        // repack_opts verifies every file of the new store against the source hashes.
+        let r = repack_opts(&store, &dst, opts, &how).unwrap();
+        assert_eq!(r.ingest.files, 3);
+        let out = Store::open(&dst).unwrap();
+        let transformed = out
+            .index()
+            .files
+            .iter()
+            .filter(|f| f.transform != 0)
+            .count();
+        assert_eq!(transformed, expect, "{name}");
+        let mut buf = Vec::new();
+        for (i, f) in out.index().files.iter().enumerate() {
+            assert!(out.verify_file(i, &mut buf).unwrap(), "{name} {}", f.path);
+            assert_eq!(
+                buf,
+                fs::read(src.join(&f.path)).unwrap(),
+                "{name} {}",
+                f.path
+            );
+        }
+        sizes.push(r.ingest.stored_bytes);
+    }
+    assert!(
+        sizes[0] < sizes[1],
+        "transform kept {} !< dropped {}",
+        sizes[0],
+        sizes[1]
+    );
+}
+
 /// Write synthetic texture packages (one to four textures each, up to a few tens of MiB)
 /// for manual checks, e.g. region decode through the mount (`docs/mount.md`):
 /// `TENFOLD_SYNTH_DIR=<empty folder> cargo test --release -p tenfold-store --test unreal

@@ -30,7 +30,7 @@ use tenfold_store::io::{
 use tenfold_store::order::{
     apply_order, parse_order_file, parse_trace, procmon_paths, procmon_ranges, trace_line,
 };
-use tenfold_store::repack::{repack_with, verify_store_with};
+use tenfold_store::repack::{repack_opts, verify_store_with, RepackOptions};
 use tenfold_store::update::{update, UpdateOptions};
 use tenfold_store::{
     clear_thread_caches, scan, scan_excluding, Codec, Exclude, Order, ReadMode, RestoreOptions,
@@ -102,6 +102,11 @@ enum Cmd {
         hot: HotArgs,
         #[command(flatten)]
         exclude: ExcludeArgs,
+        /// Store BCn texture mips of .uasset/.umap files as byte planes (lossless).
+        /// Give it when the source store was built with --unreal (`tenfold stats`
+        /// shows an "unreal" line): a repack without it writes those files plain.
+        #[arg(long)]
+        unreal: bool,
     },
     /// Turn a Process Monitor CSV export into an order file for `ingest --order-file`.
     Trace {
@@ -650,6 +655,7 @@ fn main() -> Result<()> {
             order_file,
             hot,
             exclude,
+            unreal,
         } => {
             let exclude = exclude.parse()?;
             let trace = match order_file {
@@ -669,7 +675,18 @@ fn main() -> Result<()> {
             let t = Instant::now();
             let line = Arc::new(ProgressLine::new());
             let tier = hot.tier(&opts);
-            let rr = repack_with(&s, &dst, opts, &trace, tier, &exclude, Some(line.clone()));
+            let rr = repack_opts(
+                &s,
+                &dst,
+                opts,
+                &RepackOptions {
+                    trace: &trace,
+                    hot_tier: tier,
+                    exclude: exclude.clone(),
+                    progress: Some(line.clone()),
+                    unreal,
+                },
+            );
             line.done();
             let rr = rr?;
             if !exclude.is_empty() {
@@ -877,6 +894,10 @@ fn main() -> Result<()> {
                 .filter(|b| b.codec == tenfold_store::codec::BlockCodec::Raw)
                 .count();
             println!("files   {}", idx.files.len());
+            let transformed = idx.files.iter().filter(|f| f.transform != 0).count();
+            if transformed > 0 {
+                println!("unreal  {transformed} files stored with the texture transform");
+            }
             println!("chunks  {}", idx.chunks.len());
             println!("blocks  {} ({raw} raw)", idx.blocks.len());
             println!(

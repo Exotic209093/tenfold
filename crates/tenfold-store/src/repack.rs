@@ -71,6 +71,53 @@ pub fn repack_with(
     exclude: &Exclude,
     progress: Option<Arc<dyn Reporter>>,
 ) -> Result<RepackReport> {
+    repack_opts(
+        src,
+        dst,
+        opts,
+        &RepackOptions {
+            trace,
+            hot_tier,
+            exclude: exclude.clone(),
+            progress,
+            unreal: false,
+        },
+    )
+}
+
+/// Everything a repack can vary besides the write options.
+#[derive(Clone, Default)]
+pub struct RepackOptions<'a> {
+    /// Hot pass first (see [`repack_hot`]); empty for none.
+    pub trace: &'a [Touch],
+    /// Codec and block size of the hot pass (see [`Writer::with_hot_tier`]).
+    pub hot_tier: Option<(Codec, usize)>,
+    /// Source files to leave out (see [`repack_with`]).
+    pub exclude: Exclude,
+    /// Progress and cancel (see [`Writer::with_progress`]).
+    pub progress: Option<Arc<dyn Reporter>>,
+    /// Store Unreal packages with the texture transform (see
+    /// [`Writer::with_unreal_transform`]). The source store hands out original bytes
+    /// whether or not it used the transform, so without this a repack of a transformed
+    /// store writes those files untransformed and gives up the transform's saving.
+    pub unreal: bool,
+}
+
+/// [`repack_with`] with every option, including the Unreal texture transform.
+pub fn repack_opts(
+    src: &Store,
+    dst: &Path,
+    opts: WriteOptions,
+    how: &RepackOptions<'_>,
+) -> Result<RepackReport> {
+    let RepackOptions {
+        trace,
+        hot_tier,
+        exclude,
+        progress,
+        unreal,
+    } = how;
+    let (trace, hot_tier, progress) = (*trace, *hot_tier, progress.clone());
     let files = &src.index().files;
     let kept: Vec<usize> = (0..files.len())
         .filter(|&i| !exclude.is_excluded(&files[i].path))
@@ -80,7 +127,7 @@ pub fn repack_with(
         .iter()
         .filter(|f| exclude.is_excluded(&f.path))
         .fold(0u64, |a, f| a.saturating_add(f.size));
-    let mut w = Writer::create(dst, opts)?;
+    let mut w = Writer::create(dst, opts)?.with_unreal_transform(*unreal);
     if let Some((codec, block_size)) = hot_tier {
         w = w.with_hot_tier(codec, block_size)?;
     }

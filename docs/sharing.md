@@ -55,6 +55,12 @@ byte for byte with a kept file stays, as part of the kept file. Trace lines
 (`--order-file`) naming excluded files are ignored. Keep `--codec` and `--block-kib`
 as the store was built (the defaults are `tfz:6` and 16 MiB blocks).
 
+If `tenfold stats` on the source store prints an `unreal` line, it was built with the
+texture transform: add `--unreal` to the repack, or those files are written plain and
+the new store is larger. A store that is only ever restored, never mounted, can use a
+slower, stronger level here, for example `--codec tfz:10`: the download gets smaller and
+only the restore pays for it.
+
 ## 2. Write the manifest
 
 ```sh
