@@ -25,6 +25,7 @@ small stores built in temp directories.
 | `--readahead-blocks N` | 32 | Load-order read-ahead window, in hot-list blocks (0 = off). |
 | `--kernel-cache true\|false` | true | Let the Windows cache manager cache store files (below). Forced off by `--trace`. |
 | `--prewarm-os N` | off | With `--prewarm` and the kernel cache: after prewarm, read up to N MiB of the traced ranges through the volume, into the Windows cache (below). |
+| `--open-ahead N` | half the logical cores, 2 to 8 | With `--prewarm`: open every traced file once through the volume on N threads, so the on-access scanner checks it before the program does (0 = off; below). |
 | `--verbose` | off | Print each block decode, and the counters once the prewarm thread has finished paging in. |
 
 ## `--trace`: recording what a program reads
@@ -174,8 +175,48 @@ it before the dispatcher stops, so a read in flight completes. Files are opened 
 time and closed after their reads; the cache outlives the handle. Running
 `tenfold replay <trace> --root <mount>` after mounting does the same job from outside.
 
-Files opened this way are also scanned by an on-access virus scanner, which moves that
-cost out of the program's first opens.
+The reads stay on one thread, in trace order. Measured on a synthetic set, four threads
+did not finish them sooner, and when the program started before they finished its opens
+took longer: it needs the earliest data first, which trace order gives it.
+
+## `--open-ahead`: paying the scanner's first-open cost at mount
+
+The first open of each file on a fresh mount waits for the on-access scanner (below,
+"The cost of first opens"); later opens in the same session do not, even after the handle
+was closed. With `--prewarm <trace>`, open-ahead opens each file of the trace once, in
+order of first touch, on `--open-ahead N` threads of its own, and closes it again. The
+opens mostly wait on the scanner, so threads overlap them: on a synthetic set of a few
+thousand traced files the opens took several times longer on one thread than on the
+default, and four times the default gained little more. The program's own first opens
+afterwards cost about as much as repeat opens.
+
+- It starts once the volume is mounted, **alongside** the block prewarm, not after it.
+  The scanner's head and tail reads decode the blocks they touch either way; waiting
+  for prewarm first only made the mount settle later.
+- It is separate from `--prewarm-os` and needs no memory budget: it works with
+  `--prewarm-os 0`, when memory is short, and with the kernel cache off (the scanner's
+  verdict does not depend on the kernel cache; measured, the opens still paid off).
+- It does not run with `--trace`: the trace must hold the program's opens and reads,
+  not the scanner's reads caused by the mount itself.
+- Same rules as `--prewarm-os`: own threads, never a dispatcher thread, no mount lock
+  held while an open waits; Ctrl+C stops it between files and joins it before the
+  dispatcher stops.
+- A program image the scanner has never seen before (a freshly built or updated
+  executable) was observed to get no benefit for its first minutes: its first opens were
+  scanned again, as if open-ahead had not run. Later runs of the same image benefited.
+
+## The settled line
+
+With `--prewarm`, the mount prints one line once the block prewarm, open-ahead and
+`--prewarm-os` (those that run) have all finished:
+
+```
+settled: <seconds> s after mount; prewarm is done, starting the program now gets its full benefit
+```
+
+A launcher can wait for this line before starting the program. A phase that cannot use
+its trace finishes at once, so a bad trace still settles. The unmount report repeats the
+time, or `settled: no` when unmounted before then.
 
 ## Read-ahead
 
@@ -263,7 +304,7 @@ choice is the user's; the mount changes nothing):
 | --- | --- | --- |
 | Do nothing | Every first open per session pays the scan | None |
 | `--prewarm <trace>` recorded through the mount | Removes the decode share of the scanner's reads | None |
-| Open the files ahead of the program (`--prewarm-os` does for traced files, one at a time; a tool opening them from several threads overlaps the scans, for a far smaller total) | Moves the scans before the program starts | None: every file is still scanned once per session |
+| Open the files ahead of the program (`--open-ahead`, on by default with `--prewarm`) | Moves the scans to mount time, overlapped on several threads | None: every file is still scanned once per session |
 | Defender exclusion of the mount path | Removes the scan on the mount | Nothing under that path is scanned on open or on execution. The store's files are byte-identical (BLAKE3-verified) to the files ingested, which real-time protection scanned when ingest opened them, but never with signatures newer than that |
 | Defender process exclusion for the program | Removes scans of files that program opens | Everything that program opens anywhere is unscanned, so a compromised or tampered program is not caught by on-access scanning |
 | Defender performance mode | Not applicable: Microsoft documents it for Dev Drive (ReFS) volumes only | |
@@ -282,11 +323,13 @@ prewarm: hot list <n> blocks (<MiB>), <n> within budget, <seconds | not finished
          (or "prewarm: off (no hot list)" without --prewarm, or before the hot list is ready)
 texture regions: <n> decoded (<MiB>), <n> cache hits (<n> after waiting for a decode in flight), errors <n>; region tables for <n> files, <n> files without one
 whole-file decodes: <n> (<MiB>), <n> from cached blocks
+open-ahead: <n> of <n> files opened on <n> threads, <seconds | not finished>, errors <n>
 prewarm-os: <reads> reads, <MiB> of <MiB> planned read through the volume, <seconds | not finished>, errors <n>
+settled: <seconds> s after mount   (or "settled: no (unmounted before prewarm finished)")
 ```
 
-The last line appears only with `--prewarm-os` (it is also printed when those reads
-finish). With the kernel cache on, every counter covers only reads that reached this
+The open-ahead and prewarm-os lines appear only when those run (each is also printed
+when it finishes); the settled line only with `--prewarm`. With the kernel cache on, every counter covers only reads that reached this
 process (see `--kernel-cache`).
 
 - **foreground reads**: read requests for store files and the bytes returned.
@@ -315,8 +358,9 @@ Nothing is printed per read unless `--verbose` is set.
 # 1. Record: mount with a trace, start the game, reach the menu, quit, Ctrl+C.
 tenfold-mount store T: --trace load.trace
 #    (--trace turns the kernel cache off, so the trace holds the game's own reads.)
-# 2. Play from the store with prewarm along the recorded load, and the traced data
-#    already in the Windows cache.
+# 2. Play from the store with prewarm along the recorded load, the traced files opened
+#    ahead (default) and the traced data already in the Windows cache. Start the game
+#    once the mount prints its settled line.
 tenfold-mount store T: --prewarm load.trace --prewarm-os 1024
 ```
 

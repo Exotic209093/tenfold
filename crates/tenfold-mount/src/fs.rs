@@ -13,7 +13,7 @@ use anyhow::{bail, Context, Result};
 use clap::Parser;
 use tenfold_mount::blocks::{Blocks, Origin};
 use tenfold_mount::hot;
-use tenfold_mount::oscache::{self, CacheOff, OsStats};
+use tenfold_mount::oscache::{self, CacheOff, OpenStats, OsStats, Settle};
 use tenfold_mount::trace::TraceLog;
 use tenfold_store::order::{parse_trace, Touch};
 use tenfold_store::Store;
@@ -103,6 +103,11 @@ struct Args {
     /// so they sit in the Windows cache. Needs `--prewarm` and the kernel cache.
     #[arg(long = "prewarm-os", value_name = "MIB", requires = "prewarm")]
     prewarm_os_mib: Option<u64>,
+    /// Open every file of the `--prewarm` trace once through the mounted volume, on
+    /// this many threads, so an on-access virus scanner checks each file before the
+    /// program opens it (0 = off). Default: half the logical cores, between 2 and 8.
+    #[arg(long = "open-ahead", value_name = "THREADS")]
+    open_ahead: Option<usize>,
 }
 
 enum NodeKind {
@@ -1024,43 +1029,187 @@ pub fn run() -> Result<()> {
         logical as f64 / stored.max(1) as f64
     );
 
-    // Started only now that the dispatcher runs: its reads go through the volume.
-    let os_stop = Arc::new(AtomicBool::new(false));
+    let mounted = Instant::now();
+
+    // Started only now that the dispatcher runs: their opens and reads go through the
+    // volume. Each runs on its own threads and is joined before the dispatcher stops.
+    let stop = Arc::new(AtomicBool::new(false));
     let os_stats = Arc::new(OsStats::default());
-    let mut os_thread = None;
-    if let (Some(trace), Some(mib)) = (&args.prewarm, args.prewarm_os_mib) {
-        if cache.is_err() {
-            eprintln!("prewarm-os: skipped, the kernel cache is off");
-        } else if mib > 0 {
-            os_thread = Some(spawn_prewarm_os(
+    let open_stats = Arc::new(OpenStats::default());
+    let mut threads = Vec::new();
+    let mut os_ran = false;
+    let mut open_ran = false;
+    let mut settle = None;
+    if let Some(trace) = &args.prewarm {
+        let os_mib = match args.prewarm_os_mib {
+            Some(_) if cache.is_err() => {
+                eprintln!("prewarm-os: skipped, the kernel cache is off");
+                0
+            }
+            m => m.unwrap_or(0),
+        };
+        let open_threads = match args.open_ahead.unwrap_or_else(default_open_threads) {
+            n if n > 0 && args.trace.is_some() => {
+                eprintln!("open-ahead: skipped, --trace logs the program's own opens");
+                0
+            }
+            n => n,
+        };
+        let phases = 1 + usize::from(os_mib > 0) + usize::from(open_threads > 0);
+        let st = Arc::new(Settle::new(mounted, phases));
+        threads.push(spawn_prewarm_watch(
+            blocks.clone(),
+            stop.clone(),
+            st.clone(),
+        )?);
+        if open_threads > 0 {
+            open_ran = true;
+            threads.push(spawn_open_ahead(
                 blocks.clone(),
                 trace.clone(),
                 args.mount.clone(),
-                mib << 20,
-                os_stop.clone(),
-                os_stats.clone(),
+                open_threads,
+                stop.clone(),
+                open_stats.clone(),
+                st.clone(),
             )?);
         }
+        if os_mib > 0 {
+            os_ran = true;
+            threads.push(spawn_prewarm_os(
+                blocks.clone(),
+                trace.clone(),
+                args.mount.clone(),
+                os_mib << 20,
+                stop.clone(),
+                os_stats.clone(),
+                st.clone(),
+            )?);
+        }
+        settle = Some(st);
     }
 
     let (tx, rx) = std::sync::mpsc::channel();
     ctrlc_channel(tx)?;
     let _ = rx.recv();
     eprintln!("unmounting");
-    // Stop and join prewarm-os while the dispatcher still serves its read in flight.
-    os_stop.store(true, Ordering::Relaxed);
-    let os_ran = os_thread.is_some();
-    if let Some(t) = os_thread {
+    // Stop and join the background openers and readers while the dispatcher still
+    // serves the requests they have in flight.
+    stop.store(true, Ordering::Relaxed);
+    for t in threads {
         let _ = t.join();
     }
     host.stop();
     host.unmount();
     blocks.stop();
     eprintln!("{}", blocks.stats().report());
+    if open_ran {
+        eprintln!("{}", open_stats.report());
+    }
     if os_ran {
         eprintln!("{}", os_stats.report());
     }
+    if let Some(st) = settle {
+        match st.settled() {
+            Some(d) => eprintln!("settled: {:.2} s after mount", d.as_secs_f64()),
+            None => eprintln!("settled: no (unmounted before prewarm finished)"),
+        }
+    }
     Ok(())
+}
+
+/// Mark a background phase finished; the last one prints the settled line.
+fn finish_phase(settle: &Settle) {
+    if let Some(d) = settle.finish() {
+        eprintln!(
+            "settled: {:.2} s after mount; prewarm is done, starting the program now gets its full benefit",
+            d.as_secs_f64()
+        );
+    }
+}
+
+/// Wait for the block prewarm to finish (or for its trace to fail), then finish its
+/// settle phase. Polls; never touches the volume.
+fn spawn_prewarm_watch(
+    blocks: Arc<Blocks>,
+    stop: Arc<AtomicBool>,
+    settle: Arc<Settle>,
+) -> Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("tenfold-prewarm-watch".into())
+        .spawn(move || {
+            if wait_prewarm(&blocks, &stop) {
+                finish_phase(&settle);
+            }
+        })
+        .context("spawn prewarm watch thread")
+}
+
+/// Wait until the block prewarm has decoded its budgeted blocks, or the prewarm thread
+/// gave up on its trace. False if `stop` came first.
+fn wait_prewarm(blocks: &Blocks, stop: &AtomicBool) -> bool {
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        let st = blocks.stats();
+        if st.prewarm_ms.load(Ordering::Relaxed) != u64::MAX
+            || PREWARM_GAVE_UP.load(Ordering::Relaxed)
+        {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// Set when the prewarm thread could not use its trace: nothing will be prewarmed.
+static PREWARM_GAVE_UP: AtomicBool = AtomicBool::new(false);
+
+/// `--prewarm-os` reads on one thread, in trace order: more threads did not finish
+/// sooner, and a program started before they finish needs the earliest data first.
+const OS_READ_THREADS: usize = 1;
+
+/// Half the logical cores, between 2 and 8: the opens mostly wait on the scanner, and
+/// the program usually starts after the mount has settled.
+fn default_open_threads() -> usize {
+    std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 8))
+}
+
+/// Open-ahead: open each file of the trace once through the mounted volume (`root`) on
+/// `threads` threads of its own (never a dispatcher thread, no mount lock held), so the
+/// on-access scanner's first-open check is paid now, in parallel. Checks `stop` between
+/// files; join it before stopping the dispatcher.
+fn spawn_open_ahead(
+    blocks: Arc<Blocks>,
+    trace: PathBuf,
+    root: String,
+    threads: usize,
+    stop: Arc<AtomicBool>,
+    stats: Arc<OpenStats>,
+    settle: Arc<Settle>,
+) -> Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("tenfold-open-ahead".into())
+        .spawn(move || {
+            let files = match read_trace(&trace, "open-ahead") {
+                Some(touches) => {
+                    let paths = hot::path_map(blocks.store().index());
+                    oscache::open_list(&touches, |p| paths.contains_key(&hot::path_key(p)))
+                }
+                None => Vec::new(),
+            };
+            // Alongside the block prewarm, not after it: the scanner's reads decode the
+            // blocks they need either way, and waiting for prewarm settled later.
+            let root = root.trim_end_matches(['\\', '/']).to_string();
+            oscache::open_ahead(&files, threads, &stop, &stats, |path| {
+                File::open(format!("{root}\\{}", path.replace('/', "\\"))).map(drop)
+            });
+            if stats.done.load(Ordering::Relaxed) {
+                eprintln!("{}", stats.report());
+                finish_phase(&settle);
+            }
+        })
+        .context("spawn open-ahead thread")
 }
 
 /// Mark the open being answered as uncached (`Rsp.Create.Opened.DisableCache`): Windows
@@ -1126,20 +1275,16 @@ fn spawn_prewarm_os(
     budget: u64,
     stop: Arc<AtomicBool>,
     stats: Arc<OsStats>,
+    settle: Arc<Settle>,
 ) -> Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("tenfold-prewarm-os".into())
         .spawn(move || {
-            let Some(touches) = read_trace(&trace, "prewarm-os") else {
-                return;
-            };
+            let touches = read_trace(&trace, "prewarm-os").unwrap_or_default();
             // Wait for the block prewarm (its budgeted blocks decoded), so these reads
             // copy from the block cache instead of decoding on dispatcher threads.
-            while blocks.stats().prewarm_ms.load(Ordering::Relaxed) == u64::MAX {
-                if stop.load(Ordering::Relaxed) {
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
+            if !wait_prewarm(&blocks, &stop) {
+                return;
             }
             let idx = blocks.store().index();
             let paths = hot::path_map(idx);
@@ -1149,25 +1294,35 @@ fn spawn_prewarm_os(
                 budget,
             );
             let root = root.trim_end_matches(['\\', '/']).to_string();
-            let mut open: Option<(String, File)> = None;
-            oscache::run(&plan, &stop, &stats, |path, offset, buf| {
-                if open.as_ref().map(|(p, _)| p.as_str()) != Some(path) {
-                    open = None; // close the previous file before opening the next
-                    let full = format!("{root}\\{}", path.replace('/', "\\"));
-                    open = Some((path.to_string(), File::open(full)?));
-                }
-                let (_, f) = open.as_ref().expect("opened above");
-                let mut done = 0;
-                while done < buf.len() {
-                    let n = f.seek_read(&mut buf[done..], offset + done as u64)?;
-                    if n == 0 {
-                        return Err(std::io::ErrorKind::UnexpectedEof.into());
+            let init = || None::<(String, File)>;
+            oscache::run(
+                &plan,
+                OS_READ_THREADS,
+                &stop,
+                &stats,
+                init,
+                |open, path, offset, buf| {
+                    if open.as_ref().map(|(p, _)| p.as_str()) != Some(path) {
+                        *open = None; // close the previous file before opening the next
+                        let full = format!("{root}\\{}", path.replace('/', "\\"));
+                        *open = Some((path.to_string(), File::open(full)?));
                     }
-                    done += n;
-                }
-                Ok(())
-            });
-            eprintln!("{}", stats.report());
+                    let (_, f) = open.as_ref().expect("opened above");
+                    let mut done = 0;
+                    while done < buf.len() {
+                        let n = f.seek_read(&mut buf[done..], offset + done as u64)?;
+                        if n == 0 {
+                            return Err(std::io::ErrorKind::UnexpectedEof.into());
+                        }
+                        done += n;
+                    }
+                    Ok(())
+                },
+            );
+            if stats.done.load(Ordering::Relaxed) {
+                eprintln!("{}", stats.report());
+                finish_phase(&settle);
+            }
         })
         .context("spawn prewarm-os thread")
 }
@@ -1188,6 +1343,7 @@ fn spawn_prewarm(
         .spawn(move || {
             let t0 = Instant::now();
             let Some(touches) = read_trace(&path, "prewarm") else {
+                PREWARM_GAVE_UP.store(true, Ordering::Relaxed);
                 return;
             };
             let hot = blocks.resolve_hot(&touches, threads);
