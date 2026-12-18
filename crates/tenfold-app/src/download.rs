@@ -1,0 +1,428 @@
+//! The Download screen's flow, without the UI: paste a link, check it, choose a
+//! folder, download with pause/resume and automatic retry, and finish with the
+//! manifest check.
+//!
+//! ```text
+//! Idle --check--> Checking --ok--> Ready --start--> Running --ok--> Done
+//!                    |               ^                 |  \--pause--> Paused --start--> Running
+//!                    |               |                 \--network failure--> Waiting --time--> Running
+//!                    \--error--> Failed <--other error-/
+//! ```
+//!
+//! A link checked while resuming (the app reopened during a download) goes on to
+//! Running by itself, and a network failure while checking it waits and tries again
+//! like the download does. [`Download::pending`] is what to save so that a restart
+//! resumes; [`Download::finished`] the store to offer for installing.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tenfold_share::Manifest;
+
+use crate::errors::{explain, Activity, Explained, Kind};
+use crate::format;
+use crate::job::{Job, Outcome};
+use crate::link;
+use crate::ops::{self, Downloaded, FolderState};
+use crate::settings::PendingDownload;
+use crate::space::{self, Need};
+
+/// A checked link and a folder to download it into.
+#[derive(Clone, Debug)]
+pub struct Prepared {
+    pub url: String,
+    pub dir: PathBuf,
+    pub manifest: Arc<Manifest>,
+    pub folder: FolderState,
+    pub need: Need,
+    /// Free space on the folder's drive (None if it could not be read).
+    pub free: Option<u64>,
+}
+
+impl Prepared {
+    fn new(url: String, dir: PathBuf, manifest: Arc<Manifest>) -> Self {
+        let folder = ops::folder_state(&dir, &manifest);
+        let need = ops::download_need(&dir, &manifest);
+        let free = space::free_space(&dir).ok();
+        Self {
+            url,
+            dir,
+            manifest,
+            folder,
+            need,
+            free,
+        }
+    }
+
+    /// Why the download cannot start in this folder, in plain words.
+    pub fn blocker(&self) -> Option<String> {
+        if self.dir.as_os_str().is_empty() {
+            return Some("Choose a folder to download into.".into());
+        }
+        if self.folder == FolderState::Other {
+            return Some(
+                "That folder already has other files in it. Choose an empty folder (a new one is fine)."
+                    .into(),
+            );
+        }
+        match self.free {
+            Some(free) if !self.need.fits(free) => Some(format!(
+                "Not enough free space on that drive: the download needs {} more, and {} is free. Free up space or choose a folder on another drive.",
+                format::bytes(self.need.required),
+                format::bytes(free)
+            )),
+            _ => None,
+        }
+    }
+}
+
+pub enum Stage {
+    Idle,
+    Checking(Job<Manifest>),
+    Ready(Prepared),
+    Running {
+        job: Job<Downloaded>,
+        prepared: Prepared,
+        /// Automatic retries so far (0 on a start by the user).
+        attempt: u32,
+    },
+    Paused(Prepared),
+    /// Waiting to try again after a network failure.
+    Waiting {
+        until: Instant,
+        attempt: u32,
+        error: Explained,
+        /// None: the link itself is to be checked again.
+        prepared: Option<Prepared>,
+    },
+    Done {
+        prepared: Prepared,
+        result: Downloaded,
+    },
+    Failed {
+        error: Explained,
+        prepared: Option<Prepared>,
+    },
+}
+
+/// The Download screen's state and what the user typed.
+pub struct Download {
+    pub stage: Stage,
+    /// The link as pasted.
+    pub link: String,
+    /// The folder as typed or chosen; empty for the suggested one.
+    pub dir: String,
+    /// Where new downloads go by default (a folder per store is made inside).
+    pub base_dir: PathBuf,
+    /// Go on to download once the link is checked (resuming after a restart).
+    auto_start: bool,
+    /// The user asked to pause (so a cancel ends in Paused, not Failed).
+    pausing: bool,
+    /// Link whose check is under way (normalised).
+    checking_url: String,
+    /// The saved download being picked up after a restart, until it runs again (so
+    /// it stays saved while its link cannot be reached yet).
+    resuming: Option<PendingDownload>,
+}
+
+impl Download {
+    pub fn new(base_dir: PathBuf) -> Self {
+        Self {
+            stage: Stage::Idle,
+            link: String::new(),
+            dir: String::new(),
+            base_dir,
+            auto_start: false,
+            pausing: false,
+            checking_url: String::new(),
+            resuming: None,
+        }
+    }
+
+    /// Pick up a download that was under way (or paused) when the app closed: check
+    /// its link again and, unless it was paused, carry on by itself.
+    pub fn resume(&mut self, p: &PendingDownload) {
+        self.link = p.url.clone();
+        self.dir = p.dir.display().to_string();
+        if self.begin_check().is_ok() {
+            self.auto_start = !p.paused;
+            self.resuming = Some(p.clone());
+        }
+    }
+
+    pub fn busy(&self) -> bool {
+        matches!(self.stage, Stage::Checking(_) | Stage::Running { .. })
+    }
+
+    /// Check the pasted link (fetch its manifest). Err with a message for a link that
+    /// is not one.
+    pub fn check(&mut self) -> Result<(), String> {
+        if self.busy() {
+            return Err("Already working.".into());
+        }
+        self.resuming = None;
+        self.begin_check()
+    }
+
+    fn begin_check(&mut self) -> Result<(), String> {
+        if self.busy() {
+            return Err("Already working.".into());
+        }
+        let url = link::manifest_url(&self.link).map_err(|e| e.to_string())?;
+        self.checking_url = url.clone();
+        self.auto_start = false;
+        self.stage = Stage::Checking(Job::spawn("check-link", move |s| {
+            ops::check_link(&url, &*s)
+        }));
+        Ok(())
+    }
+
+    /// The folder for `m`: the one typed, else `<base>/game-<id>` with an id from the
+    /// store's index, so the same store (even under a new link) goes to the same
+    /// folder and resumes there.
+    pub fn folder_for(&self, m: &Manifest) -> PathBuf {
+        folder_for(&self.dir, &self.base_dir, m)
+    }
+
+    /// Recompute the folder checks (after the folder changed, or space was freed).
+    pub fn refresh(&mut self) {
+        let (typed, base) = (&self.dir, &self.base_dir);
+        match &mut self.stage {
+            Stage::Ready(p) | Stage::Paused(p) => {
+                let dir = folder_for(typed, base, &p.manifest);
+                *p = Prepared::new(p.url.clone(), dir, p.manifest.clone());
+            }
+            Stage::Failed {
+                prepared: Some(p), ..
+            } => {
+                *p = Prepared::new(p.url.clone(), p.dir.clone(), p.manifest.clone());
+            }
+            _ => {}
+        }
+    }
+
+    /// The prepared download the stage holds, if any.
+    pub fn prepared(&self) -> Option<&Prepared> {
+        match &self.stage {
+            Stage::Ready(p) | Stage::Paused(p) => Some(p),
+            Stage::Running { prepared, .. } | Stage::Done { prepared, .. } => Some(prepared),
+            Stage::Waiting { prepared, .. } | Stage::Failed { prepared, .. } => prepared.as_ref(),
+            Stage::Idle | Stage::Checking(_) => None,
+        }
+    }
+
+    /// Start (or resume, or retry now). Err with the reason it cannot.
+    pub fn start(&mut self) -> Result<(), String> {
+        let attempt = match &self.stage {
+            Stage::Waiting { attempt, .. } => *attempt,
+            _ => 0,
+        };
+        if let Stage::Waiting { prepared: None, .. } = self.stage {
+            // Still need the link checked: check now, then go on.
+            self.begin_check()?;
+            self.auto_start = true;
+            return Ok(());
+        }
+        let p = match &self.stage {
+            Stage::Ready(p) | Stage::Paused(p) => p.clone(),
+            Stage::Waiting {
+                prepared: Some(p), ..
+            }
+            | Stage::Failed {
+                prepared: Some(p), ..
+            } => p.clone(),
+            _ => return Err("Check the link first.".into()),
+        };
+        // Folder and space may have changed since the check.
+        let p = Prepared::new(p.url, p.dir, p.manifest);
+        if let Some(why) = p.blocker() {
+            self.stage = Stage::Ready(p);
+            return Err(why);
+        }
+        self.pausing = false;
+        self.resuming = None;
+        let (url, dir) = (p.url.clone(), p.dir.clone());
+        self.stage = Stage::Running {
+            job: Job::spawn("download", move |s| ops::download(&url, &dir, &*s)),
+            prepared: p,
+            attempt,
+        };
+        Ok(())
+    }
+
+    /// Pause a running download (it stops within a few seconds; the next start
+    /// resumes it), or stop waiting for a retry.
+    pub fn pause(&mut self) {
+        match &self.stage {
+            Stage::Running { job, .. } => {
+                self.pausing = true;
+                job.cancel();
+            }
+            Stage::Waiting {
+                prepared: Some(p), ..
+            } => self.stage = Stage::Paused(p.clone()),
+            Stage::Waiting { prepared: None, .. } | Stage::Checking(_) => {
+                if let Stage::Checking(job) = &self.stage {
+                    job.cancel();
+                }
+                self.auto_start = false;
+                if let Some(r) = &mut self.resuming {
+                    r.paused = true;
+                }
+                self.stage = Stage::Idle;
+            }
+            _ => {}
+        }
+    }
+
+    /// Forget the current link and start over (not while running).
+    pub fn reset(&mut self) {
+        if !self.busy() {
+            self.stage = Stage::Idle;
+            self.auto_start = false;
+            self.resuming = None;
+        }
+    }
+
+    /// Advance: collect finished jobs, start a due retry. Call often (every frame).
+    pub fn tick(&mut self) {
+        match &mut self.stage {
+            Stage::Checking(job) => {
+                let Some(outcome) = job.poll() else { return };
+                let url = self.checking_url.clone();
+                match outcome {
+                    Outcome::Done(m) => {
+                        let m = Arc::new(m);
+                        let dir = self.folder_for(&m);
+                        // Show the folder that will be used, so it can be seen and changed.
+                        if self.dir.trim().is_empty() {
+                            self.dir = dir.display().to_string();
+                        }
+                        let p = Prepared::new(url, dir, m);
+                        self.stage = Stage::Ready(p);
+                        if self.auto_start {
+                            self.auto_start = false;
+                            // A blocker leaves it Ready with the reason shown.
+                            let _ = self.start();
+                        }
+                    }
+                    Outcome::Cancelled => self.stage = Stage::Idle,
+                    Outcome::Failed(e) => {
+                        let error = explain(&e, Activity::CheckLink);
+                        if self.auto_start && error.kind == Kind::Network {
+                            self.stage = Stage::Waiting {
+                                until: Instant::now() + ops::retry_delay(1),
+                                attempt: 1,
+                                error,
+                                prepared: None,
+                            };
+                        } else {
+                            self.auto_start = false;
+                            self.stage = Stage::Failed {
+                                error,
+                                prepared: None,
+                            };
+                        }
+                    }
+                }
+            }
+            Stage::Running {
+                job,
+                prepared,
+                attempt,
+            } => {
+                let Some(outcome) = job.poll() else { return };
+                let prepared = prepared.clone();
+                let attempt = *attempt;
+                self.stage = match outcome {
+                    Outcome::Done(result) => Stage::Done { prepared, result },
+                    Outcome::Cancelled => Stage::Paused(prepared),
+                    Outcome::Failed(e) => {
+                        let error = explain(&e, Activity::Download);
+                        if error.kind == Kind::Network && !self.pausing {
+                            let attempt = attempt + 1;
+                            Stage::Waiting {
+                                until: Instant::now() + ops::retry_delay(attempt),
+                                attempt,
+                                error,
+                                prepared: Some(prepared),
+                            }
+                        } else {
+                            Stage::Failed {
+                                error,
+                                prepared: Some(prepared),
+                            }
+                        }
+                    }
+                };
+                self.pausing = false;
+            }
+            Stage::Waiting { until, .. } if Instant::now() >= *until => {
+                // A blocker (say the disk filled up) leaves it Ready with the reason.
+                let _ = self.start();
+            }
+            _ => {}
+        }
+    }
+
+    /// Time until the next automatic retry.
+    pub fn retry_in(&self) -> Option<Duration> {
+        match &self.stage {
+            Stage::Waiting { until, .. } => Some(until.saturating_duration_since(Instant::now())),
+            _ => None,
+        }
+    }
+
+    /// What to save so a restart resumes: the download under way, paused or failed,
+    /// or the one being picked up after a restart.
+    pub fn pending(&self) -> Option<PendingDownload> {
+        let (p, paused) = match &self.stage {
+            Stage::Running { prepared, .. } => (prepared, false),
+            Stage::Waiting {
+                prepared: Some(p), ..
+            } => (p, false),
+            Stage::Paused(p) => (p, true),
+            Stage::Failed {
+                prepared: Some(p), ..
+            } => (p, true),
+            _ => return self.resuming.clone(),
+        };
+        Some(PendingDownload {
+            url: p.url.clone(),
+            dir: p.dir.clone(),
+            paused,
+        })
+    }
+
+    /// The downloaded and checked store, once done.
+    pub fn finished(&self) -> Option<&Path> {
+        match &self.stage {
+            Stage::Done { prepared, .. } => Some(&prepared.dir),
+            _ => None,
+        }
+    }
+}
+
+/// The folder for a download of `m`: `typed` if not empty, else `<base>/game-<id>`
+/// with an id from the store's index (see [`Download::folder_for`]).
+pub fn folder_for(typed: &str, base: &Path, m: &Manifest) -> PathBuf {
+    let typed = typed.trim();
+    if !typed.is_empty() {
+        return PathBuf::from(typed);
+    }
+    let id = m
+        .files
+        .iter()
+        .find(|e| e.path == "index.bin")
+        .map_or("store", |e| &e.blake3[..e.blake3.len().min(8)]);
+    base.join(format!("game-{id}"))
+}
+
+/// `%USERPROFILE%\Downloads\tenfold` (or `~/Downloads/tenfold`).
+pub fn default_base_dir() -> PathBuf {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    home.join("Downloads").join("tenfold")
+}

@@ -1,0 +1,46 @@
+[package]
+name = "tenfold-app"
+description = "Desktop app: pack, share, download, install and verify a tenfold store (Windows)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tenfold-share = { path = "../tenfold-share" }
+tenfold-store = { path = "../tenfold-store" }
+
+# The window, the folder dialogs and the Win32 calls exist only on Windows. Elsewhere the
+# crate builds and tests its plain modules without any GUI or system packages.
+[target.'cfg(windows)'.dependencies]
+# wgpu renders through Direct3D 12 (no redistributable). No persistence: the app keeps
+# its own small settings file.
+eframe = { version = "0.38.1", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "wgpu",
+] }
+rfd = "0.18"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[target.'cfg(windows)'.dev-dependencies]
+egui_kittest = { version = "0.38.1", features = ["wgpu"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
