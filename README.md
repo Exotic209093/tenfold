@@ -37,8 +37,10 @@ See [docs/research-plan.md](docs/research-plan.md) and [docs/prior-art.md](docs/
 ## Repository layout
 
 ```
+crates/tenfold-store/   storage engine: FastCDC dedup, compressed blocks, mmap read path
+crates/tenfold/         CLI: ingest, restore, stats, bench
 crates/tenfold-probe/   CLI that measures compressibility of a real folder
-docs/                   research plan, prior art, findings
+docs/                   research plan, architecture, prior art
 results/                published measurement runs (no private data)
 ```
 
@@ -60,7 +62,19 @@ The probe walks the folder, reads each file and reports, per file type:
 It only reads files. It never writes to the scanned folder.
 
 Before sharing a JSON result, check it: it contains file extensions and byte
-counts, not file names or contents.
+counts, not file names or contents. Use `--every N` to sample very large folders.
+
+## Benchmark the store
+
+```sh
+cargo run --release -p tenfold -- bench <folder> --store <empty-dir> --codec zstd:3
+```
+
+`bench` reads the folder natively twice, packs it into a store, reads the store twice,
+verifies every file against its BLAKE3 hash and prints the SIZE and SPEED ratios. It
+uses every CPU thread and reads the whole folder several times, so expect it to take a
+while on large folders. See [docs/architecture.md](docs/architecture.md) for what the
+speed numbers do and do not mean.
 
 ## Contributing
 

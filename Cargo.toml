@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/tenfold-probe"]
+members = ["crates/tenfold", "crates/tenfold-probe", "crates/tenfold-store"]
 
 [workspace.package]
 version = "0.1.0"

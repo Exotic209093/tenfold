@@ -1,0 +1,22 @@
+[package]
+name = "tenfold-store"
+description = "Content-addressed, deduplicating, compressed block store for tenfold"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow = "1"
+blake3 = "1"
+fastcdc = "3"
+# Without the safe-* features lz4_flex uses its faster unsafe paths; checked-decode keeps
+# decoding of corrupt input memory-safe. Every file is also verified by BLAKE3 in tests/bench.
+lz4_flex = { version = "0.11", default-features = false, features = ["std", "checked-decode"] }
+memmap2 = "0.9"
+rayon = "1"
+walkdir = "2"
+zstd = "0.13"
+
+[dev-dependencies]
+tempfile = "3"

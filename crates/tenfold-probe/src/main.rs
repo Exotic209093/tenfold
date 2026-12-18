@@ -28,6 +28,11 @@ struct Args {
     #[arg(long, default_value_t = 64)]
     max_file_mib: u64,
 
+    /// Measure only every Nth file, to sample very large folders cheaply.
+    /// Dedup across files is underestimated when sampling.
+    #[arg(long, default_value_t = 1)]
+    every: u64,
+
     /// Average content-defined chunk size in KiB (min = avg/4, max = avg*4).
     #[arg(long, default_value_t = 16)]
     chunk_kib: u32,
@@ -239,6 +244,7 @@ fn main() -> Result<()> {
     let mut total = Stats::default();
     let mut by_ext: BTreeMap<String, Stats> = BTreeMap::new();
     let mut skipped = 0u64;
+    let mut seen_files = 0u64;
     let started = Instant::now();
 
     for entry in WalkDir::new(&args.root).follow_links(false) {
@@ -247,6 +253,10 @@ fn main() -> Result<()> {
             continue;
         };
         if !entry.file_type().is_file() {
+            continue;
+        }
+        seen_files += 1;
+        if !(seen_files - 1).is_multiple_of(args.every.max(1)) {
             continue;
         }
         let Ok(data) = read_capped(entry.path(), cap) else {
@@ -262,7 +272,7 @@ fn main() -> Result<()> {
             .entry(extension_key(entry.path()))
             .or_default()
             .add(&s);
-        if total.files % 2000 == 0 {
+        if total.files.is_multiple_of(2000) {
             eprintln!(
                 "… {} files, {:.1} GB",
                 total.files,

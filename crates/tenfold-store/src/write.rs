@@ -1,0 +1,290 @@
+//! Ingest: chunk, dedup, pack into blocks, compress, append to pack files.
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::{ensure, Context, Result};
+use rayon::prelude::*;
+
+use crate::codec::{self, BlockCodec, Codec};
+use crate::index::{BlockEntry, ChunkEntry, FileEntry, Index};
+use crate::SourceFile;
+
+#[derive(Clone, Copy, Debug)]
+pub struct WriteOptions {
+    pub codec: Codec,
+    /// Average content-defined chunk size in bytes (min = avg/4, max = avg*4).
+    pub chunk_avg: u32,
+    /// Target uncompressed size of a block. Bigger blocks compress better but make
+    /// small random reads decode more.
+    pub block_size: usize,
+    /// Roll to a new pack file after this many bytes.
+    pub pack_size: u64,
+    /// Read and chunk files in batches of about this many bytes, in parallel.
+    pub batch_bytes: u64,
+}
+
+impl Default for WriteOptions {
+    fn default() -> Self {
+        Self {
+            codec: Codec::Zstd(3),
+            chunk_avg: 16 * 1024,
+            block_size: 256 * 1024,
+            pack_size: 1 << 30,
+            batch_bytes: 256 << 20,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct IngestReport {
+    pub files: u64,
+    pub skipped: u64,
+    pub logical_bytes: u64,
+    /// Bytes left after dedup, before compression.
+    pub unique_bytes: u64,
+    /// Pack bytes plus index bytes.
+    pub stored_bytes: u64,
+    pub blocks: u64,
+    pub raw_blocks: u64,
+}
+
+/// One file read, hashed and cut into chunks, ready for the sequential dedup step.
+struct Prepared {
+    rel: String,
+    data: Vec<u8>,
+    hash: [u8; 32],
+    chunks: Vec<(usize, usize, [u8; 32])>,
+}
+
+pub struct Writer {
+    dir: PathBuf,
+    opts: WriteOptions,
+    index: Index,
+    known: HashMap<[u8; 32], u32>,
+    cur_block: Vec<u8>,
+    /// Id the current open block will get when it is sealed.
+    open_block: u32,
+    sealed: Vec<(u32, Vec<u8>)>,
+    pack: Option<BufWriter<File>>,
+    pack_len: u64,
+    pack_bytes: u64,
+    report: IngestReport,
+}
+
+impl Writer {
+    /// Create a new store in `dir`, which must be missing or empty.
+    pub fn create(dir: &Path, opts: WriteOptions) -> Result<Self> {
+        if dir.exists() {
+            ensure!(
+                fs::read_dir(dir)?.next().is_none(),
+                "store directory {} is not empty",
+                dir.display()
+            );
+        }
+        ensure!(opts.chunk_avg >= 256, "chunk size too small");
+        ensure!(opts.block_size >= 4096, "block size too small");
+        fs::create_dir_all(dir.join("packs"))?;
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            opts,
+            index: Index::default(),
+            known: HashMap::new(),
+            cur_block: Vec::with_capacity(opts.block_size),
+            open_block: 0,
+            sealed: Vec::new(),
+            pack: None,
+            pack_len: 0,
+            pack_bytes: 0,
+            report: IngestReport::default(),
+        })
+    }
+
+    /// Add files (paths relative to `root`) in the given order. Unreadable files are
+    /// skipped and counted.
+    pub fn add_files(&mut self, root: &Path, files: &[SourceFile]) -> Result<()> {
+        let (min, avg, max) = (
+            (self.opts.chunk_avg / 4).max(64),
+            self.opts.chunk_avg,
+            self.opts.chunk_avg * 4,
+        );
+        let mut i = 0;
+        while i < files.len() {
+            let mut j = i;
+            let mut bytes = 0u64;
+            while j < files.len() && (j == i || bytes + files[j].size <= self.opts.batch_bytes) {
+                bytes += files[j].size;
+                j += 1;
+            }
+            let prepared: Vec<Option<Prepared>> = files[i..j]
+                .par_iter()
+                .map(|f| prepare(root, f, min, avg, max))
+                .collect();
+            for p in prepared {
+                match p {
+                    Some(p) => self.add_prepared(p),
+                    None => self.report.skipped += 1,
+                }
+            }
+            self.flush_sealed()?;
+            i = j;
+        }
+        Ok(())
+    }
+
+    fn add_prepared(&mut self, p: Prepared) {
+        let mut ids = Vec::with_capacity(p.chunks.len());
+        for (off, len, hash) in p.chunks {
+            let id = match self.known.get(&hash) {
+                Some(&id) => id,
+                None => {
+                    if !self.cur_block.is_empty()
+                        && self.cur_block.len() + len > self.opts.block_size
+                    {
+                        self.seal_block();
+                    }
+                    let id = self.index.chunks.len() as u32;
+                    self.index.chunks.push(ChunkEntry {
+                        hash,
+                        block: self.open_block,
+                        offset: self.cur_block.len() as u32,
+                        len: len as u32,
+                    });
+                    self.cur_block.extend_from_slice(&p.data[off..off + len]);
+                    self.known.insert(hash, id);
+                    self.report.unique_bytes += len as u64;
+                    id
+                }
+            };
+            ids.push(id);
+        }
+        self.report.files += 1;
+        self.report.logical_bytes += p.data.len() as u64;
+        self.index.files.push(FileEntry {
+            path: p.rel,
+            size: p.data.len() as u64,
+            hash: p.hash,
+            chunks: ids,
+        });
+    }
+
+    fn seal_block(&mut self) {
+        let block = std::mem::replace(
+            &mut self.cur_block,
+            Vec::with_capacity(self.opts.block_size),
+        );
+        self.sealed.push((self.open_block, block));
+        self.open_block += 1;
+    }
+
+    /// Compress sealed blocks in parallel, then append them in id order.
+    fn flush_sealed(&mut self) -> Result<()> {
+        if self.sealed.is_empty() {
+            return Ok(());
+        }
+        let codec = self.opts.codec;
+        let done: Vec<Result<CompressedBlock>> = std::mem::take(&mut self.sealed)
+            .into_par_iter()
+            .map(|(id, raw)| {
+                let (tag, out) = codec::compress(codec, &raw)?;
+                Ok((id, tag, out, raw.len() as u32))
+            })
+            .collect();
+        for r in done {
+            let (id, tag, out, ulen) = r?;
+            self.write_block(id, tag, &out, ulen)?;
+        }
+        Ok(())
+    }
+
+    fn write_block(&mut self, id: u32, tag: BlockCodec, bytes: &[u8], ulen: u32) -> Result<()> {
+        ensure!(
+            self.index.blocks.len() as u32 == id,
+            "blocks written out of order"
+        );
+        if self.pack.is_none() || self.pack_len + bytes.len() as u64 > self.opts.pack_size {
+            self.roll_pack()?;
+        }
+        let pack = self.pack.as_mut().expect("rolled above");
+        pack.write_all(bytes)?;
+        self.index.blocks.push(BlockEntry {
+            pack: self.index.packs - 1,
+            offset: self.pack_len,
+            clen: bytes.len() as u32,
+            ulen,
+            codec: tag,
+        });
+        self.pack_len += bytes.len() as u64;
+        self.pack_bytes += bytes.len() as u64;
+        self.report.blocks += 1;
+        if tag == BlockCodec::Raw {
+            self.report.raw_blocks += 1;
+        }
+        Ok(())
+    }
+
+    fn roll_pack(&mut self) -> Result<()> {
+        if let Some(mut old) = self.pack.take() {
+            old.flush()?;
+            old.get_ref().sync_all()?;
+        }
+        let path = self.dir.join("packs").join(pack_name(self.index.packs));
+        let file = File::create(&path).with_context(|| format!("create {}", path.display()))?;
+        self.pack = Some(BufWriter::with_capacity(1 << 20, file));
+        self.index.packs += 1;
+        self.pack_len = 0;
+        Ok(())
+    }
+
+    /// Flush everything, write the index atomically and return the report.
+    pub fn finish(mut self) -> Result<IngestReport> {
+        if !self.cur_block.is_empty() {
+            self.seal_block();
+        }
+        self.flush_sealed()?;
+        if let Some(mut pack) = self.pack.take() {
+            pack.flush()?;
+            pack.get_ref().sync_all()?;
+        }
+        let tmp = self.dir.join("index.tmp");
+        let mut w = BufWriter::new(File::create(&tmp)?);
+        self.index.encode(&mut w)?;
+        w.flush()?;
+        w.get_ref().sync_all()?;
+        drop(w);
+        fs::rename(&tmp, self.dir.join("index.bin"))?;
+        let index_bytes = fs::metadata(self.dir.join("index.bin"))?.len();
+        self.report.stored_bytes = self.pack_bytes + index_bytes;
+        Ok(self.report)
+    }
+}
+
+/// (block id, codec, encoded bytes, uncompressed length).
+type CompressedBlock = (u32, BlockCodec, Vec<u8>, u32);
+
+pub(crate) fn pack_name(id: u32) -> String {
+    format!("{id:05}.pack")
+}
+
+fn prepare(root: &Path, f: &SourceFile, min: u32, avg: u32, max: u32) -> Option<Prepared> {
+    let data = fs::read(root.join(&f.rel)).ok()?;
+    let hash = *blake3::hash(&data).as_bytes();
+    let chunks = if data.is_empty() {
+        Vec::new()
+    } else {
+        fastcdc::v2020::FastCDC::new(&data, min, avg, max)
+            .map(|c| {
+                let h = blake3::hash(&data[c.offset..c.offset + c.length]);
+                (c.offset, c.length, *h.as_bytes())
+            })
+            .collect()
+    };
+    Some(Prepared {
+        rel: f.rel.clone(),
+        data,
+        hash,
+        chunks,
+    })
+}

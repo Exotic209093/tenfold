@@ -1,0 +1,169 @@
+//! Block compression codecs.
+
+use std::cell::RefCell;
+use std::fmt;
+use std::str::FromStr;
+
+use anyhow::{anyhow, bail, ensure, Context, Result};
+
+/// Compression used when writing new blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Codec {
+    Lz4,
+    Zstd(i32),
+}
+
+impl FromStr for Codec {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "lz4" => Ok(Codec::Lz4),
+            "zstd" => Ok(Codec::Zstd(3)),
+            _ => {
+                let level = s
+                    .strip_prefix("zstd:")
+                    .context("codec must be lz4, zstd or zstd:<level>")?;
+                let level: i32 = level.parse().context("invalid zstd level")?;
+                ensure!(
+                    (-7..=22).contains(&level),
+                    "zstd level must be between -7 and 22"
+                );
+                Ok(Codec::Zstd(level))
+            }
+        }
+    }
+}
+
+impl fmt::Display for Codec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Codec::Lz4 => write!(f, "lz4"),
+            Codec::Zstd(level) => write!(f, "zstd:{level}"),
+        }
+    }
+}
+
+/// How one stored block is encoded. Persisted in the index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum BlockCodec {
+    Raw = 0,
+    Lz4 = 1,
+    Zstd = 2,
+}
+
+impl BlockCodec {
+    pub fn from_u8(v: u8) -> Result<Self> {
+        Ok(match v {
+            0 => BlockCodec::Raw,
+            1 => BlockCodec::Lz4,
+            2 => BlockCodec::Zstd,
+            _ => bail!("unknown block codec {v}"),
+        })
+    }
+}
+
+/// Blocks that save less than this percentage are stored raw, so reading them is a
+/// plain copy out of the memory-mapped pack. This keeps media and archives fast.
+const MIN_SAVING_PERCENT: usize = 3;
+
+thread_local! {
+    static ZSTD_CCTX: RefCell<Option<(i32, zstd::bulk::Compressor<'static>)>> =
+        const { RefCell::new(None) };
+    static ZSTD_DCTX: RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+        const { RefCell::new(None) };
+}
+
+/// Compress one block, falling back to raw storage when compression does not pay.
+pub fn compress(codec: Codec, data: &[u8]) -> Result<(BlockCodec, Vec<u8>)> {
+    let (tag, out) = match codec {
+        Codec::Lz4 => (BlockCodec::Lz4, lz4_flex::block::compress(data)),
+        Codec::Zstd(level) => (
+            BlockCodec::Zstd,
+            ZSTD_CCTX.with(|cell| -> Result<Vec<u8>> {
+                let mut slot = cell.borrow_mut();
+                if slot.as_ref().map(|(l, _)| *l) != Some(level) {
+                    *slot = Some((level, zstd::bulk::Compressor::new(level)?));
+                }
+                Ok(slot.as_mut().expect("set above").1.compress(data)?)
+            })?,
+        ),
+    };
+    if out.len() * 100 >= data.len() * (100 - MIN_SAVING_PERCENT) {
+        return Ok((BlockCodec::Raw, data.to_vec()));
+    }
+    Ok((tag, out))
+}
+
+/// Decode a block into `dst`, which must be exactly the uncompressed length.
+pub fn decompress_into(tag: BlockCodec, src: &[u8], dst: &mut [u8]) -> Result<()> {
+    let n = match tag {
+        BlockCodec::Raw => {
+            ensure!(src.len() == dst.len(), "raw block length mismatch");
+            dst.copy_from_slice(src);
+            src.len()
+        }
+        BlockCodec::Lz4 => {
+            lz4_flex::block::decompress_into(src, dst).map_err(|e| anyhow!("lz4: {e}"))?
+        }
+        BlockCodec::Zstd => ZSTD_DCTX.with(|cell| -> Result<usize> {
+            let mut slot = cell.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(zstd::bulk::Decompressor::new()?);
+            }
+            Ok(slot
+                .as_mut()
+                .expect("set above")
+                .decompress_to_buffer(src, dst)?)
+        })?,
+    };
+    ensure!(
+        n == dst.len(),
+        "block decoded to {n} bytes, expected {}",
+        dst.len()
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_codecs() {
+        assert_eq!("lz4".parse::<Codec>().unwrap(), Codec::Lz4);
+        assert_eq!("zstd".parse::<Codec>().unwrap(), Codec::Zstd(3));
+        assert_eq!("zstd:19".parse::<Codec>().unwrap(), Codec::Zstd(19));
+        assert!("zstd:99".parse::<Codec>().is_err());
+        assert!("gzip".parse::<Codec>().is_err());
+    }
+
+    #[test]
+    fn round_trips_every_codec() {
+        let data = b"tenfold block ".repeat(5000);
+        for codec in [Codec::Lz4, Codec::Zstd(1), Codec::Zstd(19)] {
+            let (tag, out) = compress(codec, &data).unwrap();
+            assert_ne!(tag, BlockCodec::Raw);
+            let mut back = vec![0u8; data.len()];
+            decompress_into(tag, &out, &mut back).unwrap();
+            assert_eq!(back, data);
+        }
+    }
+
+    #[test]
+    fn incompressible_is_stored_raw() {
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        let data: Vec<u8> = (0..100_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect();
+        let (tag, out) = compress(Codec::Zstd(3), &data).unwrap();
+        assert_eq!(tag, BlockCodec::Raw);
+        assert_eq!(out, data);
+    }
+}

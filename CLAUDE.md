@@ -1,14 +1,23 @@
 # tenfold
 
-Research repo: transparent storage compression aiming at ~10x space with near-native speed.
-Public, MIT. Never commit private measurement data (file names, contents).
+Research repo: transparent storage compression aiming at ~10x space and ~10x read speed,
+up to hardware limits. All Rust. Public, MIT. Never commit private measurement data
+(file names, contents, or stats from private work folders).
 
 ## Map
 
-- `crates/tenfold-probe/` – read-only CLI measuring entropy, lz4/zstd ratio + speed, FastCDC dedup per extension.
-- `docs/research-plan.md` – hypotheses H1-H5, phases 0-3, metrics.
-- `docs/prior-art.md` – related systems and codecs.
-- `results/` – published probe JSON runs, indexed in `results/README.md`.
+- `crates/tenfold-store/` – engine lib: `write.rs` (FastCDC + BLAKE3 dedup, 256 KiB blocks,
+  parallel compress, packs), `read.rs` (mmap packs, per-thread block LRU, validation),
+  `index.rs` (binary index format), `codec.rs` (lz4/zstd, raw fallback).
+- `crates/tenfold/` – CLI: `ingest`, `restore`, `stats`, `bench`.
+- `crates/tenfold-probe/` – read-only compressibility survey; `--every N` samples.
+- `docs/architecture.md` – speed model, components, roadmap M1-M7.
+- `docs/research-plan.md` – hypotheses H1-H5. `results/` – published runs only.
+
+## Benchmark rules
+
+- Put a bench store on the same drive type as the source, or the SPEED ratio is meaningless.
+- Heavy benchmarks (all threads, full disk) only when the user says go.
 
 ## Verify
 
