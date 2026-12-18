@@ -48,19 +48,27 @@ pub struct IngestReport {
     pub unique_bytes: u64,
     /// Pack bytes plus index bytes.
     pub stored_bytes: u64,
+    /// Pack bytes written by this run (all new pack files).
+    pub pack_bytes: u64,
+    /// Size of the index after this run.
+    pub index_bytes: u64,
     pub blocks: u64,
     pub raw_blocks: u64,
 }
 
 /// One file read, hashed and cut into chunks, ready for the sequential dedup step.
-struct Prepared {
-    rel: String,
+pub(crate) struct Prepared {
+    pub(crate) rel: String,
     /// Bytes to store: the file, or its transform when `transform != 0`.
-    data: Vec<u8>,
+    pub(crate) data: Vec<u8>,
     /// Hash and length of the original file.
-    hash: [u8; 32],
-    transform: u8,
-    chunks: Vec<(usize, usize, [u8; 32])>,
+    pub(crate) hash: [u8; 32],
+    pub(crate) transform: u8,
+    pub(crate) mtime: u64,
+    pub(crate) chunks: Vec<(usize, usize, [u8; 32])>,
+    /// An existing entry to keep as is (its chunks are already stored), with
+    /// `mtime` replaced. `data` and `chunks` are then empty.
+    pub(crate) reuse: Option<FileEntry>,
 }
 
 pub struct Writer {
@@ -96,31 +104,67 @@ impl Writer {
                 dir.display()
             );
         }
-        ensure!(opts.chunk_avg >= 256, "chunk size too small");
-        ensure!(opts.block_size >= 4096, "block size too small");
-        // `Store::open` rejects blocks over MAX_BLOCK_ULEN, so never write one. A chunk is
-        // at most 4x the average, and a lone chunk can exceed `block_size`.
-        let limit = MAX_BLOCK_ULEN as usize;
-        ensure!(opts.block_size <= limit, "block size over 16 MiB");
-        ensure!(
-            opts.chunk_avg as usize <= limit / 4,
-            "chunk size over 4 MiB"
-        );
+        check_options(&opts)?;
         fs::create_dir_all(dir.join("packs"))?;
-        Ok(Self {
+        Ok(Self::with_index(dir, opts, Index::default()))
+    }
+
+    /// Continue an existing store: new chunks go into new blocks in new pack files, and
+    /// chunks already in `index` are reused. Returns the writer, whose index has no
+    /// files, and the files `index` held; the caller adds back the ones to keep with
+    /// `keep_file` or re-adds them. Existing packs are never touched.
+    pub(crate) fn open_append(
+        dir: &Path,
+        opts: WriteOptions,
+        mut index: Index,
+    ) -> Result<(Self, Vec<FileEntry>)> {
+        check_options(&opts)?;
+        let files = std::mem::take(&mut index.files);
+        Ok((Self::with_index(dir, opts, index), files))
+    }
+
+    fn with_index(dir: &Path, opts: WriteOptions, index: Index) -> Self {
+        let known = index
+            .chunks
+            .iter()
+            .enumerate()
+            .map(|(id, c)| (c.hash, id as u32))
+            .collect();
+        Self {
             dir: dir.to_path_buf(),
             opts,
-            index: Index::default(),
-            known: HashMap::new(),
+            open_block: index.blocks.len() as u32,
+            index,
+            known,
             cur_block: Vec::with_capacity(opts.block_size),
-            open_block: 0,
             sealed: Vec::new(),
             pack: None,
             pack_len: 0,
             pack_bytes: 0,
             report: IngestReport::default(),
             unreal: false,
-        })
+        }
+    }
+
+    /// Add back an unchanged file of the store this writer continues.
+    pub(crate) fn keep_file(&mut self, entry: FileEntry) {
+        self.index.files.push(entry);
+    }
+
+    pub(crate) fn index(&self) -> &Index {
+        &self.index
+    }
+
+    pub(crate) fn files_mut(&mut self) -> &mut Vec<FileEntry> {
+        &mut self.index.files
+    }
+
+    pub(crate) fn unreal(&self) -> bool {
+        self.unreal
+    }
+
+    pub(crate) fn bounds(&self) -> (u32, u32, u32) {
+        self.chunk_bounds()
     }
 
     /// Add files (paths relative to `root`) in the given order. Unreadable files are
@@ -145,7 +189,7 @@ impl Writer {
             let mut data = Vec::new();
             src.read_file_into(files[k], &mut data)
                 .with_context(|| format!("read {} from source store", entry.path))?;
-            let p = prepare_data(entry.path.clone(), data, bounds, unreal);
+            let p = prepare_data(entry.path.clone(), data, entry.mtime, bounds, unreal);
             ensure!(
                 p.hash == entry.hash,
                 "{} does not match its hash in the source store",
@@ -165,7 +209,7 @@ impl Writer {
 
     /// Prepare items `0..sizes.len()` in parallel batches of about `batch_bytes`, then
     /// add them in order. `None` from `prep` counts as skipped.
-    fn add_batched<F>(&mut self, sizes: &[u64], prep: F) -> Result<()>
+    pub(crate) fn add_batched<F>(&mut self, sizes: &[u64], prep: F) -> Result<()>
     where
         F: Fn(usize) -> Result<Option<Prepared>> + Sync,
     {
@@ -192,6 +236,13 @@ impl Writer {
     }
 
     fn add_prepared(&mut self, p: Prepared) {
+        if let Some(mut entry) = p.reuse {
+            entry.mtime = p.mtime;
+            self.report.files += 1;
+            self.report.logical_bytes += entry.size;
+            self.index.files.push(entry);
+            return;
+        }
         let mut ids = Vec::with_capacity(p.chunks.len());
         for (off, len, hash) in p.chunks {
             let id = match self.known.get(&hash) {
@@ -224,6 +275,7 @@ impl Writer {
             size: p.data.len() as u64,
             hash: p.hash,
             transform: p.transform,
+            mtime: p.mtime,
             chunks: ids,
         });
     }
@@ -297,7 +349,17 @@ impl Writer {
     }
 
     /// Flush everything, write the index atomically and return the report.
-    pub fn finish(mut self) -> Result<IngestReport> {
+    pub fn finish(self) -> Result<IngestReport> {
+        let dir = self.dir.clone();
+        let report = self.commit()?;
+        finish_commit(&dir)?;
+        Ok(report)
+    }
+
+    /// Flush the new packs to disk, then replace the index atomically. When the store
+    /// already had an index, the old one stays as `index.prev` until `finish_commit`
+    /// (success) or `rollback_commit` (failure) is called.
+    pub(crate) fn commit(mut self) -> Result<IngestReport> {
         if !self.cur_block.is_empty() {
             self.seal_block();
         }
@@ -306,17 +368,81 @@ impl Writer {
             pack.flush()?;
             pack.get_ref().sync_all()?;
         }
-        let tmp = self.dir.join("index.tmp");
-        let mut w = BufWriter::new(File::create(&tmp)?);
-        self.index.encode(&mut w)?;
-        w.flush()?;
-        w.get_ref().sync_all()?;
-        drop(w);
-        fs::rename(&tmp, self.dir.join("index.bin"))?;
-        let index_bytes = fs::metadata(self.dir.join("index.bin"))?.len();
+        let index_bytes = commit_index(&self.dir, &self.index)?;
+        self.report.pack_bytes = self.pack_bytes;
+        self.report.index_bytes = index_bytes;
         self.report.stored_bytes = self.pack_bytes + index_bytes;
         Ok(self.report)
     }
+}
+
+fn check_options(opts: &WriteOptions) -> Result<()> {
+    ensure!(opts.chunk_avg >= 256, "chunk size too small");
+    ensure!(opts.block_size >= 4096, "block size too small");
+    // `Store::open` rejects blocks over MAX_BLOCK_ULEN, so never write one. A chunk is
+    // at most 4x the average, and a lone chunk can exceed `block_size`.
+    let limit = MAX_BLOCK_ULEN as usize;
+    ensure!(opts.block_size <= limit, "block size over 16 MiB");
+    ensure!(
+        opts.chunk_avg as usize <= limit / 4,
+        "chunk size over 4 MiB"
+    );
+    Ok(())
+}
+
+/// Replace `dir/index.bin` with `index`, crash-safe: the new index is written and
+/// fsynced as `index.tmp`, the current one is copied to `index.prev`, then `index.tmp`
+/// is renamed over `index.bin` (atomic). Any pack the new index names must already be
+/// durable. Returns the new index size.
+pub(crate) fn commit_index(dir: &Path, index: &Index) -> Result<u64> {
+    let tmp = dir.join("index.tmp");
+    let bin = dir.join("index.bin");
+    let mut w = BufWriter::new(File::create(&tmp)?);
+    index.encode(&mut w)?;
+    w.flush()?;
+    w.get_ref().sync_all()?;
+    let bytes = w.get_ref().metadata()?.len();
+    drop(w);
+    if bin.exists() {
+        let prev = dir.join("index.prev");
+        fs::copy(&bin, &prev).context("keep index.prev")?;
+        // Windows needs write access for FlushFileBuffers.
+        File::options()
+            .write(true)
+            .open(&prev)
+            .and_then(|f| f.sync_all())
+            .context("sync index.prev")?;
+    }
+    rename_retrying(&tmp, &bin).context("replace index.bin")?;
+    Ok(bytes)
+}
+
+/// `fs::rename`, retried briefly on "access denied": on Windows a virus scanner or
+/// indexer that has the target open can make an atomic replace fail for a moment.
+fn rename_retrying(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut tries = 0;
+    loop {
+        match fs::rename(from, to) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && tries < 40 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            r => return r,
+        }
+    }
+}
+
+/// The update succeeded: drop `index.prev`.
+pub(crate) fn finish_commit(dir: &Path) -> Result<()> {
+    match fs::remove_file(dir.join("index.prev")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
+/// The update failed after the index was replaced: put the old index back.
+pub(crate) fn rollback_commit(dir: &Path) -> Result<()> {
+    fs::rename(dir.join("index.prev"), dir.join("index.bin")).context("restore index.prev")
 }
 
 /// (block id, codec, encoded bytes, uncompressed length).
@@ -328,18 +454,31 @@ pub(crate) fn pack_name(id: u32) -> String {
 
 fn prepare(root: &Path, f: &SourceFile, bounds: (u32, u32, u32), unreal: bool) -> Option<Prepared> {
     let data = fs::read(root.join(&f.rel)).ok()?;
-    Some(prepare_data(f.rel.clone(), data, bounds, unreal))
+    Some(prepare_data(f.rel.clone(), data, f.mtime, bounds, unreal))
 }
 
 /// Hash `data` (the original bytes), optionally apply the Unreal transform, and cut it
 /// into content-defined chunks. `bounds` is (min, avg, max).
-fn prepare_data(
+pub(crate) fn prepare_data(
     rel: String,
-    mut data: Vec<u8>,
-    (min, avg, max): (u32, u32, u32),
+    data: Vec<u8>,
+    mtime: u64,
+    bounds: (u32, u32, u32),
     unreal: bool,
 ) -> Prepared {
     let hash = *blake3::hash(&data).as_bytes();
+    cut(rel, data, hash, mtime, bounds, unreal)
+}
+
+/// Like `prepare_data` for a file whose BLAKE3 `hash` is already known.
+pub(crate) fn cut(
+    rel: String,
+    mut data: Vec<u8>,
+    hash: [u8; 32],
+    mtime: u64,
+    (min, avg, max): (u32, u32, u32),
+    unreal: bool,
+) -> Prepared {
     let mut transform = 0;
     if unreal && unreal::transform::eligible_path(&rel) && unreal::transform::apply(&mut data) {
         transform = unreal::transform::ID;
@@ -359,6 +498,8 @@ fn prepare_data(
         data,
         hash,
         transform,
+        mtime,
         chunks,
+        reuse: None,
     }
 }

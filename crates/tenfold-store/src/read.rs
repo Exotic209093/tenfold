@@ -101,7 +101,9 @@ pub struct Store {
     id: u64,
     dir: PathBuf,
     index: Index,
-    packs: Vec<Mmap>,
+    /// The packs some block lives in, by pack number. Pack numbers nothing refers to
+    /// (removed by `gc`) have no file and no map.
+    packs: HashMap<u32, Mmap>,
     by_path: HashMap<String, usize>,
 }
 
@@ -110,16 +112,33 @@ impl Store {
         let buf = fs::read(dir.join("index.bin"))
             .with_context(|| format!("read index in {}", dir.display()))?;
         let index = Index::decode(&buf)?;
-        // No `with_capacity`: the pack count is untrusted and each missing pack file
-        // ends the loop with an error long before a huge count could matter.
-        let mut packs = Vec::new();
-        for p in 0..index.packs {
-            let path = dir.join("packs").join(pack_name(p));
-            let file = File::open(&path).with_context(|| format!("open {}", path.display()))?;
-            // SAFETY: packs are append-only and never modified once the index naming
-            // them is written. External modification while open is unsupported.
-            packs.push(unsafe { Mmap::map(&file)? });
+        // Only packs that blocks name are opened, so the untrusted pack count sizes
+        // nothing; an index naming a missing pack file fails on the first one.
+        let mut packs = HashMap::new();
+        let mut highest = None;
+        for (i, b) in index.blocks.iter().enumerate() {
+            ensure!(
+                b.pack < index.packs,
+                "block {i} names missing pack {}",
+                b.pack
+            );
+            highest = highest.max(Some(b.pack));
+            if let std::collections::hash_map::Entry::Vacant(slot) = packs.entry(b.pack) {
+                let path = dir.join("packs").join(pack_name(b.pack));
+                let file = File::open(&path).with_context(|| format!("open {}", path.display()))?;
+                // SAFETY: packs are append-only and never modified once the index naming
+                // them is written. External modification while open is unsupported.
+                slot.insert(unsafe { Mmap::map(&file)? });
+            }
         }
+        // Writers number packs densely and `gc` trims the count, so a count past the last
+        // pack in use means a damaged index.
+        ensure!(
+            index.packs as u64 <= highest.map_or(0, |h| u64::from(h) + 1),
+            "index claims {} packs but blocks use {}",
+            index.packs,
+            highest.map_or(0, |h| u64::from(h) + 1)
+        );
         validate(&index, &packs)?;
         let by_path = index
             .files
@@ -145,7 +164,23 @@ impl Store {
     }
 
     pub fn stored_bytes(&self) -> u64 {
-        self.packs.iter().map(|m| m.len() as u64).sum()
+        self.packs.values().map(|m| m.len() as u64).sum()
+    }
+
+    /// Bytes of pack `pack` (empty if it does not exist).
+    fn pack(&self, pack: u32) -> &[u8] {
+        self.packs.get(&pack).map_or(&[][..], |m| &m[..])
+    }
+
+    /// The stored (compressed) bytes of one block, for copying it without recoding.
+    pub fn raw_block(&self, block: u32) -> Result<&[u8]> {
+        let b = self
+            .index
+            .blocks
+            .get(block as usize)
+            .with_context(|| format!("no block {block}"))?;
+        let start = b.offset as usize;
+        Ok(&self.pack(b.pack)[start..start + b.clen as usize])
     }
 
     /// Decode one whole block into `out` (resized to its length) through the map.
@@ -159,7 +194,7 @@ impl Store {
         out.clear();
         out.resize(b.ulen as usize, 0);
         let start = b.offset as usize;
-        let src = &self.packs[b.pack as usize][start..start + b.clen as usize];
+        let src = &self.pack(b.pack)[start..start + b.clen as usize];
         codec::decompress_into(b.codec, src, out)
     }
 
@@ -261,7 +296,7 @@ impl Store {
         };
         match mode {
             ReadMode::Mapped => {
-                let map = &self.packs[first.pack as usize];
+                let map = self.pack(first.pack);
                 decode(&map[span_start as usize..span_end as usize], out)
             }
             ReadMode::Direct => {
@@ -433,7 +468,7 @@ impl Store {
                     let dst = &mut out[pos..pos + c.len as usize];
                     if mode == ReadMode::Mapped && b.codec == BlockCodec::Raw {
                         let base = b.offset as usize;
-                        dst.copy_from_slice(&self.packs[b.pack as usize][base + s..base + e]);
+                        dst.copy_from_slice(&self.pack(b.pack)[base + s..base + e]);
                     } else {
                         let key = (self.id, c.block);
                         let blk = &cache
@@ -506,7 +541,7 @@ impl Store {
         let span_end = last.offset + last.clen as u64;
         match mode {
             ReadMode::Mapped => {
-                let map = &self.packs[first.pack as usize];
+                let map = self.pack(first.pack);
                 self.decode_run(
                     run,
                     &map[span_start as usize..span_end as usize],
@@ -577,10 +612,10 @@ impl Store {
 }
 
 /// Check every cross-reference so reads can index without panicking on a bad store.
-fn validate(index: &Index, packs: &[Mmap]) -> Result<()> {
+fn validate(index: &Index, packs: &HashMap<u32, Mmap>) -> Result<()> {
     for (i, b) in index.blocks.iter().enumerate() {
         let pack = packs
-            .get(b.pack as usize)
+            .get(&b.pack)
             .with_context(|| format!("block {i} names missing pack {}", b.pack))?;
         // checked_add: a corrupt offset near u64::MAX must not wrap past this check.
         ensure!(

@@ -13,11 +13,13 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use rayon::prelude::*;
 use serde::Serialize;
 use tenfold_store::dedup::{dedup_report, DedupReport};
+use tenfold_store::gc::{gc, GcOptions};
 use tenfold_store::io::{
     open_unbuffered, read_at, read_file_unbuffered, round_up, AlignedBuf, ALIGN,
 };
 use tenfold_store::order::{apply_order, parse_order_file, procmon_paths};
 use tenfold_store::repack::repack;
+use tenfold_store::update::{update, UpdateOptions};
 use tenfold_store::{
     clear_thread_caches, scan, Codec, Order, ReadMode, SourceFile, Store, WriteOptions, Writer,
 };
@@ -41,6 +43,22 @@ enum Cmd {
         /// Unlisted files follow in the --order order. See docs/trace.md.
         #[arg(long)]
         order_file: Option<PathBuf>,
+    },
+    /// Bring a store up to date with a changed source folder (for example a patched
+    /// game): only new or changed data is read, chunked and stored.
+    Update {
+        store: PathBuf,
+        src: PathBuf,
+        /// Use the codec and chunk/block sizes the store was built with.
+        #[command(flatten)]
+        opts: WriteArgs,
+    },
+    /// Rewrite packs that are mostly unreferenced blocks, then verify every file.
+    Gc {
+        store: PathBuf,
+        /// Rewrite packs whose unreferenced share of bytes is at least this (0 to 1).
+        #[arg(long, default_value_t = 0.5)]
+        min_garbage: f64,
     },
     /// Rewrite a store into a new one with another codec or block size, without the
     /// original files. Every file is verified by BLAKE3.
@@ -251,6 +269,54 @@ fn main() -> Result<()> {
                 gb(r.stored_bytes),
                 ratio(r.logical_bytes, r.stored_bytes),
                 t.elapsed().as_secs_f64()
+            );
+        }
+        Cmd::Update { store, src, opts } => {
+            let r = update(
+                &store,
+                &src,
+                UpdateOptions {
+                    write: opts.options(),
+                    unreal: opts.unreal,
+                },
+            )?;
+            println!(
+                "{} files: {} unchanged, {} modified, {} added, {} removed ({} unreadable)",
+                r.files, r.unchanged, r.modified, r.added, r.removed, r.unreadable
+            );
+            println!(
+                "re-read {}, new data {} -> {} stored in {} new blocks (+ {} index){}, {:.1}s",
+                gb(r.bytes_reread),
+                gb(r.new_unique_bytes),
+                gb(r.new_pack_bytes),
+                r.new_blocks,
+                gb(r.index_bytes),
+                if r.committed {
+                    ""
+                } else {
+                    "; nothing to write"
+                },
+                r.seconds
+            );
+        }
+        Cmd::Gc { store, min_garbage } => {
+            let r = gc(
+                &store,
+                GcOptions {
+                    min_garbage,
+                    ..GcOptions::default()
+                },
+            )?;
+            println!(
+                "{} of {} packs rewritten, {} blocks dropped, {} -> {} ({} reclaimed), {} files verified, {:.1}s",
+                r.packs_rewritten,
+                r.packs,
+                r.blocks_dropped,
+                gb(r.bytes_before),
+                gb(r.bytes_after),
+                gb(r.bytes_before.saturating_sub(r.bytes_after)),
+                r.files_verified,
+                r.seconds
             );
         }
         Cmd::Repack {

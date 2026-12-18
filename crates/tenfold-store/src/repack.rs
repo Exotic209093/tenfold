@@ -46,3 +46,21 @@ pub fn verify_repack(src: &Store, dst: &Store) -> Result<()> {
         })
         .collect()
 }
+
+/// Check that every file in `store` decodes to its recorded BLAKE3 hash. Returns the
+/// number of files checked.
+pub fn verify_store(store: &Store) -> Result<u64> {
+    let files = &store.index().files;
+    (0..files.len())
+        .into_par_iter()
+        .map_init(Vec::new, |buf, i| -> Result<()> {
+            ensure!(
+                store.verify_file(i, buf)?,
+                "{} failed BLAKE3 check",
+                files[i].path
+            );
+            Ok(())
+        })
+        .collect::<Result<()>>()?;
+    Ok(files.len() as u64)
+}
