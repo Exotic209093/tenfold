@@ -3,7 +3,7 @@
 //! LZ77 with three repeat offsets, and the parse split into separate streams so each
 //! can be entropy-coded on its own (the approach of modern game-asset codecs):
 //!
-//! - literals:  Huffman, 4 interleaved streams
+//! - literals:  Huffman, 6 interleaved streams
 //! - tokens:    one byte per match, Huffman
 //!   `bits 6-7` offset kind (0 explicit, 1-3 = repeat offset 0-2),
 //!   `bits 3-5` literal run (7 = extended), `bits 0-2` match length - 4 (7 = extended)
@@ -30,7 +30,7 @@ use std::cell::RefCell;
 
 use anyhow::{bail, ensure, Result};
 
-const VERSION: u8 = 3;
+const VERSION: u8 = 4;
 const FLAG_WIDE_OFFSETS: u8 = 1;
 const MIN_MATCH: usize = 4;
 const LIT_EXT: usize = 7;
@@ -40,7 +40,7 @@ const MAX_BLOCK: usize = 1 << 24;
 const INITIAL_REPS: [usize; 3] = [1, 4, 8];
 /// Extra bytes after decoded literals so literal copies can run 16 at a time.
 const SLACK: usize = 32;
-/// Sections smaller than this are stored raw; a Huffman header is 140 bytes.
+/// Sections smaller than this are stored raw; a Huffman header is ~150 bytes.
 const MIN_HUFFMAN: usize = 256;
 
 #[derive(Clone, Copy)]
@@ -340,7 +340,7 @@ impl Streams {
 
 fn write_section(out: &mut Vec<u8>, data: &[u8]) {
     if data.len() >= MIN_HUFFMAN {
-        let enc = huffman::encode4(data);
+        let enc = huffman::encode(data);
         if enc.len() < data.len() {
             out.push(1);
             out.extend_from_slice(&(data.len() as u32).to_le_bytes());
@@ -533,7 +533,7 @@ fn decode_into(sec: &Section<'_>, scratch: &mut Vec<u8>) -> Result<()> {
         scratch[..sec.count].copy_from_slice(sec.payload);
         Ok(())
     } else {
-        huffman::decode4(sec.payload, &mut scratch[..sec.count])
+        huffman::decode(sec.payload, &mut scratch[..sec.count])
     }
 }
 
@@ -894,29 +894,50 @@ mod profile {
         let mut counts = [0usize; 6];
         let mut sizes = [0usize; 6];
         let mut s = Scratch::default();
-        let mut t_lit = Duration::ZERO;
-        for (enc, len) in &blocks {
-            let mut c = Cursor { buf: enc };
-            c.u8().unwrap();
-            c.u8().unwrap();
-            c.u32().unwrap();
-            for i in 0..6 {
-                let sec = parse_section(&mut c, *len).unwrap();
-                counts[i] += sec.count;
-                sizes[i] += sec.payload.len() + 9;
-                if i == 0 {
+        let mut t_lit = Duration::MAX;
+        let mut t_sec = Duration::MAX;
+        for rep in 0..10 {
+            let (mut lit_rep, mut sec_rep) = (Duration::ZERO, Duration::ZERO);
+            for (enc, len) in &blocks {
+                let mut c = Cursor { buf: enc };
+                c.u8().unwrap();
+                c.u8().unwrap();
+                c.u32().unwrap();
+                for i in 0..6 {
+                    let sec = parse_section(&mut c, *len).unwrap();
+                    if rep == 0 {
+                        counts[i] += sec.count;
+                        sizes[i] += sec.payload.len() + 9;
+                    }
                     let t = Instant::now();
-                    decode_into(&sec, &mut s.lits).unwrap();
-                    t_lit += t.elapsed();
+                    let scratch = match i {
+                        0 => &mut s.lits,
+                        1 => &mut s.tokens,
+                        2 => &mut s.lo,
+                        3 => &mut s.hi,
+                        4 => &mut s.top,
+                        _ => &mut s.extras,
+                    };
+                    decode_into(&sec, scratch).unwrap();
+                    let e = t.elapsed();
+                    sec_rep += e;
+                    if i == 0 {
+                        lit_rep += e;
+                    }
                 }
             }
+            t_lit = t_lit.min(lit_rep);
+            t_sec = t_sec.min(sec_rep);
         }
         let mut dst = vec![0u8; 256 * 1024];
-        let t = Instant::now();
-        for (enc, len) in &blocks {
-            decompress_with(enc, &mut dst[..*len], &mut s).unwrap();
+        let mut t_all = Duration::MAX;
+        for _ in 0..30 {
+            let t = Instant::now();
+            for (enc, len) in &blocks {
+                decompress_with(enc, &mut dst[..*len], &mut s).unwrap();
+            }
+            t_all = t_all.min(t.elapsed());
         }
-        let t_all = t.elapsed();
         let total: usize = sizes.iter().sum();
         println!(
             "level {level}: {} -> {} bytes ({:.3}x)",
@@ -934,10 +955,11 @@ mod profile {
             );
         }
         println!(
-            "decode {:.1} ms ({:.0} MB/s), literal Huffman {:.1} ms",
+            "decode {:.1} ms ({:.0} MB/s), literal Huffman {:.1} ms, all sections {:.1} ms",
             t_all.as_secs_f64() * 1e3,
             data.len() as f64 / 1e6 / t_all.as_secs_f64(),
-            t_lit.as_secs_f64() * 1e3
+            t_lit.as_secs_f64() * 1e3,
+            t_sec.as_secs_f64() * 1e3
         );
     }
 }
