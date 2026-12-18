@@ -13,7 +13,7 @@ use crate::dict::Dict;
 pub enum Codec {
     Lz4,
     Zstd(i32),
-    /// tenfold's own codec, levels 1-9.
+    /// tenfold's own codec: levels 1-9 (Huffman), 10-12 (context mixing, smallest).
     Tfz(u8),
 }
 
@@ -28,8 +28,9 @@ impl FromStr for Codec {
             _ if s.starts_with("tfz:") => {
                 let level: u8 = s[4..].parse().context("invalid tfz level")?;
                 ensure!(
-                    (1..=9).contains(&level),
-                    "tfz level must be between 1 and 9"
+                    (1..=crate::tfz::MAX_LEVEL).contains(&level),
+                    "tfz level must be between 1 and {}",
+                    crate::tfz::MAX_LEVEL
                 );
                 Ok(Codec::Tfz(level))
             }
@@ -189,6 +190,9 @@ mod tests {
         assert_eq!("tfz".parse::<Codec>().unwrap(), Codec::Tfz(3));
         assert_eq!("tfz:7".parse::<Codec>().unwrap(), Codec::Tfz(7));
         assert!("tfz:0".parse::<Codec>().is_err());
+        assert_eq!("tfz:10".parse::<Codec>().unwrap(), Codec::Tfz(10));
+        assert_eq!("tfz:12".parse::<Codec>().unwrap(), Codec::Tfz(12));
+        assert!("tfz:13".parse::<Codec>().is_err());
     }
 
     #[test]
@@ -200,6 +204,7 @@ mod tests {
             Codec::Zstd(19),
             Codec::Tfz(1),
             Codec::Tfz(5),
+            Codec::Tfz(10),
         ] {
             let (tag, out) = compress(codec, &data).unwrap();
             assert_ne!(tag, BlockCodec::Raw);

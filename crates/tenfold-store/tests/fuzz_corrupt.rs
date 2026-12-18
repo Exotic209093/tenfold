@@ -458,9 +458,10 @@ fn mutate_blk(rng: &mut Rng, block: &[u8]) -> Vec<u8> {
             4 => {
                 // Flip the section mode.
                 let s = &mut b.secs[i];
-                s.mode = match rng.below(3) {
+                s.mode = match rng.below(4) {
                     0 => 0,
                     1 => 1,
+                    2 => 2,
                     _ => rng.next() as u8,
                 };
             }
@@ -591,7 +592,20 @@ fn huffman_mutator(rng: &mut Rng, seed: &[u8], donors: &[Vec<u8>]) -> Vec<u8> {
 fn tfz_decompress_seeds() -> Vec<Vec<u8>> {
     let mut seeds = Vec::new();
     for data in plain_corpus(200_000) {
-        for level in [1, 3, 6, 9] {
+        for level in [1, 3, 6, 9, tfz::CM_LEVEL] {
+            let enc = tfz::compress(&data, level);
+            seeds.push(with_len(data.len(), &enc));
+        }
+    }
+    seeds
+}
+
+/// Version-5 blocks (context-mixed sections). The block mutator edits their arithmetic
+/// coded payloads, counts and modes, and flips Huffman sections to mode 2 and back.
+fn tfz_cm_seeds() -> Vec<Vec<u8>> {
+    let mut seeds = Vec::new();
+    for data in plain_corpus(100_000) {
+        for level in [tfz::CM_LEVEL, tfz::CM_LEVEL + 1] {
             let enc = tfz::compress(&data, level);
             seeds.push(with_len(data.len(), &enc));
         }
@@ -704,7 +718,13 @@ fn dict_mutator(rng: &mut Rng, seed: &[u8], donors: &[Vec<u8>]) -> Vec<u8> {
 fn codec_seeds() -> Vec<Vec<u8>> {
     let mut seeds = Vec::new();
     for data in plain_corpus(70_000) {
-        for c in [Codec::Lz4, Codec::Zstd(3), Codec::Tfz(3), Codec::Tfz(8)] {
+        for c in [
+            Codec::Lz4,
+            Codec::Zstd(3),
+            Codec::Tfz(3),
+            Codec::Tfz(8),
+            Codec::Tfz(10),
+        ] {
             let (tag, enc) = codec::compress(c, &data).unwrap();
             let mut v = vec![tag as u8];
             v.extend_from_slice(&(data.len() as u32).to_le_bytes());
@@ -819,7 +839,7 @@ fn filter_seeds() -> Vec<Vec<u8>> {
 fn roundtrip_seeds() -> Vec<Vec<u8>> {
     let mut seeds = Vec::new();
     for data in plain_corpus(20_000) {
-        for level in [0u8, 2, 5, 8] {
+        for level in [0u8, 2, 5, 8, 9, 10] {
             let mut v = vec![level];
             v.extend_from_slice(&data);
             seeds.push(v);
@@ -836,6 +856,12 @@ fn targets() -> Vec<Target> {
             name: "tfz_decompress",
             body: bodies::tfz_decompress,
             seeds: tfz_seeds,
+            mutator: tfz_mutator,
+        },
+        Target {
+            name: "tfz_cm_decompress",
+            body: bodies::tfz_decompress,
+            seeds: tfz_cm_seeds(),
             mutator: tfz_mutator,
         },
         Target {

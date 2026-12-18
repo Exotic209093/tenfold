@@ -145,17 +145,55 @@ proptest! {
 }
 
 proptest! {
+    // The context-mixing levels (10-12) are slow to encode: fewer cases.
+    #![proptest_config(ProptestConfig::with_cases(12))]
+
+    #[test]
+    fn tfz_cm_round_trips_arbitrary_bytes(
+        level in tfz::CM_LEVEL..=tfz::MAX_LEVEL,
+        data in vec(any::<u8>(), 0..MAX_BLOCK_LEN),
+    ) {
+        tfz_round_trip(&data, level);
+    }
+
+    #[test]
+    fn tfz_cm_round_trips_structured_blocks(
+        level in tfz::CM_LEVEL..=tfz::MAX_LEVEL,
+        data in structured(),
+    ) {
+        tfz_round_trip(&data, level);
+    }
+
+    /// Corrupt context-mixed blocks decode to an error or wrong bytes, never a panic.
+    #[test]
+    fn tfz_cm_decode_survives_corruption(
+        data in structured(),
+        flips in vec((any::<usize>(), 1u8..=255), 1..8),
+        cut in any::<usize>(),
+    ) {
+        let mut enc = tfz::compress(&data, tfz::CM_LEVEL);
+        for (at, x) in flips {
+            let n = enc.len();
+            enc[at % n] ^= x;
+        }
+        let mut out = vec![0u8; data.len()];
+        let _ = tfz::decompress(&enc, &mut out);
+        let _ = tfz::decompress(&enc[..cut % (enc.len() + 1)], &mut out);
+    }
+}
+
+proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 
     /// Small sizes hit the boundaries: empty, shorter than a match, around the 16/32/48
     /// byte decoder fast-path margins and the 4096 byte filter-trial threshold.
     #[test]
-    fn tfz_round_trips_small_inputs(level in 1u8..=9, data in vec(0u8..4, 0..300)) {
+    fn tfz_round_trips_small_inputs(level in 1u8..=tfz::MAX_LEVEL, data in vec(0u8..4, 0..300)) {
         tfz_round_trip(&data, level);
     }
 
     #[test]
-    fn tfz_round_trips_small_noise(level in 1u8..=9, data in vec(any::<u8>(), 0..300)) {
+    fn tfz_round_trips_small_noise(level in 1u8..=tfz::MAX_LEVEL, data in vec(any::<u8>(), 0..300)) {
         tfz_round_trip(&data, level);
     }
 }

@@ -421,3 +421,18 @@ fn update_and_gc_refuse_dictionary_stores() {
     assert_eq!(fs::read(dir.join("index.bin")).unwrap(), before);
     check_all_reads(&Store::open(&dir).unwrap(), &root);
 }
+
+/// Context-mixing levels (10-12) never put a dictionary into a context-mixed block: a
+/// dictionary block falls back to the Huffman levels, and either result decodes.
+#[test]
+fn dictionary_with_context_mixing_levels_round_trips() {
+    use tenfold_store::tfz;
+    let dict = Dict::new(vocab_text(64 * 1024, 7)).unwrap();
+    let data = vocab_text(40_000, 8);
+    for level in tfz::CM_LEVEL..=tfz::MAX_LEVEL {
+        let (enc, _used) = tfz::compress_with_dict(&data, level, &dict);
+        let mut out = vec![0u8; data.len()];
+        tfz::decompress_dict(&enc, &mut out, Some(&dict)).unwrap();
+        assert_eq!(out, data, "level {level}");
+    }
+}

@@ -14,6 +14,9 @@ const WINDOW: usize = 4096;
 /// Price tables in 1/16 bit.
 pub(super) struct Prices {
     lit: [u32; 256],
+    /// Order-1 literal prices indexed `prev << 8 | byte`, for the context-mixing levels
+    /// (their literal coder sees the previous byte). Empty for the Huffman levels.
+    lit1: Vec<u32>,
     /// Token price marginalised over the literal-run field: index kind * 8 + match code.
     tok: [u32; 32],
     lo: [u32; 256],
@@ -38,8 +41,49 @@ fn byte_prices(data: &[u8]) -> [u32; 256] {
     price_table(&c, 256).try_into().expect("256")
 }
 
+/// Weight of the order-0 distribution when an order-1 context has few samples.
+const ORDER1_PRIOR: f64 = 3.0;
+
+/// Literal prices conditioned on the previous output byte, learnt from the literals of a
+/// first parse (`st` over `src`). The context-mixing literal coder spends much less than
+/// an order-1 model, and a match carries costs the price model misses, so the prices are
+/// scaled down by `scale` (found empirically; the best value depends on the data).
+fn order1_prices(st: &Streams, src: &[u8], wide: bool, scale: f64) -> Vec<u32> {
+    let mut c0 = [0u64; 256];
+    for &b in &st.lits {
+        c0[b as usize] += 1;
+    }
+    let total0 = st.lits.len() as f64 + 256.0;
+    let mut c1 = vec![0u32; 1 << 16];
+    let mut tot1 = [0u32; 256];
+    super::for_each_literal(st, wide, src.len(), |pos, _, _| {
+        let prev = if pos > 0 { src[pos - 1] } else { 0 } as usize;
+        c1[prev << 8 | src[pos] as usize] += 1;
+        tot1[prev] += 1;
+    });
+    let mut out = vec![0u32; 1 << 16];
+    for prev in 0..256 {
+        for b in 0..256 {
+            let p0 = (c0[b] as f64 + 1.0) / total0;
+            let p = (f64::from(c1[prev << 8 | b]) + ORDER1_PRIOR * p0)
+                / (f64::from(tot1[prev]) + ORDER1_PRIOR);
+            out[prev << 8 | b] = (-p.log2() * 16.0 * scale).round() as u32;
+        }
+    }
+    out
+}
+
 impl Prices {
-    pub(super) fn from_streams(st: &Streams) -> Self {
+    #[inline]
+    fn lit_cost(&self, prev: u8, byte: u8) -> u32 {
+        if self.lit1.is_empty() {
+            self.lit[byte as usize]
+        } else {
+            self.lit1[(prev as usize) << 8 | byte as usize]
+        }
+    }
+
+    pub(super) fn from_streams(st: &Streams, ctx: Option<(&[u8], bool, f64)>) -> Self {
         let mut tok = [0u64; 32];
         for &t in &st.tokens {
             tok[((t >> 6) as usize) * 8 + (t & 7) as usize] += 1;
@@ -57,6 +101,9 @@ impl Prices {
         };
         Self {
             lit: byte_prices(&st.lits),
+            lit1: ctx.map_or_else(Vec::new, |(src, wide, scale)| {
+                order1_prices(st, src, wide, scale)
+            }),
             tok: price_table(&tok, 32).try_into().expect("32"),
             lo: byte_prices(&st.off_lo),
             hi: byte_prices(&st.off_hi),
@@ -149,7 +196,8 @@ pub(super) fn parse(
             let k = i - pos;
             let c = cost[k];
             let r = rstate[k];
-            let lc = c + pr.lit[byte as usize];
+            let prev = if i > 0 { src[i - 1] } else { 0 };
+            let lc = c + pr.lit_cost(prev, byte);
             if lc < cost[k + 1] {
                 cost[k + 1] = lc;
                 edge[k + 1] = (k as u32, 0, 0);
