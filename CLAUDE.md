@@ -18,7 +18,7 @@ up to hardware limits. All Rust. Public, MIT. Never commit private measurement d
   `TFZ_PROFILE_FILE=<file> cargo test --release -p tenfold-store --lib profile_phases -- --ignored --nocapture`.
   Compare codecs: `tenfold codecs <file> --mib 64` (single core, light).
 - `crates/tenfold-store/src/dict.rs` – shared dictionaries: `Dict`, `DictSet`, `train` (basic
-  COVER), `train_set` (per extension). Writer: `with_dicts`; store: `dicts/NNNNN.dict` + index v3.
+  COVER), `train_set` (per extension). Writer: `with_dicts`; store: `dicts/NNNNN.dict` + index v4 (v3 + dictionary table). `update`/`gc` refuse dictionary stores.
   CLI: `corpus-bench <dir>` (corpora via `tools/corpora.ps1|.sh`, results in `results/corpora.md`),
   `dict-bench <path>` (held-out dictionary gain, `results/dictionaries.md`), `ingest --dict-kib`.
   `cm.rs` = cold-archive tier (levels 10-12, format version 5, section mode 2): bitwise
