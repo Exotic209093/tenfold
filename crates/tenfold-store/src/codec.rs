@@ -6,6 +6,8 @@ use std::str::FromStr;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 
+use crate::dict::Dict;
+
 /// Compression used when writing new blocks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Codec {
@@ -111,8 +113,36 @@ pub fn compress(codec: Codec, data: &[u8]) -> Result<(BlockCodec, Vec<u8>)> {
     Ok((tag, out))
 }
 
+/// Like `compress`, offering a shared dictionary to the tfz codec (other codecs ignore
+/// it). The flag says whether the stored block needs the dictionary to decode.
+pub fn compress_with_dict(
+    codec: Codec,
+    data: &[u8],
+    dict: Option<&Dict>,
+) -> Result<(BlockCodec, Vec<u8>, bool)> {
+    if let (Codec::Tfz(level), Some(dict)) = (codec, dict) {
+        let (out, used) = crate::tfz::compress_with_dict(data, level, dict);
+        if out.len() * 100 >= data.len() * (100 - MIN_SAVING_PERCENT) {
+            return Ok((BlockCodec::Raw, data.to_vec(), false));
+        }
+        return Ok((BlockCodec::Tfz, out, used));
+    }
+    let (tag, out) = compress(codec, data)?;
+    Ok((tag, out, false))
+}
+
 /// Decode a block into `dst`, which must be exactly the uncompressed length.
 pub fn decompress_into(tag: BlockCodec, src: &[u8], dst: &mut [u8]) -> Result<()> {
+    decompress_into_dict(tag, src, dst, None)
+}
+
+/// Like `decompress_into`, with the block's dictionary (only tfz blocks have one).
+pub fn decompress_into_dict(
+    tag: BlockCodec,
+    src: &[u8],
+    dst: &mut [u8],
+    dict: Option<&Dict>,
+) -> Result<()> {
     let n = match tag {
         BlockCodec::Raw => {
             ensure!(src.len() == dst.len(), "raw block length mismatch");
@@ -123,7 +153,7 @@ pub fn decompress_into(tag: BlockCodec, src: &[u8], dst: &mut [u8]) -> Result<()
             lz4_flex::block::decompress_into(src, dst).map_err(|e| anyhow!("lz4: {e}"))?
         }
         BlockCodec::Tfz => {
-            crate::tfz::decompress(src, dst)?;
+            crate::tfz::decompress_dict(src, dst, dict)?;
             dst.len()
         }
         BlockCodec::Zstd => ZSTD_DCTX.with(|cell| -> Result<usize> {

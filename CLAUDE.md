@@ -17,6 +17,10 @@ up to hardware limits. All Rust. Public, MIT. Never commit private measurement d
   filters with `filter_explore` / `undo_speed` (`--ignored`, `TFZ_PROFILE_FILE`). Profile with
   `TFZ_PROFILE_FILE=<file> cargo test --release -p tenfold-store --lib profile_phases -- --ignored --nocapture`.
   Compare codecs: `tenfold codecs <file> --mib 64` (single core, light).
+- `crates/tenfold-store/src/dict.rs` – shared dictionaries: `Dict`, `DictSet`, `train` (basic
+  COVER), `train_set` (per extension). Writer: `with_dicts`; store: `dicts/NNNNN.dict` + index v3.
+  CLI: `corpus-bench <dir>` (corpora via `tools/corpora.ps1|.sh`, results in `results/corpora.md`),
+  `dict-bench <path>` (held-out dictionary gain, `results/dictionaries.md`), `ingest --dict-kib`.
 - `crates/tenfold-store/src/io.rs` – unbuffered (FILE_FLAG_NO_BUFFERING) aligned reads.
 - `crates/tenfold-store/src/repack.rs` – `repack(src_store, dst, opts)`: recompress a store
   into another codec/block size without the original files, BLAKE3-verified

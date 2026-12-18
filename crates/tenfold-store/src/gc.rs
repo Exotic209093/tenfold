@@ -57,6 +57,10 @@ pub fn gc(dir: &Path, opts: GcOptions) -> Result<GcReport> {
     let t = Instant::now();
     let store = Store::open(dir)?;
     let idx = store.index();
+    ensure!(
+        idx.dicts.is_empty(),
+        "gc does not support stores with dictionaries yet"
+    );
     let n_packs = idx.packs as usize;
     let mut report = GcReport {
         packs: n_packs as u64,
@@ -139,6 +143,7 @@ pub fn gc(dir: &Path, opts: GcOptions) -> Result<GcReport> {
         blocks,
         chunks,
         files,
+        dicts: Vec::new(),
     };
     // The old maps must be gone before old packs are deleted (Windows refuses otherwise).
     drop(store);

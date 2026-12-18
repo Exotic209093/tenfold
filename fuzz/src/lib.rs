@@ -9,6 +9,7 @@
 //! how deep its mutations get.
 
 use tenfold_store::codec::{decompress_into, BlockCodec};
+use tenfold_store::dict::Dict;
 use tenfold_store::index::Index;
 use tenfold_store::tfz::filter;
 
@@ -37,6 +38,49 @@ pub fn tfz_roundtrip(data: &[u8]) -> bool {
     let enc = tenfold_store::tfz::compress(input, level);
     let mut out = vec![0u8; input.len()];
     tenfold_store::tfz::decompress(&enc, &mut out).expect("own output must decode");
+    assert_eq!(out, input, "level {level}");
+    true
+}
+
+/// `dict_len:u16 out_len:u32 dict[dict_len]` then a tfz block, decoded with that dictionary
+/// into `out_len % (MAX_OUT + 1)` bytes. A zero-length dictionary is rejected up front.
+pub fn tfz_dict_decompress(data: &[u8]) -> bool {
+    let Some((head, rest)) = data.split_first_chunk::<6>() else {
+        return false;
+    };
+    let dict_len = u16::from_le_bytes([head[0], head[1]]) as usize;
+    let out_len = u32::from_le_bytes([head[2], head[3], head[4], head[5]]) as usize % (MAX_OUT + 1);
+    if rest.len() < dict_len {
+        return false;
+    }
+    let (dict, block) = rest.split_at(dict_len);
+    let Ok(dict) = Dict::new(dict.to_vec()) else {
+        return false;
+    };
+    let mut dst = vec![0u8; out_len];
+    tenfold_store::tfz::decompress_dict(block, &mut dst, Some(&dict)).is_ok()
+}
+
+/// `level:u8 dict_len:u16 dict[dict_len]` then bytes: compress with the dictionary at
+/// `level % 9 + 1`, decompress with it, compare.
+pub fn tfz_dict_roundtrip(data: &[u8]) -> bool {
+    let Some((head, rest)) = data.split_first_chunk::<3>() else {
+        return false;
+    };
+    let level = head[0] % 9 + 1;
+    let dict_len = u16::from_le_bytes([head[1], head[2]]) as usize;
+    if rest.len() < dict_len {
+        return false;
+    }
+    let (dict, input) = rest.split_at(dict_len);
+    let Ok(dict) = Dict::new(dict.to_vec()) else {
+        return false;
+    };
+    let input = &input[..input.len().min(MAX_ROUNDTRIP_IN)];
+    let (enc, _) = tenfold_store::tfz::compress_with_dict(input, level, &dict);
+    let mut out = vec![0u8; input.len()];
+    tenfold_store::tfz::decompress_dict(&enc, &mut out, Some(&dict))
+        .expect("own output must decode");
     assert_eq!(out, input, "level {level}");
     true
 }

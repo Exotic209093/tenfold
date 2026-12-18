@@ -31,9 +31,16 @@ use std::cell::RefCell;
 
 use anyhow::{bail, ensure, Result};
 
+use crate::dict::Dict;
+
 /// Block format version, the second byte of every tfz block (after the filter spec).
 pub const VERSION: u8 = 4;
 const FLAG_WIDE_OFFSETS: u8 = 1;
+/// The block was parsed with a shared dictionary in front of it: matches may reach back
+/// into the dictionary, which the decoder must supply (see `decompress_dict`).
+const FLAG_DICT: u8 = 2;
+/// Blocks shorter than this never use a dictionary (the header alone costs more).
+const MIN_DICT_INPUT: usize = 16;
 const MIN_MATCH: usize = 4;
 const LIT_EXT: usize = 7;
 const ML_EXT: usize = 7;
@@ -519,6 +526,32 @@ pub fn compress(src: &[u8], level: u8) -> Vec<u8> {
     out
 }
 
+/// Compress one block with a shared dictionary as history. Returns the block and whether
+/// it uses the dictionary: the block is also compressed without it, and the smaller of
+/// the two wins, so a dictionary never makes a block larger. A block that uses it must be
+/// decoded with `decompress_dict` and the same dictionary.
+///
+/// The dictionary is only tried with no filter (a filter changes what bytes look like,
+/// and the dictionary holds unfiltered content), and not at all for blocks under 16
+/// bytes or when `dict + block` would pass the 16 MiB offset range.
+pub fn compress_with_dict(src: &[u8], level: u8, dict: &Dict) -> (Vec<u8>, bool) {
+    let plain = compress(src, level);
+    if src.len() < MIN_DICT_INPUT || dict.len() + src.len() > MAX_BLOCK {
+        return (plain, false);
+    }
+    let mut joined = Vec::with_capacity(dict.len() + src.len());
+    joined.extend_from_slice(dict.as_bytes());
+    joined.extend_from_slice(src);
+    let mut out = Vec::new();
+    filter::Spec::Plain(filter::Filter::None).write(&mut out);
+    out.extend_from_slice(&compress_lz_from(&joined, level, dict.len()));
+    if out.len() < plain.len() {
+        (out, true)
+    } else {
+        (plain, false)
+    }
+}
+
 /// Pick the filter that compresses `src` smallest, by trial compression of a sample:
 /// 64 KiB at level 1 below level 7, 256 KiB at level 3 from level 7 up. The `Lanes4`
 /// plan is made from the same sample and only trialled when its estimate beats plain
@@ -572,20 +605,34 @@ const LANES_TRIAL_RATIO: f32 = 0.97;
 
 /// LZ-compress one block without a filter.
 fn compress_lz(src: &[u8], level: u8) -> Vec<u8> {
+    compress_lz_from(src, level, 0)
+}
+
+/// Compress `src[start..]` with `src[..start]` as shared history (a dictionary): the
+/// first `start` bytes are indexed for matching but never emitted. `start == 0` is the
+/// plain format; otherwise the block carries `FLAG_DICT`.
+fn compress_lz_from(src: &[u8], level: u8, start: usize) -> Vec<u8> {
     assert!(src.len() <= MAX_BLOCK, "tfz block larger than 16 MiB");
     let wide = src.len() > 1 << 16;
     let (st, sequences) = if level >= 6 && src.len() >= MIN_MATCH + 8 {
         // Learn symbol prices from a cheap greedy parse, then parse by price.
-        let (first, _) = parse_lazy(src, Params::for_level(3), wide);
+        let (first, _) = parse_lazy(src, Params::for_level(3), wide, start);
         let prices = optimal::Prices::from_streams(&first);
-        optimal::parse(src, Params::for_level(level), &prices, wide)
+        optimal::parse(src, Params::for_level(level), &prices, wide, start)
     } else {
-        parse_lazy(src, Params::for_level(level), wide)
+        parse_lazy(src, Params::for_level(level), wide, start)
     };
 
     let mut out = Vec::with_capacity(src.len() / 2 + 64);
     out.push(VERSION);
-    out.push(if wide { FLAG_WIDE_OFFSETS } else { 0 });
+    let mut flags = 0;
+    if wide {
+        flags |= FLAG_WIDE_OFFSETS;
+    }
+    if start > 0 {
+        flags |= FLAG_DICT;
+    }
+    out.push(flags);
     out.extend_from_slice(&sequences.to_le_bytes());
     for s in [
         &st.lits,
@@ -600,17 +647,19 @@ fn compress_lz(src: &[u8], level: u8) -> Vec<u8> {
     out
 }
 
-/// Greedy/lazy hash-chain parse. Returns the streams and the sequence count.
-fn parse_lazy(src: &[u8], p: Params, wide: bool) -> (Streams, u32) {
+/// Greedy/lazy hash-chain parse of `src[start..]`; `src[..start]` is history only.
+/// Returns the streams and the sequence count.
+fn parse_lazy(src: &[u8], p: Params, wide: bool, start: usize) -> (Streams, u32) {
     let mut st = Streams::default();
     let mut sequences = 0u32;
-    let mut anchor = 0;
+    let mut anchor = start;
 
     if src.len() >= MIN_MATCH + 8 {
         let mut m = Matcher::new(src, p);
+        m.insert_below(start);
         let end = src.len() - MIN_MATCH;
         let mut reps = INITIAL_REPS;
-        let mut i = 0;
+        let mut i = start;
         while i < end {
             let mut cur = m.find(i, &reps);
             if cur.len < MIN_MATCH {
@@ -745,13 +794,43 @@ thread_local! {
     static FILTERED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Decode one block into `dst`, which must be exactly the original length.
+/// History buffer for dictionary blocks: the dictionary, then the block being decoded.
+/// Decoding never writes below `base`, so the dictionary is copied in only when it
+/// changes, not once per block.
+#[derive(Default)]
+struct Window {
+    id: u64,
+    base: usize,
+    buf: Vec<u8>,
+}
+
+thread_local! {
+    static WINDOW: RefCell<Window> = RefCell::new(Window::default());
+}
+
+/// Decode one block into `dst`, which must be exactly the original length. Fails on a
+/// block that was compressed with a dictionary; use `decompress_dict` for those.
 pub fn decompress(src: &[u8], dst: &mut [u8]) -> Result<()> {
+    decompress_dict(src, dst, None)
+}
+
+/// Like `decompress`, with the dictionary the block was compressed with (if any). A
+/// dictionary passed for a block that does not use one is ignored; a block that needs
+/// one and gets none, or the wrong one, is an error or decodes to wrong bytes (which the
+/// store's BLAKE3 check catches), never UB or a panic.
+pub fn decompress_dict(src: &[u8], dst: &mut [u8], dict: Option<&Dict>) -> Result<()> {
     let (f, lz) = filter::Spec::read(src)?;
+    let wants_dict = lz.get(1).is_some_and(|&flags| flags & FLAG_DICT != 0);
+    if wants_dict {
+        let Some(dict) = dict else {
+            bail!("tfz block needs a dictionary");
+        };
+        return decompress_windowed(&f, lz, dst, dict);
+    }
     SCRATCH.with(|cell| {
         let mut s = cell.borrow_mut();
         if f.is_none() {
-            return decompress_with(lz, dst, &mut s);
+            return decompress_with(lz, dst, 0, &mut s);
         }
         FILTERED.with(|fb| {
             let mut tmp = fb.borrow_mut();
@@ -759,13 +838,45 @@ pub fn decompress(src: &[u8], dst: &mut [u8]) -> Result<()> {
                 tmp.resize(dst.len(), 0);
             }
             let tmp = &mut tmp[..dst.len()];
-            decompress_with(lz, tmp, &mut s)?;
+            decompress_with(lz, tmp, 0, &mut s)?;
             f.undo(tmp, dst)
         })
     })
 }
 
-fn decompress_with(src: &[u8], dst: &mut [u8], s: &mut Scratch) -> Result<()> {
+/// Decode a dictionary block: LZ-decode into `dict || output`, then take the tail.
+fn decompress_windowed(f: &filter::Spec, lz: &[u8], dst: &mut [u8], dict: &Dict) -> Result<()> {
+    let base = dict.len();
+    let total = base + dst.len();
+    ensure!(total <= MAX_BLOCK, "tfz dictionary block over 16 MiB");
+    SCRATCH.with(|cell| {
+        let mut s = cell.borrow_mut();
+        WINDOW.with(|wcell| {
+            let mut w = wcell.borrow_mut();
+            let fresh = w.id != dict.id() || w.base != base;
+            if w.buf.len() < total {
+                w.buf.resize(total, 0);
+            }
+            if fresh {
+                w.buf[..base].copy_from_slice(dict.as_bytes());
+                w.id = dict.id();
+                w.base = base;
+            }
+            let win = &mut w.buf[..total];
+            decompress_with(lz, win, base, &mut s)?;
+            if f.is_none() {
+                dst.copy_from_slice(&win[base..]);
+                Ok(())
+            } else {
+                f.undo(&win[base..], dst)
+            }
+        })
+    })
+}
+
+/// Decode `lz` into `dst[base..]`; `dst[..base]` is dictionary history that matches may
+/// reach into and that is never written.
+fn decompress_with(src: &[u8], dst: &mut [u8], base: usize, s: &mut Scratch) -> Result<()> {
     let n = dst.len();
     let mut c = Cursor { buf: src };
     ensure!(c.u8()? == VERSION, "tfz unknown version");
@@ -807,7 +918,7 @@ fn decompress_with(src: &[u8], dst: &mut [u8], s: &mut Scratch) -> Result<()> {
     let extras = section_bytes(&ext_sec, &mut s.extras)?;
     let (lo, hi, top) = (&lo[..n_off], &hi[..n_off], &top[..n_off]);
 
-    let (mut op, mut lp, mut k, mut ep) = (0usize, 0usize, 0usize, 0usize);
+    let (mut op, mut lp, mut k, mut ep) = (base, 0usize, 0usize, 0usize);
     let mut reps = INITIAL_REPS;
     for &t in tokens {
         let kind = t >> 6;
@@ -997,6 +1108,165 @@ mod tests {
         );
     }
 
+    /// Text records built from a fixed vocabulary: what a dictionary is good for.
+    fn templated(n: usize, seed: u64) -> Vec<u8> {
+        // Mixed so that neighbouring seeds give unrelated streams (`seed | 1` would not).
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut v = Vec::new();
+        for i in 0..n {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            v.extend_from_slice(
+                format!(
+                    "<Property name=\"Dino_{}\" type=\"FloatProperty\" owner=\"/Game/Dinos/Rex\" id={i}/>\n",
+                    x % 100
+                )
+                .as_bytes(),
+            );
+        }
+        v
+    }
+
+    fn dict_from(data: &[u8]) -> Dict {
+        Dict::new(data.to_vec()).unwrap()
+    }
+
+    #[test]
+    fn dictionary_round_trips_all_levels_and_sizes() {
+        let dicts = [
+            dict_from(&templated(2, 1)),
+            dict_from(&templated(60, 2)),
+            dict_from(&templated(900, 3)), // over 64 KiB: offsets need the third byte
+        ];
+        for dict in &dicts {
+            for len in [0usize, 1, 15, 16, 17, 100, 4000, 70_000] {
+                let src = templated(len / 80 + 1, 9);
+                let src = &src[..len.min(src.len())];
+                for level in 1..=9 {
+                    let (enc, used) = compress_with_dict(src, level, dict);
+                    let mut out = vec![0u8; src.len()];
+                    decompress_dict(&enc, &mut out, Some(dict)).unwrap_or_else(|e| {
+                        panic!("dict {} len {len} level {level}: {e}", dict.len())
+                    });
+                    assert_eq!(out, src, "dict {} len {len} level {level}", dict.len());
+                    if !used {
+                        // An unused dictionary must leave a plain, dictionary-free block.
+                        let mut again = vec![0u8; src.len()];
+                        decompress(&enc, &mut again).unwrap();
+                        assert_eq!(again, src);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dictionary_helps_small_blocks_and_never_hurts() {
+        let dict = dict_from(&templated(400, 5));
+        for level in [1, 3, 5, 7, 9] {
+            let mut with = 0;
+            let mut without = 0;
+            for seed in 0..8 {
+                // Short blocks: too little room to learn the vocabulary on their own.
+                let block = &templated(70, 100 + seed)[..700];
+                let (enc, used) = compress_with_dict(block, level, &dict);
+                assert!(
+                    used,
+                    "level {level}: templated block should use the dictionary"
+                );
+                let plain = compress(block, level);
+                assert!(enc.len() <= plain.len());
+                with += enc.len();
+                without += plain.len();
+            }
+            // Each 700-byte block carries ~60 bytes of section headers either way.
+            assert!(
+                with * 10 < without * 8,
+                "level {level}: {with} vs {without}"
+            );
+        }
+        // Unrelated noise: the dictionary cannot help, and must not cost anything.
+        let junk = noise(5000, 77);
+        let (enc, used) = compress_with_dict(&junk, 3, &dict);
+        assert!(!used);
+        assert_eq!(enc, compress(&junk, 3));
+    }
+
+    #[test]
+    fn dictionary_block_needs_its_dictionary() {
+        let dict = dict_from(&templated(300, 5));
+        let block = &templated(70, 7)[..4096];
+        let (enc, used) = compress_with_dict(block, 3, &dict);
+        assert!(used);
+        let mut out = vec![0u8; block.len()];
+        assert!(decompress(&enc, &mut out).is_err(), "no dictionary given");
+        // The wrong dictionary decodes to wrong bytes or an error, never a panic.
+        for other in [
+            dict_from(&templated(300, 6)),
+            dict_from(b"short dictionary"),
+        ] {
+            if decompress_dict(&enc, &mut out, Some(&other)).is_ok() {
+                assert_ne!(out, block);
+            }
+        }
+        // Switching dictionaries between blocks on one thread re-primes the history.
+        let other = dict_from(&templated(300, 6));
+        let (enc2, used2) = compress_with_dict(block, 3, &other);
+        assert!(used2);
+        for _ in 0..2 {
+            decompress_dict(&enc, &mut out, Some(&dict)).unwrap();
+            assert_eq!(out, block);
+            decompress_dict(&enc2, &mut out, Some(&other)).unwrap();
+            assert_eq!(out, block);
+        }
+    }
+
+    #[test]
+    fn dictionary_oversize_total_is_skipped_or_rejected() {
+        let dict = dict_from(&templated(2000, 1));
+        // Encoder side: dictionary + block over 16 MiB falls back to a plain block.
+        let big = vec![7u8; MAX_BLOCK - dict.len() + 1];
+        let (enc, used) = compress_with_dict(&big, 1, &dict);
+        assert!(!used);
+        let mut out = vec![0u8; big.len()];
+        decompress(&enc, &mut out).unwrap();
+        assert_eq!(out, big);
+        // Decoder side: a dictionary block claimed for a too-large output is an error.
+        let block = &templated(70, 7)[..700];
+        let (enc, used) = compress_with_dict(block, 3, &dict);
+        assert!(used);
+        let mut huge = vec![0u8; MAX_BLOCK];
+        assert!(decompress_dict(&enc, &mut huge, Some(&dict)).is_err());
+    }
+
+    #[test]
+    fn corrupt_dictionary_blocks_never_panic() {
+        let dict = dict_from(&templated(300, 5));
+        let other = dict_from(&templated(20, 8));
+        for (len, level) in [(4096usize, 3u8), (30_000, 3), (30_000, 7)] {
+            let block = &templated(len / 70, 7)[..len];
+            let (enc, used) = compress_with_dict(block, level, &dict);
+            assert!(used);
+            let mut out = vec![0u8; block.len()];
+            let mut x = 0x2545_F491_4F6C_DD1Du64;
+            for _ in 0..2000 {
+                let mut bad = enc.clone();
+                for _ in 0..1 + (x % 4) {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    let at = (x as usize) % bad.len();
+                    bad[at] ^= (x >> 32) as u8 | 1;
+                }
+                let _ = decompress_dict(&bad, &mut out, Some(&dict));
+                let _ = decompress_dict(&bad, &mut out, Some(&other));
+                let _ = decompress_dict(&bad[..bad.len() / 2], &mut out, Some(&dict));
+                let _ = decompress_dict(&bad, &mut out[..len / 2], Some(&dict));
+            }
+        }
+    }
+
     /// Rows of 4-byte cells: smooth 16-bit height, a gradient byte and a constant byte.
     fn landscape(cells: usize, width: usize) -> Vec<u8> {
         let mut v = Vec::with_capacity(cells * 4);
@@ -1155,7 +1425,7 @@ mod profile {
         for _ in 0..30 {
             let t = Instant::now();
             for (enc, len) in &blocks {
-                decompress_with(enc, &mut dst[..*len], &mut s).unwrap();
+                decompress_with(enc, &mut dst[..*len], 0, &mut s).unwrap();
             }
             t_all = t_all.min(t.elapsed());
         }

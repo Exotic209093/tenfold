@@ -13,6 +13,7 @@
 
 pub mod codec;
 pub mod dedup;
+pub mod dict;
 pub mod gc;
 pub mod index;
 pub mod io;
@@ -97,7 +98,7 @@ pub fn mtime_nanos(meta: &std::fs::Metadata) -> u64 {
         .unwrap_or(0)
 }
 
-fn extension(rel: &str) -> &str {
+pub(crate) fn extension(rel: &str) -> &str {
     let name = rel.rsplit('/').next().unwrap_or(rel);
     name.rsplit_once('.').map(|(_, e)| e).unwrap_or("")
 }

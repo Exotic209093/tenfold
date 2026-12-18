@@ -54,3 +54,17 @@ path = "fuzz_targets/codec_decompress.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "tfz_dict_decompress"
+path = "fuzz_targets/tfz_dict_decompress.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tfz_dict_roundtrip"
+path = "fuzz_targets/tfz_dict_roundtrip.rs"
+test = false
+doc = false
+bench = false

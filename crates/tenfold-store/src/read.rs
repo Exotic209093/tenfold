@@ -16,9 +16,10 @@ use memmap2::Mmap;
 use rayon::prelude::*;
 
 use crate::codec::{self, BlockCodec};
+use crate::dict::{Dict, MAX_DICT_LEN};
 use crate::index::{BlockEntry, Index};
 use crate::reader::{self, Filled, Pending};
-use crate::write::pack_name;
+use crate::write::{dict_name, pack_name};
 
 static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -104,6 +105,8 @@ pub struct Store {
     /// The packs some block lives in, by pack number. Pack numbers nothing refers to
     /// (removed by `gc`) have no file and no map.
     packs: HashMap<u32, Mmap>,
+    /// Shared dictionaries, in index order (a block's `dict` is the 1-based position).
+    dicts: Vec<Dict>,
     by_path: HashMap<String, usize>,
 }
 
@@ -112,6 +115,7 @@ impl Store {
         let buf = fs::read(dir.join("index.bin"))
             .with_context(|| format!("read index in {}", dir.display()))?;
         let index = Index::decode(&buf)?;
+        let dicts = load_dicts(dir, &index)?;
         // Only packs that blocks name are opened, so the untrusted pack count sizes
         // nothing; an index naming a missing pack file fails on the first one.
         let mut packs = HashMap::new();
@@ -151,8 +155,15 @@ impl Store {
             dir: dir.to_path_buf(),
             index,
             packs,
+            dicts,
             by_path,
         })
+    }
+
+    /// The dictionary a block was compressed with, if any. `validate` checked the id.
+    fn dict_of(&self, b: &BlockEntry) -> Option<&Dict> {
+        let i = usize::from(b.dict).checked_sub(1)?;
+        self.dicts.get(i)
     }
 
     pub fn index(&self) -> &Index {
@@ -163,8 +174,10 @@ impl Store {
         self.by_path.get(path).copied()
     }
 
+    /// Pack bytes plus dictionary bytes (the index itself is not counted).
     pub fn stored_bytes(&self) -> u64 {
-        self.packs.values().map(|m| m.len() as u64).sum()
+        let packs: u64 = self.packs.values().map(|m| m.len() as u64).sum();
+        packs + self.dicts.iter().map(|d| d.len() as u64).sum::<u64>()
     }
 
     /// Bytes of pack `pack` (empty if it does not exist).
@@ -195,7 +208,7 @@ impl Store {
         out.resize(b.ulen as usize, 0);
         let start = b.offset as usize;
         let src = &self.pack(b.pack)[start..start + b.clen as usize];
-        codec::decompress_into(b.codec, src, out)
+        codec::decompress_into_dict(b.codec, src, out, self.dict_of(b))
     }
 
     /// Read a whole file into `out` (resized to the file length) through the memory map.
@@ -286,10 +299,11 @@ impl Store {
             for &(id, p) in runs {
                 let b = &self.index.blocks[id as usize];
                 let s = (b.offset - span_start) as usize;
-                codec::decompress_into(
+                codec::decompress_into_dict(
                     b.codec,
                     &span[s..s + b.clen as usize],
                     &mut out[p..p + b.ulen as usize],
+                    self.dict_of(b),
                 )?;
             }
             Ok(())
@@ -574,7 +588,12 @@ impl Store {
                 out.clear();
                 out.resize(b.ulen as usize, 0);
                 let s = (b.offset - base) as usize;
-                codec::decompress_into(b.codec, &span[s..s + b.clen as usize], &mut out)?;
+                codec::decompress_into_dict(
+                    b.codec,
+                    &span[s..s + b.clen as usize],
+                    &mut out,
+                    self.dict_of(b),
+                )?;
                 cache.push_front(((self.id, id), out));
             }
             Ok(())
@@ -611,6 +630,35 @@ impl Store {
     }
 }
 
+/// Read `dicts/NNNNN.dict` for every dictionary the index lists, checking each file's
+/// length and BLAKE3 against the index before anything decodes with it.
+fn load_dicts(dir: &Path, index: &Index) -> Result<Vec<Dict>> {
+    let mut dicts = Vec::new();
+    for (i, e) in index.dicts.iter().enumerate() {
+        let path = dir.join("dicts").join(dict_name(i as u32));
+        // The length comes from the index: bound it before allocating.
+        ensure!(
+            e.len as usize <= MAX_DICT_LEN,
+            "dictionary {i} claims {} bytes",
+            e.len
+        );
+        let meta = fs::metadata(&path).with_context(|| format!("open {}", path.display()))?;
+        ensure!(
+            meta.len() == u64::from(e.len),
+            "dictionary {i} is {} bytes, the index says {}",
+            meta.len(),
+            e.len
+        );
+        let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+        ensure!(
+            bytes.len() == e.len as usize && *blake3::hash(&bytes).as_bytes() == e.hash,
+            "dictionary {i} does not match its hash in the index"
+        );
+        dicts.push(Dict::new(bytes)?);
+    }
+    Ok(dicts)
+}
+
 /// Check every cross-reference so reads can index without panicking on a bad store.
 fn validate(index: &Index, packs: &HashMap<u32, Mmap>) -> Result<()> {
     for (i, b) in index.blocks.iter().enumerate() {
@@ -632,6 +680,17 @@ fn validate(index: &Index, packs: &HashMap<u32, Mmap>) -> Result<()> {
         );
         if b.codec == BlockCodec::Raw {
             ensure!(b.clen == b.ulen, "raw block {i} has mismatched lengths");
+        }
+        if b.dict != 0 {
+            ensure!(
+                usize::from(b.dict) <= index.dicts.len(),
+                "block {i} names missing dictionary {}",
+                b.dict
+            );
+            ensure!(
+                b.codec == BlockCodec::Tfz,
+                "block {i} has a dictionary but is not a tfz block"
+            );
         }
     }
     for (i, c) in index.chunks.iter().enumerate() {

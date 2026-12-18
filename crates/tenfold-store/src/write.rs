@@ -9,7 +9,8 @@ use anyhow::{ensure, Context, Result};
 use rayon::prelude::*;
 
 use crate::codec::{self, BlockCodec, Codec};
-use crate::index::{BlockEntry, ChunkEntry, FileEntry, Index};
+use crate::dict::DictSet;
+use crate::index::{BlockEntry, ChunkEntry, DictEntry, FileEntry, Index};
 use crate::read::MAX_BLOCK_ULEN;
 use crate::{unreal, SourceFile, Store};
 
@@ -79,12 +80,16 @@ pub struct Writer {
     cur_block: Vec<u8>,
     /// Id the current open block will get when it is sealed.
     open_block: u32,
-    sealed: Vec<(u32, Vec<u8>)>,
+    /// Blocks waiting for compression: (id, bytes, dictionary offered, 0 for none).
+    sealed: Vec<(u32, Vec<u8>, u16)>,
     pack: Option<BufWriter<File>>,
     pack_len: u64,
     pack_bytes: u64,
     report: IngestReport,
     unreal: bool,
+    dicts: DictSet,
+    /// Bytes each dictionary id (0 = none) contributes to the open block.
+    votes: Vec<(u16, u64)>,
 }
 
 impl Writer {
@@ -92,6 +97,15 @@ impl Writer {
     /// texture mips are stored as byte planes. Restores are bit-exact either way.
     pub fn with_unreal_transform(mut self, on: bool) -> Self {
         self.unreal = on;
+        self
+    }
+
+    /// Offer shared dictionaries (see [`crate::dict`]) to the tfz codec. Each block gets
+    /// the dictionary of the extension that supplies most of its bytes, and keeps it only
+    /// if that makes the block smaller. Other codecs ignore dictionaries. Only the
+    /// dictionaries some block actually kept are written to the store.
+    pub fn with_dicts(mut self, dicts: DictSet) -> Self {
+        self.dicts = dicts;
         self
     }
 
@@ -119,6 +133,10 @@ impl Writer {
         mut index: Index,
     ) -> Result<(Self, Vec<FileEntry>)> {
         check_options(&opts)?;
+        ensure!(
+            index.dicts.is_empty(),
+            "update does not support stores with dictionaries yet"
+        );
         let files = std::mem::take(&mut index.files);
         Ok((Self::with_index(dir, opts, index), files))
     }
@@ -143,6 +161,8 @@ impl Writer {
             pack_bytes: 0,
             report: IngestReport::default(),
             unreal: false,
+            dicts: DictSet::new(),
+            votes: Vec::new(),
         }
     }
 
@@ -244,6 +264,7 @@ impl Writer {
             return;
         }
         let mut ids = Vec::with_capacity(p.chunks.len());
+        let dict_id = self.dicts.id_for_path(&p.rel);
         for (off, len, hash) in p.chunks {
             let id = match self.known.get(&hash) {
                 Some(&id) => id,
@@ -261,6 +282,12 @@ impl Writer {
                         len: len as u32,
                     });
                     self.cur_block.extend_from_slice(&p.data[off..off + len]);
+                    if !self.dicts.is_empty() {
+                        match self.votes.iter_mut().find(|v| v.0 == dict_id) {
+                            Some(v) => v.1 += len as u64,
+                            None => self.votes.push((dict_id, len as u64)),
+                        }
+                    }
                     self.known.insert(hash, id);
                     self.report.unique_bytes += len as u64;
                     id
@@ -285,7 +312,15 @@ impl Writer {
             &mut self.cur_block,
             Vec::with_capacity(self.opts.block_size),
         );
-        self.sealed.push((self.open_block, block));
+        // The extension with the most bytes in the block picks the dictionary (ties go to
+        // the lower id). Bytes of extensions without a dictionary (id 0) cannot win.
+        let dict = self
+            .votes
+            .drain(..)
+            .filter(|v| v.0 != 0)
+            .max_by_key(|&(id, bytes)| (bytes, std::cmp::Reverse(id)))
+            .map_or(0, |v| v.0);
+        self.sealed.push((self.open_block, block, dict));
         self.open_block += 1;
     }
 
@@ -295,21 +330,37 @@ impl Writer {
             return Ok(());
         }
         let codec = self.opts.codec;
-        let done: Vec<Result<CompressedBlock>> = std::mem::take(&mut self.sealed)
+        let sealed = std::mem::take(&mut self.sealed);
+        let dicts = &self.dicts;
+        let done: Vec<Result<CompressedBlock>> = sealed
             .into_par_iter()
-            .map(|(id, raw)| {
-                let (tag, out) = codec::compress(codec, &raw)?;
-                Ok((id, tag, out, raw.len() as u32))
+            .map(|(id, raw, dict_id)| {
+                let dict = dicts.get(dict_id).map(|d| &**d);
+                let (tag, out, used) = codec::compress_with_dict(codec, &raw, dict)?;
+                Ok((
+                    id,
+                    tag,
+                    out,
+                    raw.len() as u32,
+                    if used { dict_id } else { 0 },
+                ))
             })
             .collect();
         for r in done {
-            let (id, tag, out, ulen) = r?;
-            self.write_block(id, tag, &out, ulen)?;
+            let (id, tag, out, ulen, dict) = r?;
+            self.write_block(id, tag, &out, ulen, dict)?;
         }
         Ok(())
     }
 
-    fn write_block(&mut self, id: u32, tag: BlockCodec, bytes: &[u8], ulen: u32) -> Result<()> {
+    fn write_block(
+        &mut self,
+        id: u32,
+        tag: BlockCodec,
+        bytes: &[u8],
+        ulen: u32,
+        dict: u16,
+    ) -> Result<()> {
         ensure!(
             self.index.blocks.len() as u32 == id,
             "blocks written out of order"
@@ -325,6 +376,7 @@ impl Writer {
             clen: bytes.len() as u32,
             ulen,
             codec: tag,
+            dict,
         });
         self.pack_len += bytes.len() as u64;
         self.pack_bytes += bytes.len() as u64;
@@ -368,11 +420,48 @@ impl Writer {
             pack.flush()?;
             pack.get_ref().sync_all()?;
         }
+        let dict_bytes = self.write_dicts()?;
         let index_bytes = commit_index(&self.dir, &self.index)?;
         self.report.pack_bytes = self.pack_bytes;
         self.report.index_bytes = index_bytes;
-        self.report.stored_bytes = self.pack_bytes + index_bytes;
+        self.report.stored_bytes = self.pack_bytes + index_bytes + dict_bytes;
         Ok(self.report)
+    }
+
+    /// Write the dictionaries some block kept to `dicts/` and list them in the index,
+    /// renumbering block references to the written set. Returns the bytes written.
+    /// Nothing is created for a store without dictionaries.
+    fn write_dicts(&mut self) -> Result<u64> {
+        let mut used = vec![false; self.dicts.len() + 1];
+        for b in &self.index.blocks {
+            used[usize::from(b.dict)] = true;
+        }
+        let mut remap = vec![0u16; self.dicts.len() + 1];
+        let mut bytes = 0u64;
+        for id in 1..=self.dicts.len() {
+            if !used[id] {
+                continue;
+            }
+            let dict = self.dicts.get(id as u16).expect("id within the set");
+            let dir = self.dir.join("dicts");
+            fs::create_dir_all(&dir)?;
+            let path = dir.join(dict_name(self.index.dicts.len() as u32));
+            let mut f =
+                File::create(&path).with_context(|| format!("create {}", path.display()))?;
+            f.write_all(dict.as_bytes())?;
+            f.sync_all()?;
+            self.index.dicts.push(DictEntry {
+                ext: self.dicts.ext(id as u16).to_string(),
+                len: dict.len() as u32,
+                hash: dict.hash(),
+            });
+            remap[id] = self.index.dicts.len() as u16;
+            bytes += dict.len() as u64;
+        }
+        for b in &mut self.index.blocks {
+            b.dict = remap[usize::from(b.dict)];
+        }
+        Ok(bytes)
     }
 }
 
@@ -445,11 +534,15 @@ pub(crate) fn rollback_commit(dir: &Path) -> Result<()> {
     fs::rename(dir.join("index.prev"), dir.join("index.bin")).context("restore index.prev")
 }
 
-/// (block id, codec, encoded bytes, uncompressed length).
-type CompressedBlock = (u32, BlockCodec, Vec<u8>, u32);
+/// (block id, codec, encoded bytes, uncompressed length, dictionary kept or 0).
+type CompressedBlock = (u32, BlockCodec, Vec<u8>, u32, u16);
 
 pub(crate) fn pack_name(id: u32) -> String {
     format!("{id:05}.pack")
+}
+
+pub(crate) fn dict_name(id: u32) -> String {
+    format!("{id:05}.dict")
 }
 
 fn prepare(root: &Path, f: &SourceFile, bounds: (u32, u32, u32), unreal: bool) -> Option<Prepared> {
