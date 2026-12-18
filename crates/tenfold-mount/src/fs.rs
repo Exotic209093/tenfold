@@ -1,17 +1,21 @@
 //! The WinFsp file system over a tenfold store.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write as _;
 use std::os::windows::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
-use tenfold_store::{unreal, Store};
+use tenfold_mount::blocks::{Blocks, Origin};
+use tenfold_mount::hot;
+use tenfold_mount::trace::TraceLog;
+use tenfold_store::order::parse_trace;
+use tenfold_store::Store;
 use windows::Win32::Foundation::{
     STATUS_DIRECTORY_NOT_EMPTY, STATUS_END_OF_FILE, STATUS_FILE_IS_A_DIRECTORY,
     STATUS_INVALID_PARAMETER, STATUS_MEDIA_WRITE_PROTECTED, STATUS_NOT_A_DIRECTORY,
@@ -55,13 +59,34 @@ struct Args {
     /// Only reads past a package's header and exports need them.
     #[arg(long, default_value_t = 1024)]
     file_cache_mib: usize,
-    /// Print each block decode (debugging).
+    /// Print each block decode and prewarm progress (debugging).
     #[arg(long)]
     verbose: bool,
-    /// Append each store file's path to this file the first time it is read: a load
-    /// order for `tenfold ingest --order-file` (see docs/trace.md).
+    /// Append the byte ranges served to this file, in first-read order: one
+    /// `path<TAB>offset<TAB>length` line per run of new 64 KiB pages (see docs/mount.md).
     #[arg(long)]
     trace: Option<PathBuf>,
+    /// Trace to prewarm from at mount: its blocks are decoded in trace order into the
+    /// block cache before they are read, and reads along it stream ahead.
+    #[arg(long)]
+    prewarm: Option<PathBuf>,
+    /// Decoded bytes prewarm may put in the block cache, in MiB. Default: half of
+    /// `--cache-mib`, so the rest holds foreground reads and read-ahead without evicting
+    /// what was warmed. Capped at `--cache-mib`.
+    #[arg(long)]
+    prewarm_mib: Option<usize>,
+    /// Compressed bytes of hot blocks past the prewarm budget to page in from the packs,
+    /// in MiB (0 = off).
+    #[arg(long, default_value_t = 4096)]
+    prefetch_mib: u64,
+    /// Background decode threads (prewarm and read-ahead). Default: a quarter of the
+    /// logical cores, between 2 and 4, leaving the rest to the program.
+    #[arg(long)]
+    bg_threads: Option<usize>,
+    /// Load-order read-ahead: when a read needs hot-list block p, queue blocks p+1..=p+N
+    /// (0 = off).
+    #[arg(long, default_value_t = 32)]
+    readahead_blocks: usize,
 }
 
 enum NodeKind {
@@ -166,45 +191,21 @@ fn key_of(name: &U16CStr) -> String {
         .to_lowercase()
 }
 
-/// Shared cache of decoded blocks with a byte cap and least-recently-used eviction.
-struct BlockCache {
-    map: HashMap<u32, (Arc<Vec<u8>>, u64)>,
-    bytes: usize,
-    cap: usize,
-}
-
-/// The store plus its shared decoded-block cache; shared with read-ahead workers.
-struct Blocks {
-    store: Store,
-    cache: Mutex<BlockCache>,
-    clock: AtomicU64,
-    /// Blocks queued for or being decoded by read-ahead workers.
-    inflight: Mutex<HashSet<u32>>,
-    /// Signalled whenever a claimed decode finishes.
-    done: Condvar,
-    verbose: bool,
-}
-
-/// Blocks to decode ahead of the current read position.
+/// Blocks of the file being read to decode ahead of the read position (blocks on the
+/// hot list are read ahead along the load order instead).
 const READ_AHEAD_BLOCKS: usize = 3;
-const READ_AHEAD_WORKERS: usize = 4;
 
 pub struct TenfoldFs {
     blocks: Arc<Blocks>,
     tree: Tree,
     /// FILETIME used for every store file and directory.
     time: u64,
-    prefetch: Mutex<mpsc::Sender<u32>>,
-    /// Per transformed file: how many leading bytes the transform never changes.
-    prefixes: Mutex<HashMap<usize, u64>>,
+    /// Last-use clock of the whole-file cache.
+    clock: AtomicU64,
     wholes: Mutex<WholeCache>,
-    /// `--trace`: files already logged, and the log.
-    trace: Option<Mutex<(HashSet<usize>, File)>>,
+    /// `--trace`: the pages already logged, and the log.
+    trace: Option<Mutex<TraceLog<File>>>,
 }
-
-/// Bytes read from the start of a transformed file to find its untouched prefix (the
-/// package summary is a few KiB).
-const HEAD_BYTES: u64 = 256 * 1024;
 
 /// A whole transformed file, decoded once and shared by every reader of it.
 type WholeCell = Arc<OnceLock<Option<Arc<Vec<u8>>>>>;
@@ -256,72 +257,6 @@ fn fill_from_meta(meta: &fs::Metadata, info: &mut FileInfo) {
     info.ea_size = 0;
 }
 
-impl Blocks {
-    fn cached(&self, id: u32) -> Option<Arc<Vec<u8>>> {
-        let tick = self.clock.fetch_add(1, Ordering::Relaxed);
-        let mut c = self.cache.lock().expect("cache lock");
-        c.map.get_mut(&id).map(|e| {
-            e.1 = tick;
-            e.0.clone()
-        })
-    }
-
-    /// A decoded block: from the cache, by waiting for a decode already in progress
-    /// (read-ahead or another reader), or by decoding it here.
-    fn get(&self, id: u32) -> winfsp::Result<Arc<Vec<u8>>> {
-        loop {
-            if let Some(b) = self.cached(id) {
-                return Ok(b);
-            }
-            let mut inflight = self.inflight.lock().expect("inflight lock");
-            if inflight.contains(&id) {
-                while inflight.contains(&id) {
-                    inflight = self.done.wait(inflight).expect("inflight wait");
-                }
-                continue;
-            }
-            inflight.insert(id);
-            break;
-        }
-        self.decode_claimed(id)
-    }
-
-    /// Decode a block this thread has claimed in `inflight`, cache it, release the claim.
-    fn decode_claimed(&self, id: u32) -> winfsp::Result<Arc<Vec<u8>>> {
-        let result = self.decode_insert(id);
-        self.inflight.lock().expect("inflight lock").remove(&id);
-        self.done.notify_all();
-        result
-    }
-
-    fn decode_insert(&self, id: u32) -> winfsp::Result<Arc<Vec<u8>>> {
-        let tick = self.clock.fetch_add(1, Ordering::Relaxed);
-        let mut buf = Vec::new();
-        self.store
-            .decode_block(id, &mut buf)
-            .map_err(|_| winfsp::FspError::from(STATUS_INVALID_PARAMETER))?;
-        if self.verbose {
-            eprintln!("decode block {id} ({} bytes)", buf.len());
-        }
-        let data = Arc::new(buf);
-        let mut c = self.cache.lock().expect("cache lock");
-        c.bytes += data.len();
-        c.map.insert(id, (data.clone(), tick));
-        while c.bytes > c.cap && c.map.len() > 1 {
-            let (&old, _) = c
-                .map
-                .iter()
-                .filter(|(k, _)| **k != id)
-                .min_by_key(|(_, v)| v.1)
-                .expect("more than one entry");
-            if let Some((v, _)) = c.map.remove(&old) {
-                c.bytes -= v.len();
-            }
-        }
-        Ok(data)
-    }
-}
-
 impl TenfoldFs {
     fn resolve(&self, key: &str) -> Option<Target> {
         for (prefix, real) in &self.tree.passes {
@@ -357,7 +292,7 @@ impl TenfoldFs {
     fn node_info(&self, id: usize, info: &mut FileInfo) {
         let (attrs, size) = match &self.tree.nodes[id].kind {
             NodeKind::Dir(_) | NodeKind::Pass(_) => (ATTR_DIRECTORY, 0),
-            NodeKind::File(i) => (ATTR_NORMAL, self.blocks.store.index().files[*i].size),
+            NodeKind::File(i) => (ATTR_NORMAL, self.blocks.store().index().files[*i].size),
             NodeKind::Extra(d) => (ATTR_READONLY, d.len() as u64),
         };
         info.file_attributes = attrs;
@@ -374,52 +309,26 @@ impl TenfoldFs {
     }
 
     fn chunk_starts(&self, file: usize) -> Arc<Vec<u64>> {
-        let idx = self.blocks.store.index();
-        let f = &idx.files[file];
-        let mut starts = Vec::with_capacity(f.chunks.len() + 1);
-        let mut acc = 0u64;
-        for &c in &f.chunks {
-            starts.push(acc);
-            acc += u64::from(idx.chunks[c as usize].len);
-        }
-        starts.push(acc);
-        Arc::new(starts)
+        Arc::new(hot::chunk_starts(self.blocks.store().index(), file))
     }
 
     /// Queue the next few blocks of a file, starting at chunk `from`, for decoding by
-    /// the read-ahead workers.
+    /// the read-ahead workers. Hot-list blocks are skipped: load-order read-ahead
+    /// covers them.
     fn read_ahead(&self, f: &tenfold_store::index::FileEntry, from: usize) {
-        let idx = self.blocks.store.index();
-        let mut queued = 0;
-        let mut last = u32::MAX;
+        let idx = self.blocks.store().index();
+        let mut ids = Vec::with_capacity(READ_AHEAD_BLOCKS);
         for &cid in f.chunks.iter().skip(from).take(256) {
             let b = idx.chunks[cid as usize].block;
-            if b == last {
+            if ids.last() == Some(&b) || self.blocks.is_hot(b) {
                 continue;
             }
-            last = b;
-            let cached = self
-                .blocks
-                .cache
-                .lock()
-                .expect("cache lock")
-                .map
-                .contains_key(&b);
-            if !cached
-                && self
-                    .blocks
-                    .inflight
-                    .lock()
-                    .expect("inflight lock")
-                    .insert(b)
-            {
-                let _ = self.prefetch.lock().expect("prefetch lock").send(b);
-            }
-            queued += 1;
-            if queued == READ_AHEAD_BLOCKS {
+            ids.push(b);
+            if ids.len() == READ_AHEAD_BLOCKS {
                 break;
             }
         }
+        self.blocks.queue(&ids);
     }
 
     fn read_store(
@@ -429,52 +338,51 @@ impl TenfoldFs {
         buf: &mut [u8],
         offset: u64,
     ) -> winfsp::Result<u32> {
-        let idx = self.blocks.store.index();
-        let f = &idx.files[file];
+        let f = &self.blocks.store().index().files[file];
         if offset >= f.size {
             return Err(STATUS_END_OF_FILE.into());
         }
-        let end = (offset + buf.len() as u64).min(f.size);
-        let mut ci = starts.partition_point(|&s| s <= offset) - 1;
-        let mut written = 0usize;
-        while ci < f.chunks.len() && starts[ci] < end {
-            let c = &idx.chunks[f.chunks[ci] as usize];
-            let block = self.blocks.get(c.block)?;
-            let cs = starts[ci];
-            let from = offset.max(cs) - cs;
-            let to = end.min(cs + u64::from(c.len)) - cs;
-            let src = &block[c.offset as usize + from as usize..c.offset as usize + to as usize];
-            buf[written..written + src.len()].copy_from_slice(src);
-            written += src.len();
-            ci += 1;
-        }
-        self.read_ahead(f, ci);
+        let (written, next) = self
+            .blocks
+            .read_range(file, starts, buf, offset, Origin::Foreground)
+            .map_err(|_| winfsp::FspError::from(STATUS_INVALID_PARAMETER))?;
+        self.read_ahead(f, next);
         Ok(written as u32)
     }
 
-    /// How many leading bytes of transformed file `file` read the same with or without
-    /// the transform (0 if unknown). Found once per file from its summary.
-    fn untouched_prefix(&self, file: usize, starts: &[u64]) -> u64 {
-        if let Some(&p) = self.prefixes.lock().expect("prefix lock").get(&file) {
-            return p;
+    /// Read store file `file`: straight from its blocks, or for a transformed file past
+    /// its untouched prefix, from the whole decoded file.
+    fn read_file(
+        &self,
+        file: usize,
+        starts: &[u64],
+        transformed: bool,
+        buffer: &mut [u8],
+        offset: u64,
+    ) -> winfsp::Result<u32> {
+        let size = self.blocks.store().index().files[file].size;
+        let end = offset.saturating_add(buffer.len() as u64).min(size);
+        if !transformed || end <= self.blocks.untouched_prefix(file, Origin::Foreground) {
+            return self.read_store(file, starts, buffer, offset);
         }
-        let size = self.blocks.store.index().files[file].size;
-        let mut head = vec![0u8; size.min(HEAD_BYTES) as usize];
-        let p = match self.read_store(file, starts, &mut head, 0) {
-            Ok(n) if n as usize == head.len() => {
-                unreal::transform::untouched_prefix(&head, size as usize) as u64
-            }
-            _ => 0,
+        let data = self.whole_file(file)?;
+        let Some(rest) = usize::try_from(offset)
+            .ok()
+            .and_then(|o| data.get(o..))
+            .filter(|r| !r.is_empty())
+        else {
+            return Err(STATUS_END_OF_FILE.into());
         };
-        self.prefixes.lock().expect("prefix lock").insert(file, p);
-        p
+        let n = rest.len().min(buffer.len());
+        buffer[..n].copy_from_slice(&rest[..n]);
+        Ok(n as u32)
     }
 
     /// Transformed file `file`, decoded whole and untransformed. Decoded once while it
     /// stays in the cache, however many handles read it; concurrent first reads wait for
     /// one decode.
     fn whole_file(&self, file: usize) -> winfsp::Result<Arc<Vec<u8>>> {
-        let tick = self.blocks.clock.fetch_add(1, Ordering::Relaxed);
+        let tick = self.clock.fetch_add(1, Ordering::Relaxed);
         let cell = {
             let mut w = self.wholes.lock().expect("whole lock");
             let e = w
@@ -484,14 +392,7 @@ impl TenfoldFs {
             e.1 = tick;
             e.0.clone()
         };
-        let data = cell.get_or_init(|| {
-            let mut buf = Vec::new();
-            self.blocks
-                .store
-                .read_file_into(file, &mut buf)
-                .ok()
-                .map(|()| Arc::new(buf))
-        });
+        let data = cell.get_or_init(|| self.blocks.decode_whole(file).ok().map(Arc::new));
         let mut w = self.wholes.lock().expect("whole lock");
         let Some(data) = data.clone() else {
             w.map.remove(&file);
@@ -638,7 +539,7 @@ impl FileSystemContext for TenfoldFs {
                 // and most reads of a transformed package hit its untouched header.
                 let transformed = matches!(
                     &self.tree.nodes[id].kind,
-                    NodeKind::File(i) if self.blocks.store.index().files[*i].transform != 0
+                    NodeKind::File(i) if self.blocks.store().index().files[*i].transform != 0
                 );
                 Ok(Ctx::Node {
                     id,
@@ -896,25 +797,18 @@ impl FileSystemContext for TenfoldFs {
                 ..
             } => match (&self.tree.nodes[*id].kind, starts) {
                 (NodeKind::File(i), Some(s)) => {
+                    let f = &self.blocks.store().index().files[*i];
                     if let Some(t) = &self.trace {
-                        let mut t = t.lock().expect("trace lock");
-                        if t.0.insert(*i) {
-                            let path = &self.blocks.store.index().files[*i].path;
-                            let _ = writeln!(t.1, "{path}");
-                        }
+                        // The caller's offsets, also for transformed files. Lines are
+                        // flushed as written, so the log survives a killed process.
+                        let mut t = t.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = t.record(*i, &f.path, f.size, offset, buffer.len() as u64);
                     }
-                    let size = self.blocks.store.index().files[*i].size;
-                    let end = (offset + buffer.len() as u64).min(size);
-                    if !*transformed || end <= self.untouched_prefix(*i, s) {
-                        return self.read_store(*i, s, buffer, offset);
-                    }
-                    let data = self.whole_file(*i)?;
-                    let Some(rest) = data.get(offset as usize..).filter(|r| !r.is_empty()) else {
-                        return Err(STATUS_END_OF_FILE.into());
-                    };
-                    let n = rest.len().min(buffer.len());
-                    buffer[..n].copy_from_slice(&rest[..n]);
-                    Ok(n as u32)
+                    let n = self.read_file(*i, s, *transformed, buffer, offset)?;
+                    let stats = self.blocks.stats();
+                    stats.reads.fetch_add(1, Ordering::Relaxed);
+                    stats.read_bytes.fetch_add(u64::from(n), Ordering::Relaxed);
+                    Ok(n)
                 }
                 (NodeKind::Extra(data), _) => {
                     let Some(rest) = data.get(offset as usize..).filter(|r| !r.is_empty()) else {
@@ -973,7 +867,7 @@ impl FileSystemContext for TenfoldFs {
     }
 
     fn get_volume_info(&self, out: &mut VolumeInfo) -> winfsp::Result<()> {
-        out.total_size = self.blocks.store.index().logical_bytes();
+        out.total_size = self.blocks.store().index().logical_bytes();
         out.free_size = 0;
         out.set_volume_label("tenfold");
         Ok(())
@@ -1017,44 +911,41 @@ pub fn run() -> Result<()> {
     let files = store.index().files.len();
     let logical = store.index().logical_bytes();
     let stored = store.stored_bytes();
-    let blocks = Arc::new(Blocks {
+    let cache_bytes = args.cache_mib << 20;
+    let blocks = Arc::new(Blocks::new(
         store,
-        cache: Mutex::new(BlockCache {
-            map: HashMap::new(),
-            bytes: 0,
-            cap: args.cache_mib << 20,
-        }),
-        clock: AtomicU64::new(0),
-        inflight: Mutex::new(HashSet::new()),
-        done: Condvar::new(),
-        verbose: args.verbose,
-    });
-    let (tx_prefetch, rx_prefetch) = mpsc::channel::<u32>();
-    let rx_prefetch = Arc::new(Mutex::new(rx_prefetch));
-    for _ in 0..READ_AHEAD_WORKERS {
-        let blocks = blocks.clone();
-        let rx = rx_prefetch.clone();
-        std::thread::spawn(move || loop {
-            let next = rx.lock().expect("prefetch rx").recv();
-            let Ok(id) = next else { return };
-            // read_ahead claimed `id` in `inflight` before queueing it.
-            let _ = blocks.decode_claimed(id);
-        });
+        cache_bytes,
+        args.readahead_blocks,
+        args.verbose,
+    ));
+    let bg_threads = args.bg_threads.unwrap_or_else(default_bg_threads).max(1);
+    blocks.spawn_workers(bg_threads)?;
+    if let Some(path) = &args.prewarm {
+        let budget = args
+            .prewarm_mib
+            .map_or(cache_bytes / 2, |m| m << 20)
+            .min(cache_bytes) as u64;
+        spawn_prewarm(
+            blocks.clone(),
+            path.clone(),
+            budget,
+            args.prefetch_mib << 20,
+            bg_threads,
+            args.verbose,
+        )?;
     }
     let fsys = TenfoldFs {
         tree,
         blocks: blocks.clone(),
         time: filetime_now(),
-        prefetch: Mutex::new(tx_prefetch),
-        prefixes: Mutex::new(HashMap::new()),
+        clock: AtomicU64::new(0),
         wholes: Mutex::new(WholeCache {
             map: HashMap::new(),
             bytes: 0,
             cap: args.file_cache_mib << 20,
         }),
         trace: match &args.trace {
-            Some(p) => Some(Mutex::new((
-                HashSet::new(),
+            Some(p) => Some(Mutex::new(TraceLog::new(
                 OpenOptions::new()
                     .create(true)
                     .append(true)
@@ -1097,6 +988,76 @@ pub fn run() -> Result<()> {
     eprintln!("unmounting");
     host.stop();
     host.unmount();
+    blocks.stop();
+    eprintln!("{}", blocks.stats().report());
+    Ok(())
+}
+
+/// A quarter of the logical cores, between 2 and 4: the mounted program keeps the rest.
+fn default_bg_threads() -> usize {
+    std::thread::available_parallelism().map_or(2, |n| (n.get() / 4).clamp(2, 4))
+}
+
+/// Largest `--prewarm` trace read (a hostile or runaway file is refused, not loaded).
+const MAX_TRACE_BYTES: u64 = 256 << 20;
+
+/// In the background: read the trace, resolve it to the hot list, start prewarm on the
+/// workers, then page in the compressed bytes of hot blocks. Mounting does not wait.
+/// A bad trace is reported and the mount carries on without prewarm.
+fn spawn_prewarm(
+    blocks: Arc<Blocks>,
+    path: PathBuf,
+    budget: u64,
+    prefetch: u64,
+    threads: usize,
+    verbose: bool,
+) -> Result<()> {
+    std::thread::Builder::new()
+        .name("tenfold-prewarm".into())
+        .spawn(move || {
+            let t0 = Instant::now();
+            let text = match fs::metadata(&path) {
+                Ok(m) if m.len() > MAX_TRACE_BYTES => {
+                    eprintln!(
+                        "prewarm: {} is over {} MiB, ignored",
+                        path.display(),
+                        MAX_TRACE_BYTES >> 20
+                    );
+                    return;
+                }
+                Ok(_) => match fs::read(&path) {
+                    Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+                    Err(e) => {
+                        eprintln!("prewarm: read {}: {e}", path.display());
+                        return;
+                    }
+                },
+                Err(e) => {
+                    eprintln!("prewarm: {}: {e}", path.display());
+                    return;
+                }
+            };
+            let touches = parse_trace(&text);
+            let hot = blocks.resolve_hot(&touches, threads);
+            eprintln!(
+                "prewarm: {} trace lines -> {} hot blocks in {:.2} s ({} unmatched, {} empty, {} whole transformed files); budget {} MiB",
+                touches.len(),
+                hot.len(),
+                t0.elapsed().as_secs_f64(),
+                hot.unmatched,
+                hot.empty,
+                hot.whole_files,
+                budget >> 20
+            );
+            blocks.start_prewarm(hot, budget);
+            if prefetch > 0 {
+                blocks.touch_hot(prefetch);
+            }
+            if verbose {
+                eprintln!("{}", blocks.stats().report());
+            }
+        })
+        .context("spawn prewarm thread")?;
     Ok(())
 }
 
