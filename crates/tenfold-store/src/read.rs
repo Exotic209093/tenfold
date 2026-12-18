@@ -17,7 +17,7 @@ use rayon::prelude::*;
 
 use crate::codec::{self, BlockCodec};
 use crate::index::{BlockEntry, Index};
-use crate::io::{open_unbuffered, read_at, round_up, AlignedBuf, ALIGN};
+use crate::reader::{self, Filled, Pending};
 use crate::write::pack_name;
 
 static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
@@ -40,18 +40,43 @@ const PART_BYTES: u64 = 32 << 20;
 /// Largest single unbuffered read when coalescing neighbouring blocks.
 const MAX_RUN_BYTES: u64 = 8 << 20;
 
-/// Per-thread state for direct (unbuffered) reads: one handle per open pack, and an
-/// aligned staging buffer.
-struct DirectState {
-    handles: Vec<((u64, u32), File)>,
-    buf: Option<AlignedBuf>,
+/// Reads kept queued or ready per part, counting the one being decoded. Each decode
+/// thread then keeps this many reads (of up to `MAX_RUN_BYTES`) in flight, so the reader
+/// pool sees a deep queue while parts still make progress evenly, and memory stays at
+/// `READ_AHEAD * MAX_RUN_BYTES` per decode thread.
+const READ_AHEAD: usize = 3;
+
+/// One unbuffered read for the part this thread is decoding.
+struct Planned {
+    pack: u32,
+    start: u64,
+    end: u64,
+    data: Fetch,
+}
+
+enum Fetch {
+    /// Not requested yet.
+    Idle,
+    Queued(Pending),
+    Ready(Filled),
+    /// Placeholder while a queued read is being waited on (or after it failed).
+    Gone,
 }
 
 thread_local! {
     static CACHE: RefCell<BlockCache> = const { RefCell::new(VecDeque::new()) };
-    static DIRECT: RefCell<DirectState> = const {
-        RefCell::new(DirectState { handles: Vec::new(), buf: None })
-    };
+    /// Reads queued ahead of decode for the current part (direct mode only).
+    static PLAN: RefCell<Vec<Planned>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Empties this thread's read plan when a part finishes, on any exit path, so unused
+/// reads are dropped and their buffers return to the pool.
+struct PlanGuard;
+
+impl Drop for PlanGuard {
+    fn drop(&mut self) {
+        PLAN.with(|p| p.borrow_mut().clear());
+    }
 }
 
 /// How blocks are fetched from packs.
@@ -63,15 +88,11 @@ pub enum ReadMode {
     Direct,
 }
 
-/// Drop every thread's decoded-block cache and direct-read handles (all stores).
-/// Benchmarks call this between passes so one pass cannot warm the next.
+/// Drop every thread's decoded-block cache (all stores). Benchmarks call this between
+/// passes so one pass cannot warm the next.
 pub fn clear_thread_caches() {
-    rayon::broadcast(|_| {
-        CACHE.with(|c| c.borrow_mut().clear());
-        DIRECT.with(|d| d.borrow_mut().handles.clear());
-    });
+    rayon::broadcast(|_| CACHE.with(|c| c.borrow_mut().clear()));
     CACHE.with(|c| c.borrow_mut().clear());
-    DIRECT.with(|d| d.borrow_mut().handles.clear());
 }
 
 pub struct Store {
@@ -228,20 +249,110 @@ impl Store {
                 let map = &self.packs[first.pack as usize];
                 decode(&map[span_start as usize..span_end as usize], out)
             }
-            ReadMode::Direct => DIRECT.with(|cell| {
-                let mut state = cell.borrow_mut();
-                let DirectState { handles, buf } = &mut *state;
-                let span = read_direct(
-                    &self.dir, self.id, first.pack, span_start, span_end, handles, buf,
-                )?;
-                decode(span, out)
-            }),
+            ReadMode::Direct => {
+                self.with_direct(first.pack, span_start, span_end, |span| decode(span, out))
+            }
         }
+    }
+
+    /// Queue every unbuffered read this part will need, so the reader pool fetches them
+    /// while earlier spans decode. Spans follow the decode loop's grouping (adjacent
+    /// blocks of one pack, at most `MAX_RUN_BYTES`); a read that no queued span covers
+    /// is issued on demand by `with_direct`.
+    fn queue_reads(&self, chunks: &[u32]) {
+        let mut spans: Vec<(u32, u64, u64)> = Vec::new();
+        let mut last_block = u32::MAX;
+        for &cid in chunks {
+            let id = self.index.chunks[cid as usize].block;
+            if id == last_block {
+                continue;
+            }
+            last_block = id;
+            let b = &self.index.blocks[id as usize];
+            let end = b.offset + u64::from(b.clen);
+            match spans.last_mut() {
+                Some((pack, start, span_end))
+                    if *pack == b.pack
+                        && *span_end == b.offset
+                        && end - *start <= MAX_RUN_BYTES =>
+                {
+                    *span_end = end;
+                }
+                _ => spans.push((b.pack, b.offset, end)),
+            }
+        }
+        PLAN.with(|plan| {
+            let mut plan = plan.borrow_mut();
+            plan.clear();
+            plan.extend(spans.into_iter().map(|(pack, start, end)| Planned {
+                pack,
+                start,
+                end,
+                data: Fetch::Idle,
+            }));
+            self.top_up(&mut plan, 0);
+        });
+    }
+
+    /// Queue the idle reads from span `from` up to `READ_AHEAD` spans on, and free the
+    /// buffers of spans before `from`, which decode has finished with.
+    fn top_up(&self, plan: &mut [Planned], from: usize) {
+        for (i, p) in plan.iter_mut().enumerate() {
+            if i < from {
+                p.data = Fetch::Gone;
+            } else if i < from + READ_AHEAD {
+                if let Fetch::Idle = p.data {
+                    p.data =
+                        Fetch::Queued(reader::submit(&self.dir, self.id, p.pack, p.start, p.end));
+                }
+            }
+        }
+    }
+
+    /// Run `f` on pack bytes `[start, end)`, read without the OS cache: taken from a
+    /// queued read that covers the range, else from a fresh read.
+    fn with_direct<R>(
+        &self,
+        pack: u32,
+        start: u64,
+        end: u64,
+        f: impl FnOnce(&[u8]) -> Result<R>,
+    ) -> Result<R> {
+        PLAN.with(|plan| {
+            let mut plan = plan.borrow_mut();
+            let covering = plan
+                .iter()
+                .position(|p| p.pack == pack && p.start <= start && end <= p.end);
+            if let Some(i) = covering {
+                self.top_up(&mut plan, i);
+                let p = &mut plan[i];
+                if matches!(p.data, Fetch::Queued(_)) {
+                    if let Fetch::Queued(q) = std::mem::replace(&mut p.data, Fetch::Gone) {
+                        p.data = Fetch::Ready(q.wait()?);
+                    }
+                }
+                // A freed span (Gone) falls through to a fresh read below.
+                // Kept for later runs inside the same span until decode moves past it.
+                if let Fetch::Ready(r) = &p.data {
+                    if let Some(span) = r.bytes(start, end) {
+                        return f(span);
+                    }
+                }
+            }
+            let filled = reader::submit(&self.dir, self.id, pack, start, end).wait()?;
+            f(filled
+                .bytes(start, end)
+                .context("read shorter than requested")?)
+        })
     }
 
     /// Fill `out` with the bytes of `chunks`. Whole blocks used in order are decoded
     /// straight into `out`; everything else goes through the per-thread cache.
     fn read_part(&self, chunks: &[u32], out: &mut [u8], mode: ReadMode) -> Result<()> {
+        let _plan = PlanGuard;
+        if mode == ReadMode::Direct {
+            self.queue_reads(chunks);
+        }
         let mut pos = 0;
         let mut i = 0;
         let mut uniq: Vec<u32> = Vec::with_capacity(BATCH_BLOCKS);
@@ -387,12 +498,7 @@ impl Store {
                     span_start,
                 )
             }
-            ReadMode::Direct => DIRECT.with(|cell| {
-                let mut state = cell.borrow_mut();
-                let DirectState { handles, buf } = &mut *state;
-                let span = read_direct(
-                    &self.dir, self.id, first.pack, span_start, span_end, handles, buf,
-                )?;
+            ReadMode::Direct => self.with_direct(first.pack, span_start, span_end, |span| {
                 self.decode_run(run, span, span_start)
             }),
         }
@@ -453,47 +559,6 @@ impl Store {
             })
             .sum()
     }
-}
-
-/// Read pack bytes `[start, end)` with one unbuffered, sector-aligned read, reusing
-/// this thread's handle for the pack and its staging buffer.
-fn read_direct<'b>(
-    dir: &Path,
-    store_id: u64,
-    pack: u32,
-    start: u64,
-    end: u64,
-    handles: &mut Vec<((u64, u32), File)>,
-    buf: &'b mut Option<AlignedBuf>,
-) -> Result<&'b [u8]> {
-    let key = (store_id, pack);
-    let idx = match handles.iter().position(|(k, _)| *k == key) {
-        Some(i) => i,
-        None => {
-            let path = dir.join("packs").join(pack_name(pack));
-            handles.push((key, open_unbuffered(&path)?));
-            handles.len() - 1
-        }
-    };
-    let aligned_start = start as usize / ALIGN * ALIGN;
-    let want = round_up(end as usize, ALIGN) - aligned_start;
-    if buf.as_ref().is_none_or(|x| x.len() < want) {
-        *buf = Some(AlignedBuf::new(want));
-    }
-    let buf = buf.as_mut().expect("allocated above");
-    let need = end as usize - aligned_start;
-    let mut got = 0;
-    while got < need {
-        let n = read_at(
-            &handles[idx].1,
-            (aligned_start + got) as u64,
-            &mut buf.as_mut_slice()[got..want],
-        )?;
-        ensure!(n > 0, "pack ended before block end");
-        got += n;
-    }
-    let lead = start as usize - aligned_start;
-    Ok(&buf.as_slice()[lead..lead + (end - start) as usize])
 }
 
 /// Check every cross-reference so reads can index without panicking on a bad store.

@@ -96,6 +96,20 @@ bytes and token-dependent branches mispredict. Next steps: entropy-code offsets,
 repeat offsets, two-phase decode (decode all sequences branch-light, then copy), and a
 wider match-length field.
 
+### Cold read path (`reader.rs`, `ReadMode::Direct`)
+
+A synchronous Windows handle serialises its I/O, so queue depth needs several handles.
+A pool of 16 reader threads (`TENFOLD_READERS`), each with its own unbuffered handle, serves
+read requests of up to 8 MiB (adjacent blocks of one pack). Each decode thread plans the
+spans its 32 MiB part needs, keeps the next 3 queued (`READ_AHEAD`), and decodes a span
+the moment it lands, so disk and cores work at the same time. Buffers are pooled; every
+span is bounds-checked against the validated index. No `unsafe` beyond the existing
+aligned allocation. IoRing was not used: the pool reaches the same depth in safe Rust.
+
+`tenfold bench` keeps the native cold baseline as 16 threads x 8 MiB unbuffered reads, which is
+already queue depth 16 with nothing to overlap; `tenfold gauge` prints a queue-depth x
+request-size sweep, and the roofline uses its best point as the disk ceiling.
+
 ## Roadmap
 
 | Milestone | Work | Targets which number |

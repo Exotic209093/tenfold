@@ -19,6 +19,8 @@ up to hardware limits. All Rust. Public, MIT. Never commit private measurement d
   (`Writer::add_from_store` in `write.rs`). `dedup.rs` – `dedup_report(index)`: whole-file
   dups, chunk savings, near-duplicates. `order.rs` – order-file parsing/`apply_order` and
   `procmon_paths` (Process Monitor CSV parser).
+- `crates/tenfold-store/src/reader.rs` – reader-thread pool (`TENFOLD_READERS`, default 16): deep-queue
+  unbuffered reads of up to 8 MiB that overlap with decode; used by `ReadMode::Direct`.
 - `crates/tenfold/` – CLI: `ingest [--order-file list]`, `repack <src> <dst> [--codec
   tfz:6 --block-kib 16384]`, `stats [--dedup]`, `trace <procmon.csv> --root <dir>`
   (see `docs/trace.md`), `restore`, `bench`, `gauge` (`src/gauge.rs`:

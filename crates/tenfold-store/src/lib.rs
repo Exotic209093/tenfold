@@ -17,6 +17,7 @@ pub mod index;
 pub mod io;
 pub mod order;
 pub mod read;
+pub mod reader;
 pub mod repack;
 pub mod tfz;
 pub mod write;

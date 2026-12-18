@@ -142,3 +142,43 @@ fn rejects_corrupt_index() {
     fs::write(&idx, bytes).unwrap();
     assert!(Store::open(&dir).is_err());
 }
+
+/// Many files read at once through the async reader pool must match mapped reads
+/// byte for byte, with several parts per file and spans shared between threads.
+#[test]
+fn direct_parallel_matches_mapped() {
+    use rayon::prelude::*;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src-tree");
+    let store_dir = tmp.path().join("store");
+    make_tree(&src);
+    let (files, _) = scan(&src, Order::Path).unwrap();
+    let opts = WriteOptions {
+        codec: Codec::Zstd(1),
+        chunk_avg: 4096,
+        block_size: 32 * 1024,
+        pack_size: 4 << 20,
+        batch_bytes: 1 << 20,
+    };
+    let mut w = Writer::create(&store_dir, opts).unwrap();
+    w.add_files(&src, &files).unwrap();
+    w.finish().unwrap();
+
+    let store = Store::open(&store_dir).unwrap();
+    let n = store.index().files.len();
+    for _ in 0..3 {
+        clear_thread_caches();
+        (0..n)
+            .into_par_iter()
+            .map_init(
+                || (Vec::new(), Vec::new()),
+                |(direct, mapped), i| {
+                    store.read_file_with(i, direct, ReadMode::Direct).unwrap();
+                    store.read_file_with(i, mapped, ReadMode::Mapped).unwrap();
+                    assert!(direct == mapped, "{}", store.index().files[i].path);
+                },
+            )
+            .collect::<()>();
+    }
+}
