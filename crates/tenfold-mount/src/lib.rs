@@ -13,6 +13,7 @@ pub(crate) mod testutil {
     use std::fs;
     use std::path::Path;
 
+    use tenfold_store::unreal::transform::Choice;
     use tenfold_store::{scan, Codec, Order, Store, WriteOptions, Writer};
 
     pub fn noise(len: usize, mut seed: u64) -> Vec<u8> {
@@ -29,6 +30,11 @@ pub(crate) mod testutil {
     /// Ingest `src` into `dst` with small chunks and blocks so a few hundred KiB span
     /// many blocks.
     pub fn store_of(src: &Path, dst: &Path, unreal: bool) -> Store {
+        store_with(src, dst, if unreal { Choice::Planes } else { Choice::Off })
+    }
+
+    /// [`store_of`] with the Unreal transform `unreal`.
+    pub fn store_with(src: &Path, dst: &Path, unreal: Choice) -> Store {
         let opts = WriteOptions {
             codec: Codec::Zstd(1),
             chunk_avg: 4096,
@@ -37,9 +43,7 @@ pub(crate) mod testutil {
             batch_bytes: 1 << 20,
         };
         let (files, _) = scan(src, Order::Path).unwrap();
-        let mut w = Writer::create(dst, opts)
-            .unwrap()
-            .with_unreal_transform(unreal);
+        let mut w = Writer::create(dst, opts).unwrap().with_unreal(unreal);
         w.add_files(src, &files).unwrap();
         w.finish().unwrap();
         Store::open(dst).unwrap()

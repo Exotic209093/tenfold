@@ -4,6 +4,7 @@
 //! `probe` splits files into regions for compressibility measurements.
 
 pub mod bcn;
+pub mod bcnmodel;
 pub mod package;
 pub mod probe;
 pub mod synth;

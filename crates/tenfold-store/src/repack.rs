@@ -10,6 +10,7 @@ use rayon::prelude::*;
 use crate::exclude::Exclude;
 use crate::order::Touch;
 use crate::progress::{NoProgress, Reporter, Tracker};
+use crate::unreal::transform::Choice;
 use crate::write::{IngestReport, WriteOptions, Writer};
 use crate::{Codec, Store};
 
@@ -80,7 +81,7 @@ pub fn repack_with(
             hot_tier,
             exclude: exclude.clone(),
             progress,
-            unreal: false,
+            unreal: Choice::Off,
             slim_index: false,
         },
     )
@@ -101,7 +102,7 @@ pub struct RepackOptions<'a> {
     /// [`Writer::with_unreal_transform`]). The source store hands out original bytes
     /// whether or not it used the transform, so without this a repack of a transformed
     /// store writes those files untransformed and gives up the transform's saving.
-    pub unreal: bool,
+    pub unreal: Choice,
     /// Write the new store's index in slim form (see [`Writer::with_slim_index`]).
     pub slim_index: bool,
 }
@@ -132,7 +133,7 @@ pub fn repack_opts(
         .filter(|f| exclude.is_excluded(&f.path))
         .fold(0u64, |a, f| a.saturating_add(f.size));
     let mut w = Writer::create(dst, opts)?
-        .with_unreal_transform(*unreal)
+        .with_unreal(*unreal)
         .with_slim_index(*slim_index);
     if let Some((codec, block_size)) = hot_tier {
         w = w.with_hot_tier(codec, block_size)?;
