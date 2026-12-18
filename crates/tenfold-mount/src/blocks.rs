@@ -411,6 +411,10 @@ impl Blocks {
         if limit == 0 {
             self.stats.prewarm_ms.store(0, Ordering::Relaxed);
         }
+        // Workers look for prewarm work under the job lock and then wait on it. Taking
+        // the lock here means each worker either sees the hot list in its check or is
+        // already waiting when notified, so none sleeps through the start.
+        drop(lock(&self.jobs));
         self.job_ready.notify_all();
     }
 

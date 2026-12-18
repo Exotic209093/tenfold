@@ -35,18 +35,32 @@ Notes on the numbers:
   files.
 - WinFsp mount with a shared block cache, read-ahead workers and writable
   passthrough folders (for game saves).
-- Mount `--trace <file>` writes each file's path on its first read, giving a load
-  order for `tenfold ingest --order-file` (see `trace.md`).
 - Texture packages decode lazily: reads that fall inside a package's untouched
   prefix (before `bulk_data_start`) go straight to the store; the whole file is
   decoded only when a read reaches the transformed texture data.
+- Range traces: one `path<TAB>offset<TAB>length` line per run of bytes read
+  (`trace.md`). The mount's `--trace <file>` writes them in 64 KiB pages, each page
+  once; `tenfold trace <procmon.csv> --ranges` converts a Process Monitor export.
+- Hot-set layout: `tenfold ingest --order-file <trace>` and `tenfold repack
+  --order-file <trace>` store only the traced byte ranges at the front of the store,
+  in first-read order, then everything else. The index format is unchanged.
+- Mount `--prewarm <trace>`: decodes the traced blocks in trace order into the block
+  cache before the game asks, pages in the compressed bytes of the rest, and reads
+  ahead along the load order. Counters are printed at unmount (`mount.md`).
+- `tenfold replay <trace> --root <dir>` reads a trace from a native folder or a
+  mounted store through the same code, and `tenfold drop-cache` empties the Windows
+  file cache for a cold run (`measuring.md`).
 
-### Not committed yet
+### Built but not yet run on real hardware
 
-- The mount `--trace` flag, lazy texture decoding and
-  `unreal::transform::untouched_prefix` / `package::parse_summary_head`.
-  The full `cargo test --release` run is still owed before commit, along with doc
-  updates for the mount changes.
+All of the following pass their unit tests only (2026-12-18):
+
+- The WinFsp code in `crates/tenfold-mount/src/fs.rs` (trace hook, prewarm start-up,
+  counters). Run the smoke test in `mount.md` first.
+- `tenfold drop-cache`: its system calls have never been executed.
+- `tenfold replay` against a mounted store.
+- The hot-set layout on the ARK install: its size and its effect on launch time are
+  unmeasured.
 
 ## Why launch is still slow
 
@@ -57,19 +71,25 @@ store with 1 MiB blocks cut cold header reads by about 2.5x, but they are still 
 
 ## Next steps, in order
 
-1. **Time the load-order store.** Launch the game through the mount to the main menu
-   and compare with 2:01 (old store) and 9.9 s (native).
-2. **Read ahead along the load order.** Files the game needs at start-up are now
-   contiguous at the front of the store. When the first of them is opened, the mount
-   can decode the following blocks in the background so they are cached before the
-   game asks for them. This is the largest remaining lever for launch time.
-3. **Two-tier store.** The traced start-up set is about 20.7 GB, under 5% of the
-   install. Keep that set on a fast level and recompress the rest with the
-   context-mixing levels (tfz:10-12), which are too slow for the load path but
-   stronger. This is the most likely route from 6.8x towards 10x (hypothesis H4 in
-   `research-plan.md`); the gain on the full install still has to be measured.
-4. **Housekeeping.** Run the full test suite, commit the mount work, and update
-   `trace.md`, `CLAUDE.md` and the test-kit notes.
+1. **Smoke-test the mount** on a tiny synthetic store (`mount.md`), and run
+   `tenfold drop-cache` once from an elevated terminal.
+2. **Fix the baseline.** Time the native launch to the main menu cold (`measuring.md`):
+   the 9.9 s and 13.1 s figures above were taken with a warm file cache.
+3. **Record two range traces** through the mount: launch to main menu, and a real play
+   session (load a save, move through the map). Keep them as separate files.
+4. **Re-ingest with the launch trace** and measure: hot-set size, launch to menu with
+   and without `--prewarm`, and `tenfold replay` cold and warm on both sides.
+5. **Two-tier store.** Keep the traced set on a fast level and recompress the rest
+   with the context-mixing levels (tfz:10-12), which are too slow for the load path but
+   stronger (hypothesis H4 in `research-plan.md`). The play-session trace decides what
+   is cold: map data read during play must not land in the slow tier. On the three
+   samples in `architecture.md` tfz:10 stores 10-19% less than tfz:9, which by itself
+   would not reach 10x, so the gain on the full install has to be measured and a
+   further source of savings found.
+6. **Gaps found on the way.** `repack` cannot apply the `--unreal` transform, so
+   repacking a transformed store loses it. A store does not record its hot layout, so
+   `repack` needs the trace again. Prewarmed blocks are not pinned in the cache.
+   Background decode threads run at normal priority.
 
 ## Limits
 

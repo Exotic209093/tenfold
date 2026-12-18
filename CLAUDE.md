@@ -53,6 +53,11 @@ up to hardware limits. All Rust. Public, MIT. Never commit private measurement d
   `replay <trace> --root <dir> [--unbuffered --threads N --json f]` (`src/replay.rs`: same
   code for native folder and mount) and `drop-cache` (`src/replay/drop_cache.rs`, elevated,
   Windows). Cold/warm protocol: `docs/measuring.md`.
+- `crates/tenfold-mount/` – WinFsp mount (see `docs/mount.md`). Library, testable without
+  the driver: `blocks.rs` (shared decoded-block cache, background workers, prewarm,
+  load-order read-ahead, unmount counters; lock order `inflight` then `cache`), `hot.rs`
+  (trace to ordered hot block list), `trace.rs` (`--trace`: 64 KiB pages, each logged once).
+  `fs.rs` is the WinFsp glue and has no tests: check it with the smoke test in `docs/mount.md`.
 - `crates/tenfold-probe/` – read-only compressibility survey; `--every N` samples.
 - Corrupt-input hardening: `fuzz/` (libFuzzer targets; bodies in `fuzz/src/lib.rs`, shared
   with `crates/tenfold-store/tests/fuzz_corrupt.rs`, a deterministic mutator fuzzer with a
