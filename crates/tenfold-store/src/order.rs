@@ -2,6 +2,7 @@
 //! becomes one sequential read. Includes a parser for Process Monitor CSV exports.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use anyhow::{bail, Result};
 
@@ -16,12 +17,56 @@ fn normalise(line: &str) -> String {
         .to_string()
 }
 
-/// Parse an order file: one relative path per line. Blank lines are ignored.
-pub fn parse_order_file(text: &str) -> Vec<String> {
+/// One line of a trace: a file, and the byte range of it that was read (`None` = the
+/// whole file).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Touch {
+    /// Normalised relative path (`/` separators).
+    pub path: String,
+    pub range: Option<Range<u64>>,
+}
+
+/// Format one trace line (without the newline): `path` for a whole file, or
+/// `path<TAB>offset<TAB>length` (decimal bytes) for a range of it.
+pub fn trace_line(path: &str, range: Option<&Range<u64>>) -> String {
+    match range {
+        Some(r) => format!("{path}\t{}\t{}", r.start, r.end.saturating_sub(r.start)),
+        None => path.to_string(),
+    }
+}
+
+/// Parse a trace: one [`trace_line`] per line, in the order the data was first read.
+/// Blank lines are ignored. A line whose range fields are missing, malformed, empty or
+/// overflowing means the whole file, so a plain list of paths (an order file) is a
+/// trace of whole files. Lines are kept as they are: a path may appear many times, and
+/// ranges may overlap or repeat; consumers place data where it is first seen.
+pub fn parse_trace(text: &str) -> Vec<Touch> {
     text.trim_start_matches('\u{feff}')
         .lines()
-        .map(normalise)
-        .filter(|l| !l.is_empty())
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            let path = normalise(fields.next()?);
+            if path.is_empty() {
+                return None;
+            }
+            let num = |f: Option<&str>| f.and_then(|s| s.trim().parse::<u64>().ok());
+            let range = match (num(fields.next()), num(fields.next())) {
+                (Some(off), Some(len)) if len > 0 => off.checked_add(len).map(|end| off..end),
+                _ => None,
+            };
+            Some(Touch { path, range })
+        })
+        .collect()
+}
+
+/// Parse an order file or trace into the files it names, in first-seen order, each
+/// path once. Ranges are dropped: see [`parse_trace`] for them.
+pub fn parse_order_file(text: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    parse_trace(text)
+        .into_iter()
+        .filter(|t| seen.insert(t.path.clone()))
+        .map(|t| t.path)
         .collect()
 }
 
@@ -158,6 +203,37 @@ mod tests {
         let (out, unmatched) = apply_order(files, &listed);
         assert_eq!(rels(&out), ["c", "a", "b", "d"]);
         assert_eq!(unmatched, 1);
+    }
+
+    #[test]
+    fn trace_lines_round_trip_and_bad_ranges_mean_whole_file() {
+        let text = format!(
+            "\u{feff}{}\r\n\n{}\n{}\nb.bin\t7\nc.bin\tx\t9\nd.bin\t5\t0\ne.bin\t{}\t2\n",
+            trace_line("Dir\\a.pak", Some(&(65536..131072))),
+            trace_line("b.bin", None),
+            trace_line("Dir/a.pak", Some(&(0..10))),
+            u64::MAX
+        );
+        let t = |path: &str, range| Touch {
+            path: path.into(),
+            range,
+        };
+        assert_eq!(
+            parse_trace(&text),
+            [
+                t("Dir/a.pak", Some(65536..131072)),
+                t("b.bin", None),
+                t("Dir/a.pak", Some(0..10)),
+                t("b.bin", None),
+                t("c.bin", None),
+                t("d.bin", None),
+                t("e.bin", None),
+            ]
+        );
+        assert_eq!(
+            parse_order_file(&text),
+            ["Dir/a.pak", "b.bin", "c.bin", "d.bin", "e.bin"]
+        );
     }
 
     #[test]
