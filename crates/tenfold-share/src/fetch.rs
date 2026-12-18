@@ -185,6 +185,42 @@ pub fn fetch(
     })
 }
 
+/// Download and check only the manifest at `manifest_url` (to show the size of a store
+/// before fetching it). Retries like [`fetch`]; cancel through `progress`.
+pub fn fetch_manifest(
+    manifest_url: &str,
+    opts: &FetchOptions,
+    progress: &dyn Reporter,
+) -> Result<Manifest> {
+    base_url(manifest_url)?;
+    let agent = agent(opts);
+    let client = Client {
+        agent: &agent,
+        opts,
+        retries: AtomicU64::new(0),
+        received: AtomicU64::new(0),
+    };
+    client.get_manifest(manifest_url, progress)
+}
+
+/// Context on the error of a download that kept failing with errors worth retrying
+/// (connection lost, timeouts, server busy) until its retries ran out. The thing that
+/// failed is named inside. Anything else is final: running the same fetch again later
+/// is worth it after this error, not after the others. Test with [`gave_up`].
+#[derive(Debug)]
+pub struct GaveUp(pub String);
+
+impl std::fmt::Display for GaveUp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "giving up on {} after repeated network failures", self.0)
+    }
+}
+
+/// Whether `err` is a fetch that ran out of retries ([`GaveUp`]).
+pub fn gave_up(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<GaveUp>().is_some()
+}
+
 /// The folder URL of `manifest_url` (ending in `/`), without query or fragment.
 fn base_url(manifest_url: &str) -> Result<String> {
     let (scheme, _) = split_scheme(manifest_url)?;
@@ -332,7 +368,7 @@ impl Client<'_> {
                 Err(Failure::Retry(e)) => {
                     self.retries.fetch_add(1, Ordering::Relaxed);
                     if !backoff.fail(false) {
-                        return Err(e.context("giving up"));
+                        return Err(e.context(GaveUp("the manifest".into())));
                     }
                     backoff.wait(progress)?;
                 }
@@ -412,7 +448,8 @@ impl Client<'_> {
                     if !progressed && now < e.size {
                         self.retries.fetch_add(1, Ordering::Relaxed);
                         if !backoff.fail(false) {
-                            bail!("{}: server keeps sending no data", e.path);
+                            return Err(anyhow!("the server keeps sending no data")
+                                .context(GaveUp(e.path.clone())));
                         }
                         backoff.wait(tracker)?;
                     }
@@ -421,7 +458,7 @@ impl Client<'_> {
                 Err(Failure::Retry(err)) => {
                     self.retries.fetch_add(1, Ordering::Relaxed);
                     if !backoff.fail(progressed) {
-                        return Err(err.context(format!("giving up on {}", e.path)));
+                        return Err(err.context(GaveUp(e.path.clone())));
                     }
                     backoff.wait(tracker)?;
                 }

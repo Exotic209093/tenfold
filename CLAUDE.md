@@ -63,7 +63,19 @@ up to hardware limits. All Rust. Public, MIT. Never commit private measurement d
   `fetch.rs` (ureq + rustls, `.part` + Range resume, stall timeout, backoff, redirect policy),
   `serve.rs` (std-only HTTP/1.1 server for one store: token prefix, exact route table from the
   manifest, single ranges + ETag/If-Range, caps and timeouts; `ServeEvents` for transfer logs).
+  `fetch_manifest`; `GaveUp` marks a fetch that gave up on network failures (`gave_up`).
+  `keep_awake.rs` (`KeepAwake`, used by `serve` and the app).
   Tests run std-only HTTP servers on 127.0.0.1 (`tests/fetch.rs`, `tests/serve.rs`).
+- `crates/tenfold-app/` – Windows desktop app (`docs/app.md`; eframe/egui 0.38, stub `main` on
+  other OSes; window code in `src/ui/` and `src/win.rs` is `cfg(windows)`). Plain tested
+  modules: `job.rs` (`Job` worker thread + `Op` state machine, panics caught), `download.rs`
+  (download flow: check, pause, auto-retry, resume after restart), `ops.rs` (pack, clean,
+  `Sharing` server + tunnel, download, install, delete, verify), `steam.rs` (KeyValues,
+  libraries, best match), `tunnel.rs` (cloudflared quick tunnel), `link.rs`, `space.rs`,
+  `errors.rs` (`explain`: plain-language errors), `presets.rs`, `suggest.rs`. Tests:
+  `tests/e2e.rs` (127.0.0.1 only), `tests/ui.rs` (egui_kittest; ignored `screenshots`,
+  `TENFOLD_SHOTS=<dir>`). Env overrides `TENFOLD_APP_SETTINGS|STEAM|DOWNLOADS`. Release exe:
+  `tools/dist-app.ps1` (static CRT, baseline x86-64, `dist/`).
 - `crates/tenfold-store/src/reader.rs` – reader-thread pool (`TENFOLD_READERS`, default 16): deep-queue
   unbuffered reads of up to 8 MiB that overlap with decode; used by `ReadMode::Direct`.
 - `crates/tenfold/` – CLI: `ingest [--exclude pat --order-file list --hot-codec lz4 --hot-block-kib 256]`,

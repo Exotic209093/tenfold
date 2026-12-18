@@ -1,5 +1,5 @@
-//! `serve --keep-awake`: stop the system from going to sleep while the server runs.
-//! Windows only; elsewhere it reports that it is not supported.
+//! Keep the system from going to sleep while a store is served (`serve --keep-awake`,
+//! the app's Share screen). Windows only; elsewhere [`KeepAwake::active`] is false.
 
 /// Holds the "system required" state until dropped.
 pub struct KeepAwake {
@@ -32,11 +32,11 @@ impl Drop for KeepAwake {
 /// same thread, or the process exits. Returns whether the call succeeded.
 #[cfg(windows)]
 fn request(on: bool) -> bool {
-    use windows::Win32::System::Power::{
-        SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED, EXECUTION_STATE,
+    use windows_sys::Win32::System::Power::{
+        SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
     };
     let flags = if on {
-        EXECUTION_STATE(ES_CONTINUOUS.0 | ES_SYSTEM_REQUIRED.0)
+        ES_CONTINUOUS | ES_SYSTEM_REQUIRED
     } else {
         ES_CONTINUOUS
     };
@@ -44,7 +44,7 @@ fn request(on: bool) -> bool {
     // of ours; it returns the previous state, or 0 on failure. The state belongs to the
     // calling thread and ends with it or with the call that clears it (Drop above).
     let previous = unsafe { SetThreadExecutionState(flags) };
-    previous.0 != 0
+    previous != 0
 }
 
 #[cfg(not(windows))]
