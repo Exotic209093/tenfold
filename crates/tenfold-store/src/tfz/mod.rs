@@ -1,38 +1,43 @@
 //! tfz: tenfold's own block codec.
 //!
-//! LZ77 with a repeat-offset, and the parse split into separate streams so each can be
-//! coded on its own (the approach of modern game-asset codecs):
+//! LZ77 with three repeat offsets, and the parse split into separate streams so each
+//! can be entropy-coded on its own (the approach of modern game-asset codecs):
 //!
-//! - literals: Huffman, 4 interleaved streams
-//! - tokens:   one byte per match, Huffman, 4 interleaved streams
-//!   `bit 7` repeat last offset, `bits 4-6` literal run (7 = extended),
-//!   `bits 0-3` match length - 4 (15 = extended)
-//! - offsets:  2 bytes (blocks <= 64 KiB) or 3 bytes, little-endian
-//! - extras:   LEB128 extensions for long literal runs and matches
+//! - literals:  Huffman, 4 interleaved streams
+//! - tokens:    one byte per match, Huffman
+//!   `bits 6-7` offset kind (0 explicit, 1-3 = repeat offset 0-2),
+//!   `bits 3-5` literal run (7 = extended), `bits 0-2` match length - 4 (7 = extended)
+//! - offsets:   explicit offsets split into byte planes (low, high, top), each Huffman;
+//!   structured data reuses a few strides, so the planes compress well
+//! - extras:    LEB128 extensions for long literal runs and matches, Huffman
 //!
 //! Block layout:
 //! ```text
 //! version:u8 flags:u8 sequences:u32
-//! section literals | section tokens | section offsets | section extras
+//! section literals | tokens | off_lo | off_hi | off_top | extras
 //! section = mode:u8 (0 raw, 1 huffman) count:u32 payload_len:u32 payload
 //! ```
-//! Literals after the last match are the tail of the literal stream.
+//! Literals after the last match are the tail of the literal stream. `off_top` is empty
+//! unless the block is larger than 64 KiB.
 //!
 //! The decoder is safe Rust: corrupt input returns an error or wrong bytes, never UB.
 
+pub mod filter;
 mod huffman;
 
 use std::cell::RefCell;
 
 use anyhow::{bail, ensure, Result};
 
-const VERSION: u8 = 1;
+const VERSION: u8 = 3;
 const FLAG_WIDE_OFFSETS: u8 = 1;
 const MIN_MATCH: usize = 4;
 const LIT_EXT: usize = 7;
-const ML_EXT: usize = 15;
+const ML_EXT: usize = 7;
 const MAX_BLOCK: usize = 1 << 24;
-/// Extra zeroed bytes after decoded literals so literal copies can run 16 at a time.
+/// Initial repeat offsets (common strides in structured data).
+const INITIAL_REPS: [usize; 3] = [1, 4, 8];
+/// Extra bytes after decoded literals so literal copies can run 16 at a time.
 const SLACK: usize = 32;
 /// Sections smaller than this are stored raw; a Huffman header is 140 bytes.
 const MIN_HUFFMAN: usize = 256;
@@ -66,6 +71,26 @@ impl Params {
             insert_all,
             lazy,
             skip_shift,
+        }
+    }
+}
+
+/// Repeat-offset update shared by encoder and decoder.
+#[inline(always)]
+fn update_reps(reps: &mut [usize; 3], kind: u8, off: usize) {
+    match kind {
+        0 => {
+            reps[2] = reps[1];
+            reps[1] = reps[0];
+            reps[0] = off;
+        }
+        1 => {}
+        2 => reps.swap(0, 1),
+        _ => {
+            let r2 = reps[2];
+            reps[2] = reps[1];
+            reps[1] = reps[0];
+            reps[0] = r2;
         }
     }
 }
@@ -155,14 +180,16 @@ impl<'a> Matcher<'a> {
         self.next_insert = self.next_insert.max(i + 1);
     }
 
-    /// Best match at `i` (inserting `i` first), preferring the repeat offset.
-    fn find(&mut self, i: usize, rep: usize) -> Found {
+    /// Best match at `i` (inserting `i` first), preferring repeat offsets.
+    fn find(&mut self, i: usize, reps: &[usize; 3]) -> Found {
         let src = self.src;
         let mut best = Found::default();
-        if rep != 0 && rep <= i {
-            let l = match_len(src, i - rep, i);
-            if l >= MIN_MATCH {
-                best = Found { len: l, off: rep };
+        for &r in reps {
+            if r <= i {
+                let l = match_len(src, i - r, i);
+                if l >= MIN_MATCH && l > best.len {
+                    best = Found { len: l, off: r };
+                }
             }
         }
         if i + MIN_MATCH > src.len() {
@@ -179,6 +206,8 @@ impl<'a> Matcher<'a> {
                 self.next_insert = i + 1;
             }
         }
+        // A repeat match costs no offset bytes; require a real gain to leave it.
+        let mut bar = if best.len > 0 { best.len + 1 } else { 0 };
         let mut depth = self.p.depth;
         while cand != u32::MAX && depth > 0 {
             let c = cand as usize;
@@ -186,16 +215,11 @@ impl<'a> Matcher<'a> {
                 break;
             }
             // Quick reject: the byte that would extend the best match must agree.
-            if i + best.len < src.len() && src[c + best.len] == src[i + best.len] {
+            if i + bar < src.len() && src[c + bar] == src[i + bar] {
                 let l = match_len(src, c, i);
-                // A repeat match costs no offset bytes; require a real gain to leave it.
-                let bar = if best.off == rep && best.len > 0 {
-                    best.len + 1
-                } else {
-                    best.len
-                };
-                if l > bar {
+                if l > bar.max(MIN_MATCH - 1) {
                     best = Found { len: l, off: i - c };
+                    bar = l;
                 }
             }
             if self.p.depth == 1 {
@@ -208,10 +232,13 @@ impl<'a> Matcher<'a> {
     }
 }
 
+#[derive(Default)]
 struct Streams {
     lits: Vec<u8>,
     tokens: Vec<u8>,
-    offsets: Vec<u8>,
+    off_lo: Vec<u8>,
+    off_hi: Vec<u8>,
+    off_top: Vec<u8>,
     extras: Vec<u8>,
 }
 
@@ -224,24 +251,35 @@ fn put_leb(out: &mut Vec<u8>, mut v: usize) {
 }
 
 impl Streams {
-    fn emit(&mut self, src: &[u8], anchor: usize, at: usize, f: Found, rep: usize, wide: bool) {
+    fn emit(
+        &mut self,
+        src: &[u8],
+        anchor: usize,
+        at: usize,
+        f: Found,
+        reps: &mut [usize; 3],
+        wide: bool,
+    ) {
         let ll = at - anchor;
         self.lits.extend_from_slice(&src[anchor..at]);
-        let mut token = 0u8;
-        if f.off == rep {
-            token |= 0x80;
-        } else if wide {
-            self.offsets
-                .extend_from_slice(&(f.off as u32).to_le_bytes()[..3]);
-        } else {
-            self.offsets
-                .extend_from_slice(&(f.off as u16).to_le_bytes());
-        }
+        let kind = match reps.iter().position(|&r| r == f.off) {
+            Some(k) => k as u8 + 1,
+            None => {
+                self.off_lo.push(f.off as u8);
+                self.off_hi.push((f.off >> 8) as u8);
+                if wide {
+                    self.off_top.push((f.off >> 16) as u8);
+                }
+                0
+            }
+        };
+        update_reps(reps, kind, f.off);
+        let mut token = kind << 6;
         if ll >= LIT_EXT {
-            token |= (LIT_EXT as u8) << 4;
+            token |= (LIT_EXT as u8) << 3;
             put_leb(&mut self.extras, ll - LIT_EXT);
         } else {
-            token |= (ll as u8) << 4;
+            token |= (ll as u8) << 3;
         }
         let m = f.len - MIN_MATCH;
         if m >= ML_EXT {
@@ -272,32 +310,71 @@ fn write_section(out: &mut Vec<u8>, data: &[u8]) {
 }
 
 /// Compress one block. Levels 1 (fastest) to 9 (smallest).
+///
+/// Output: `filter:u8` followed by the LZ block of the filtered data. The filter is
+/// chosen per block by trial compression (see `choose_filter`).
 pub fn compress(src: &[u8], level: u8) -> Vec<u8> {
+    let f = choose_filter(src, level);
+    let mut out = vec![f as u8];
+    if f == filter::Filter::None {
+        out.extend_from_slice(&compress_lz(src, level));
+    } else {
+        out.extend_from_slice(&compress_lz(&filter::apply(f, src), level));
+    }
+    out
+}
+
+/// Pick the filter that compresses `src` smallest. Fast levels trial a 64 KiB sample
+/// at level 1; high levels trial the whole block at full level.
+fn choose_filter(src: &[u8], level: u8) -> filter::Filter {
+    use filter::Filter;
+    const SAMPLE: usize = 64 * 1024;
+    if src.len() < 4096 {
+        return Filter::None;
+    }
+    let (sample, trial_level) = if level >= 7 {
+        (src, level)
+    } else if src.len() <= SAMPLE {
+        (src, 1)
+    } else {
+        let start = ((src.len() - SAMPLE) / 2) & !15;
+        (&src[start..start + SAMPLE], 1)
+    };
+    filter::ALL
+        .iter()
+        .copied()
+        .min_by_key(|&f| {
+            if f == Filter::None {
+                compress_lz(sample, trial_level).len()
+            } else {
+                compress_lz(&filter::apply(f, sample), trial_level).len()
+            }
+        })
+        .unwrap_or(Filter::None)
+}
+
+/// LZ-compress one block without a filter.
+fn compress_lz(src: &[u8], level: u8) -> Vec<u8> {
     assert!(src.len() <= MAX_BLOCK, "tfz block larger than 16 MiB");
     let p = Params::for_level(level);
     let wide = src.len() > 1 << 16;
-    let mut st = Streams {
-        lits: Vec::with_capacity(src.len() / 2),
-        tokens: Vec::with_capacity(src.len() / 16),
-        offsets: Vec::with_capacity(src.len() / 8),
-        extras: Vec::new(),
-    };
+    let mut st = Streams::default();
     let mut sequences = 0u32;
     let mut anchor = 0;
 
     if src.len() >= MIN_MATCH + 8 {
         let mut m = Matcher::new(src, p);
         let end = src.len() - MIN_MATCH;
-        let mut rep = 0usize;
+        let mut reps = INITIAL_REPS;
         let mut i = 0;
         while i < end {
-            let mut cur = m.find(i, rep);
+            let mut cur = m.find(i, &reps);
             if cur.len < MIN_MATCH {
                 i += 1 + ((i - anchor) >> p.skip_shift);
                 continue;
             }
             while p.lazy && i + 1 < end {
-                let next = m.find(i + 1, rep);
+                let next = m.find(i + 1, &reps);
                 if next.len > cur.len + 1 {
                     i += 1;
                     cur = next;
@@ -305,9 +382,8 @@ pub fn compress(src: &[u8], level: u8) -> Vec<u8> {
                     break;
                 }
             }
-            st.emit(src, anchor, i, cur, rep, wide);
+            st.emit(src, anchor, i, cur, &mut reps, wide);
             sequences += 1;
-            rep = cur.off;
             i += cur.len;
             anchor = i;
             if p.insert_all {
@@ -324,10 +400,16 @@ pub fn compress(src: &[u8], level: u8) -> Vec<u8> {
     out.push(VERSION);
     out.push(if wide { FLAG_WIDE_OFFSETS } else { 0 });
     out.extend_from_slice(&sequences.to_le_bytes());
-    write_section(&mut out, &st.lits);
-    write_section(&mut out, &st.tokens);
-    write_section(&mut out, &st.offsets);
-    write_section(&mut out, &st.extras);
+    for s in [
+        &st.lits,
+        &st.tokens,
+        &st.off_lo,
+        &st.off_hi,
+        &st.off_top,
+        &st.extras,
+    ] {
+        write_section(&mut out, s);
+    }
     out
 }
 
@@ -420,7 +502,9 @@ fn read_leb(s: &[u8], pos: &mut usize) -> Result<usize> {
 struct Scratch {
     lits: Vec<u8>,
     tokens: Vec<u8>,
-    offsets: Vec<u8>,
+    lo: Vec<u8>,
+    hi: Vec<u8>,
+    top: Vec<u8>,
     extras: Vec<u8>,
 }
 
@@ -428,9 +512,31 @@ thread_local! {
     static SCRATCH: RefCell<Scratch> = RefCell::new(Scratch::default());
 }
 
+thread_local! {
+    static FILTERED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
 /// Decode one block into `dst`, which must be exactly the original length.
 pub fn decompress(src: &[u8], dst: &mut [u8]) -> Result<()> {
-    SCRATCH.with(|cell| decompress_with(src, dst, &mut cell.borrow_mut()))
+    let Some((&f, lz)) = src.split_first() else {
+        bail!("tfz block empty");
+    };
+    let f = filter::Filter::from_u8(f)?;
+    SCRATCH.with(|cell| {
+        let mut s = cell.borrow_mut();
+        if f == filter::Filter::None {
+            return decompress_with(lz, dst, &mut s);
+        }
+        FILTERED.with(|fb| {
+            let mut tmp = fb.borrow_mut();
+            if tmp.len() < dst.len() {
+                tmp.resize(dst.len(), 0);
+            }
+            let tmp = &mut tmp[..dst.len()];
+            decompress_with(lz, tmp, &mut s)?;
+            filter::undo(f, tmp, dst)
+        })
+    })
 }
 
 fn decompress_with(src: &[u8], dst: &mut [u8], s: &mut Scratch) -> Result<()> {
@@ -441,28 +547,80 @@ fn decompress_with(src: &[u8], dst: &mut [u8], s: &mut Scratch) -> Result<()> {
     let sequences = c.u32()?;
     let lit_sec = parse_section(&mut c, n)?;
     let tok_sec = parse_section(&mut c, n / MIN_MATCH + 1)?;
-    let off_sec = parse_section(&mut c, n)?;
+    let lo_sec = parse_section(&mut c, n)?;
+    let hi_sec = parse_section(&mut c, n)?;
+    let top_sec = parse_section(&mut c, n)?;
     let ext_sec = parse_section(&mut c, n)?;
     ensure!(c.buf.is_empty(), "tfz trailing bytes");
     ensure!(tok_sec.count == sequences, "tfz token count mismatch");
+    let n_off = lo_sec.count;
+    ensure!(hi_sec.count == n_off, "tfz offset planes differ");
+    let wide = flags & FLAG_WIDE_OFFSETS != 0;
+    ensure!(
+        top_sec.count == if wide { n_off } else { 0 },
+        "tfz offset planes differ"
+    );
 
     // Literals always go to scratch so 16-byte copies can overrun into slack.
     decode_into(&lit_sec, &mut s.lits)?;
     let lit_count = lit_sec.count;
     let lits = &s.lits[..lit_count + SLACK];
     let tokens = section_bytes(&tok_sec, &mut s.tokens)?;
-    let offsets = section_bytes(&off_sec, &mut s.offsets)?;
+    let lo = section_bytes(&lo_sec, &mut s.lo)?;
+    let hi = section_bytes(&hi_sec, &mut s.hi)?;
+    let top: &[u8] = if wide {
+        section_bytes(&top_sec, &mut s.top)?
+    } else {
+        // A zero plane keeps the offset assembly branch-free.
+        if s.top.len() < n_off {
+            s.top.resize(n_off, 0);
+        }
+        s.top[..n_off].fill(0);
+        &s.top[..n_off]
+    };
     let extras = section_bytes(&ext_sec, &mut s.extras)?;
-    let wide = flags & FLAG_WIDE_OFFSETS != 0;
-    let width = if wide { 3 } else { 2 };
+    let (lo, hi, top) = (&lo[..n_off], &hi[..n_off], &top[..n_off]);
 
-    let (mut op, mut lp, mut offp, mut ep, mut rep) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let (mut op, mut lp, mut k, mut ep) = (0usize, 0usize, 0usize, 0usize);
+    let mut reps = INITIAL_REPS;
     for &t in tokens {
-        let mut ll = ((t >> 4) & 7) as usize;
+        let kind = t >> 6;
+        let llc = ((t >> 3) & 7) as usize;
+        let mlc = (t & 7) as usize;
+
+        // Fast path: literal run < 7, match length < 11, offset >= 16, room to
+        // overrun the output. Fixed 16-byte copies and one predictable branch.
+        if llc < LIT_EXT && mlc < ML_EXT && op + 48 <= n && lp + llc <= lit_count {
+            let off = if kind == 0 {
+                match (lo.get(k), hi.get(k), top.get(k)) {
+                    (Some(&a), Some(&b), Some(&c)) => {
+                        a as usize | (b as usize) << 8 | (c as usize) << 16
+                    }
+                    _ => bail!("tfz offsets truncated"),
+                }
+            } else {
+                reps[kind as usize - 1]
+            };
+            if off >= 16 && off <= op + llc {
+                let chunk: [u8; 16] = lits[lp..lp + 16].try_into().expect("16");
+                dst[op..op + 16].copy_from_slice(&chunk);
+                op += llc;
+                lp += llc;
+                let from = op - off;
+                let m: [u8; 16] = dst[from..from + 16].try_into().expect("16");
+                dst[op..op + 16].copy_from_slice(&m);
+                op += mlc + MIN_MATCH;
+                k += (kind == 0) as usize;
+                update_reps(&mut reps, kind, off);
+                continue;
+            }
+        }
+
+        let mut ll = llc;
         if ll == LIT_EXT {
             ll += read_leb(extras, &mut ep)?;
         }
-        let mut ml = (t & 15) as usize;
+        let mut ml = mlc;
         if ml == ML_EXT {
             ml += read_leb(extras, &mut ep)?;
         }
@@ -481,45 +639,42 @@ fn decompress_with(src: &[u8], dst: &mut [u8], s: &mut Scratch) -> Result<()> {
         lp += ll;
 
         // Match offset.
-        let off = if t & 0x80 != 0 {
-            rep
-        } else if let Some(b) = offsets.get(offp..offp + width) {
-            offp += width;
-            if wide {
-                b[0] as usize | (b[1] as usize) << 8 | (b[2] as usize) << 16
-            } else {
-                b[0] as usize | (b[1] as usize) << 8
-            }
+        let off = if kind == 0 {
+            let (Some(&a), Some(&b), Some(&c)) = (lo.get(k), hi.get(k), top.get(k)) else {
+                bail!("tfz offsets truncated");
+            };
+            k += 1;
+            a as usize | (b as usize) << 8 | (c as usize) << 16
         } else {
-            bail!("tfz offsets truncated");
+            reps[kind as usize - 1]
         };
         ensure!(off != 0 && off <= op, "tfz match offset out of range");
-        rep = off;
+        update_reps(&mut reps, kind, off);
         let from = op - off;
 
-        // Match copy: fixed-size chunks (load into a register-sized array, then store)
-        // when the source is at least one chunk back, so a chunk never reads bytes it
-        // is about to write. The last chunk may overrun into bytes written later.
+        // Match copy: fixed-size chunks (load into an array, then store) when the
+        // source is at least one chunk back, so a chunk never reads bytes it is about
+        // to write. The last chunk may overrun into bytes written later.
         if off >= 32 && op + ml + 32 <= n {
-            let mut k = 0;
-            while k < ml {
-                let chunk: [u8; 32] = dst[from + k..from + k + 32].try_into().expect("32");
-                dst[op + k..op + k + 32].copy_from_slice(&chunk);
-                k += 32;
+            let mut j = 0;
+            while j < ml {
+                let chunk: [u8; 32] = dst[from + j..from + j + 32].try_into().expect("32");
+                dst[op + j..op + j + 32].copy_from_slice(&chunk);
+                j += 32;
             }
         } else if off >= 16 && op + ml + 16 <= n {
-            let mut k = 0;
-            while k < ml {
-                let chunk: [u8; 16] = dst[from + k..from + k + 16].try_into().expect("16");
-                dst[op + k..op + k + 16].copy_from_slice(&chunk);
-                k += 16;
+            let mut j = 0;
+            while j < ml {
+                let chunk: [u8; 16] = dst[from + j..from + j + 16].try_into().expect("16");
+                dst[op + j..op + j + 16].copy_from_slice(&chunk);
+                j += 16;
             }
         } else if off >= 8 && op + ml + 8 <= n {
-            let mut k = 0;
-            while k < ml {
-                let chunk: [u8; 8] = dst[from + k..from + k + 8].try_into().expect("8");
-                dst[op + k..op + k + 8].copy_from_slice(&chunk);
-                k += 8;
+            let mut j = 0;
+            while j < ml {
+                let chunk: [u8; 8] = dst[from + j..from + j + 8].try_into().expect("8");
+                dst[op + j..op + j + 8].copy_from_slice(&chunk);
+                j += 8;
             }
         } else {
             ensure!(op + ml <= n, "tfz match out of range");
@@ -539,6 +694,7 @@ fn decompress_with(src: &[u8], dst: &mut [u8], s: &mut Scratch) -> Result<()> {
         }
         op += ml;
     }
+    ensure!(k == n_off, "tfz unused offsets");
     let rest = lit_count - lp;
     ensure!(op + rest == n, "tfz output length mismatch");
     dst[op..].copy_from_slice(&lits[lp..lp + rest]);
@@ -570,6 +726,12 @@ mod tests {
         let mut mixed = noise(50_000, 3);
         mixed.extend_from_slice(&text[..60_000]);
         mixed.extend_from_slice(&noise(10_000, 3)); // repeats the start of the noise
+                                                    // Strided records, as in mesh and landscape data.
+        let mut strided = Vec::new();
+        for i in 0..40_000u32 {
+            strided.extend_from_slice(&(i / 7).to_le_bytes());
+            strided.extend_from_slice(&[1, 0, 0, 0, (i % 3) as u8, 0, 0, 63]);
+        }
         vec![
             vec![],
             vec![42],
@@ -580,6 +742,7 @@ mod tests {
             text,
             mixed,
             (0..300_000u32).map(|i| (i % 251) as u8).collect(),
+            strided,
         ]
     }
 
@@ -610,21 +773,22 @@ mod tests {
 
     #[test]
     fn corrupt_input_never_panics() {
-        let data = &corpus()[7];
-        let enc = compress(data, 3);
-        let mut out = vec![0u8; data.len()];
-        let mut x = 0x1234_5678_9ABC_DEF0u64;
-        for _ in 0..3000 {
-            let mut bad = enc.clone();
-            for _ in 0..1 + (x % 4) {
-                x ^= x << 13;
-                x ^= x >> 7;
-                x ^= x << 17;
-                let at = (x as usize) % bad.len();
-                bad[at] ^= (x >> 32) as u8 | 1;
+        for data in [&corpus()[7], &corpus()[9]] {
+            let enc = compress(data, 3);
+            let mut out = vec![0u8; data.len()];
+            let mut x = 0x1234_5678_9ABC_DEF0u64;
+            for _ in 0..3000 {
+                let mut bad = enc.clone();
+                for _ in 0..1 + (x % 4) {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    let at = (x as usize) % bad.len();
+                    bad[at] ^= (x >> 32) as u8 | 1;
+                }
+                let _ = decompress(&bad, &mut out);
+                let _ = decompress(&bad[..bad.len() / 2], &mut out);
             }
-            let _ = decompress(&bad, &mut out);
-            let _ = decompress(&bad[..bad.len() / 2], &mut out);
         }
     }
 }
@@ -635,8 +799,8 @@ mod profile {
     use std::io::{Read, Seek, SeekFrom};
     use std::time::{Duration, Instant};
 
-    /// Phase timings on a real file:
-    /// `TFZ_PROFILE_FILE=<path> cargo test --release -p tenfold-store profile_phases -- --ignored --nocapture`
+    /// Stream sizes and phase timings on a real file:
+    /// `TFZ_PROFILE_FILE=<path> cargo test --release -p tenfold-store --lib profile_phases -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn profile_phases() {
@@ -657,33 +821,31 @@ mod profile {
         let level = env("TFZ_LEVEL", 3) as u8;
         let blocks: Vec<(Vec<u8>, usize)> = data
             .chunks(256 * 1024)
-            .map(|b| (compress(b, level), b.len()))
+            .map(|b| (compress_lz(b, level), b.len()))
             .collect();
 
+        let names = [
+            "literals", "tokens", "off_lo", "off_hi", "off_top", "extras",
+        ];
+        let mut counts = [0usize; 6];
+        let mut sizes = [0usize; 6];
         let mut s = Scratch::default();
-        let (mut t_lit, mut t_tok) = (Duration::ZERO, Duration::ZERO);
-        let (mut lit_n, mut lit_c, mut tok_n, mut tok_c, mut off_c, mut ext_c) = (0, 0, 0, 0, 0, 0);
+        let mut t_lit = Duration::ZERO;
         for (enc, len) in &blocks {
             let mut c = Cursor { buf: enc };
             c.u8().unwrap();
             c.u8().unwrap();
             c.u32().unwrap();
-            let lit = parse_section(&mut c, *len).unwrap();
-            let tok = parse_section(&mut c, len / MIN_MATCH + 1).unwrap();
-            let off = parse_section(&mut c, *len).unwrap();
-            let ext = parse_section(&mut c, *len).unwrap();
-            lit_n += lit.count;
-            lit_c += lit.payload.len();
-            tok_n += tok.count;
-            tok_c += tok.payload.len();
-            off_c += off.payload.len();
-            ext_c += ext.payload.len();
-            let t = Instant::now();
-            decode_into(&lit, &mut s.lits).unwrap();
-            t_lit += t.elapsed();
-            let t = Instant::now();
-            section_bytes(&tok, &mut s.tokens).unwrap();
-            t_tok += t.elapsed();
+            for i in 0..6 {
+                let sec = parse_section(&mut c, *len).unwrap();
+                counts[i] += sec.count;
+                sizes[i] += sec.payload.len() + 9;
+                if i == 0 {
+                    let t = Instant::now();
+                    decode_into(&sec, &mut s.lits).unwrap();
+                    t_lit += t.elapsed();
+                }
+            }
         }
         let mut dst = vec![0u8; 256 * 1024];
         let t = Instant::now();
@@ -691,100 +853,76 @@ mod profile {
             decompress_with(enc, &mut dst[..*len], &mut s).unwrap();
         }
         let t_all = t.elapsed();
-        let mb = data.len() as f64 / 1e6;
-        println!("level {level}, {:.0} MB, {} blocks", mb, blocks.len());
+        let total: usize = sizes.iter().sum();
         println!(
-            "literals  {lit_n} bytes -> {lit_c} ({:.1}% of input)",
-            100.0 * lit_n as f64 / data.len() as f64
+            "level {level}: {} -> {} bytes ({:.3}x)",
+            data.len(),
+            total,
+            data.len() as f64 / total as f64
         );
-        println!(
-            "tokens    {tok_n} -> {tok_c}   avg match+lits per seq {:.1} bytes",
-            data.len() as f64 / tok_n.max(1) as f64
-        );
-        println!("offsets   {off_c} bytes, extras {ext_c} bytes");
-        println!(
-            "time lit  {:.1} ms ({:.0} MB/s of literals)",
-            t_lit.as_secs_f64() * 1e3,
-            lit_n as f64 / 1e6 / t_lit.as_secs_f64()
-        );
-        println!("time tok  {:.1} ms", t_tok.as_secs_f64() * 1e3);
-        println!(
-            "time all  {:.1} ms ({:.0} MB/s output)",
-            t_all.as_secs_f64() * 1e3,
-            mb / t_all.as_secs_f64()
-        );
-        println!(
-            "=> sequence loop ~{:.1} ms",
-            (t_all - t_lit - t_tok).as_secs_f64() * 1e3
-        );
-
-        // Match statistics: what the sequence loop actually has to do.
-        let (mut reps, mut ov, mut o16, mut o32, mut ext_l, mut ext_m, mut seqs) =
-            (0, 0, 0, 0, 0, 0, 0);
-        let mut ml_hist = [0usize; 6];
-        for (enc, len) in &blocks {
-            let mut c = Cursor { buf: enc };
-            c.u8().unwrap();
-            let flags = c.u8().unwrap();
-            c.u32().unwrap();
-            let _lit = parse_section(&mut c, *len).unwrap();
-            let tok = parse_section(&mut c, len / MIN_MATCH + 1).unwrap();
-            let off = parse_section(&mut c, *len).unwrap();
-            let ext = parse_section(&mut c, *len).unwrap();
-            let (mut tb, mut ob, mut eb) = (Vec::new(), Vec::new(), Vec::new());
-            let toks = section_bytes(&tok, &mut tb).unwrap().to_vec();
-            let offs = section_bytes(&off, &mut ob).unwrap().to_vec();
-            let exts = section_bytes(&ext, &mut eb).unwrap().to_vec();
-            let w = if flags & FLAG_WIDE_OFFSETS != 0 { 3 } else { 2 };
-            let (mut op, mut ep, mut rep) = (0usize, 0usize, 0usize);
-            for t in toks {
-                seqs += 1;
-                let mut ml = (t & 15) as usize;
-                if (t >> 4) & 7 == 7 {
-                    ext_l += 1;
-                    read_leb(&exts, &mut ep).unwrap();
-                }
-                if ml == ML_EXT {
-                    ext_m += 1;
-                    ml += read_leb(&exts, &mut ep).unwrap();
-                }
-                ml += MIN_MATCH;
-                let o = if t & 0x80 != 0 {
-                    reps += 1;
-                    rep
-                } else {
-                    let b = &offs[op..op + w];
-                    op += w;
-                    let hi = if w == 3 { (b[2] as usize) << 16 } else { 0 };
-                    b[0] as usize | (b[1] as usize) << 8 | hi
-                };
-                rep = o;
-                if o < ml {
-                    ov += 1;
-                } else if o < 16 {
-                    o16 += 1;
-                } else if o < 32 {
-                    o32 += 1;
-                }
-                let bucket = match ml {
-                    4..=7 => 0,
-                    8..=15 => 1,
-                    16..=31 => 2,
-                    32..=63 => 3,
-                    64..=255 => 4,
-                    _ => 5,
-                };
-                ml_hist[bucket] += 1;
-            }
+        for i in 0..6 {
+            println!(
+                "  {:<9} {:>10} symbols -> {:>10} bytes ({:>5.1}% of output)",
+                names[i],
+                counts[i],
+                sizes[i],
+                100.0 * sizes[i] as f64 / total as f64
+            );
         }
-        let pct = |x: usize| 100.0 * x as f64 / seqs as f64;
         println!(
-            "matches {seqs}: rep {:.1}%  overlapping {:.1}%  off<16 {:.1}%  off<32 {:.1}%  ext-lit {:.1}%  ext-match {:.1}%",
-            pct(reps), pct(ov), pct(o16), pct(o32), pct(ext_l), pct(ext_m)
+            "decode {:.1} ms ({:.0} MB/s), literal Huffman {:.1} ms",
+            t_all.as_secs_f64() * 1e3,
+            data.len() as f64 / 1e6 / t_all.as_secs_f64(),
+            t_lit.as_secs_f64() * 1e3
         );
-        println!(
-            "match len  4-7 {:.1}%  8-15 {:.1}%  16-31 {:.1}%  32-63 {:.1}%  64-255 {:.1}%  256+ {:.1}%",
-            pct(ml_hist[0]), pct(ml_hist[1]), pct(ml_hist[2]), pct(ml_hist[3]), pct(ml_hist[4]), pct(ml_hist[5])
-        );
+    }
+}
+
+#[cfg(test)]
+mod explore {
+    use super::*;
+    use std::io::{Read, Seek, SeekFrom};
+
+    /// Size of each filter + tfz on a real file (64 MiB, 256 KiB blocks), and the size
+    /// of picking the best filter per block:
+    /// `TFZ_PROFILE_FILE=<path> cargo test --release -p tenfold-store --lib filter_explore -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn filter_explore() {
+        let Ok(path) = std::env::var("TFZ_PROFILE_FILE") else {
+            return;
+        };
+        let off: u64 = std::env::var("TFZ_PROFILE_OFFSET_MIB")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let mut f = std::fs::File::open(path).unwrap();
+        f.seek(SeekFrom::Start(off << 20)).unwrap();
+        let mut data = Vec::new();
+        f.take(64 << 20).read_to_end(&mut data).unwrap();
+        let mut totals = [0usize; 6];
+        let mut best_total = 0usize;
+        let mut wins = [0usize; 6];
+        for block in data.chunks(256 * 1024) {
+            let sizes: Vec<usize> = filter::ALL
+                .iter()
+                .map(|&flt| compress_lz(&filter::apply(flt, block), 3).len())
+                .collect();
+            for (t, s) in totals.iter_mut().zip(&sizes) {
+                *t += s;
+            }
+            let (i, &m) = sizes.iter().enumerate().min_by_key(|x| x.1).unwrap();
+            best_total += m;
+            wins[i] += 1;
+        }
+        for (i, flt) in filter::ALL.iter().enumerate() {
+            println!(
+                "{:<10?} {:.3}x  (best for {} blocks)",
+                flt,
+                data.len() as f64 / totals[i] as f64,
+                wins[i]
+            );
+        }
+        println!("best/block {:.3}x", data.len() as f64 / best_total as f64);
     }
 }
