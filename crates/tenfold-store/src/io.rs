@@ -14,7 +14,9 @@ pub const ALIGN: usize = 4096;
 const MAX_REQUEST: usize = 64 << 20;
 
 pub fn round_up(n: usize, to: usize) -> usize {
-    n.div_ceil(to) * to
+    // A wrapped size would reach `alloc_zeroed` as zero, which is undefined behaviour.
+    n.checked_next_multiple_of(to)
+        .expect("round_up overflows usize")
 }
 
 /// A heap buffer aligned to `ALIGN`, with a length that is a multiple of `ALIGN`.

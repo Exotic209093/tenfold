@@ -30,6 +30,11 @@ up to hardware limits. All Rust. Public, MIT. Never commit private measurement d
   (see `docs/trace.md`), `restore`, `bench`, `gauge` (`src/gauge.rs`:
   disk/memory/codec limits + roofline = min(disk*ratio, decode all-core, memcpy)).
 - `crates/tenfold-probe/` – read-only compressibility survey; `--every N` samples.
+- Corrupt-input hardening: `fuzz/` (libFuzzer targets; bodies in `fuzz/src/lib.rs`, shared
+  with `crates/tenfold-store/tests/fuzz_corrupt.rs`, a deterministic mutator fuzzer with a
+  short `fuzz_smoke` test and an `#[ignore]` `fuzz_long`), `tests/properties.rs` (proptest),
+  `tests/hostile_store.rs`. Decoders must return Err, never panic, hang or allocate from a
+  header unchecked. How to run the long fuzzers: `CONTRIBUTING.md`. CI: `.github/workflows/ci.yml`.
 - `docs/architecture.md` – speed model, components, roadmap M1-M7.
 - `docs/research-plan.md` – hypotheses H1-H5. `results/` – published runs only.
 
@@ -41,7 +46,7 @@ up to hardware limits. All Rust. Public, MIT. Never commit private measurement d
 ## Verify
 
 ```sh
-cargo fmt --check
-cargo clippy --release --all-targets
+cargo fmt --all -- --check
+cargo clippy --release --all-targets -- -D warnings
 cargo test --release
 ```

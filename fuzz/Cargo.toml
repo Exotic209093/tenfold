@@ -1,0 +1,56 @@
+[package]
+name = "tenfold-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+tenfold-store = { path = "../crates/tenfold-store" }
+
+[workspace]
+
+[[bin]]
+name = "tfz_decompress"
+path = "fuzz_targets/tfz_decompress.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tfz_roundtrip"
+path = "fuzz_targets/tfz_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "huffman_decode"
+path = "fuzz_targets/huffman_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "filter_undo"
+path = "fuzz_targets/filter_undo.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "index_decode"
+path = "fuzz_targets/index_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "codec_decompress"
+path = "fuzz_targets/codec_decompress.rs"
+test = false
+doc = false
+bench = false
