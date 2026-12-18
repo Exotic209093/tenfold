@@ -1141,6 +1141,7 @@ dependencies = [
  "tempfile",
  "tenfold-store",
  "ureq",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

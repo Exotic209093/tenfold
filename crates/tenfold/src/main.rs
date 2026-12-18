@@ -2,7 +2,6 @@
 
 mod corpus;
 mod gauge;
-mod keep_awake;
 mod progress_line;
 mod replay;
 mod unreal_probe;
@@ -15,10 +14,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use keep_awake::KeepAwake;
 use progress_line::ProgressLine;
 use rayon::prelude::*;
 use serde::Serialize;
+use tenfold_share::keep_awake::KeepAwake;
 use tenfold_share::serve::{random_token, ServeEvents, ServeOptions, ServeStats, Server, Transfer};
 use tenfold_share::{check_store, fetch, write_manifest, FetchOptions};
 use tenfold_store::dedup::{dedup_report, DedupReport};

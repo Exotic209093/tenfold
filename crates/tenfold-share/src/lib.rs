@@ -4,15 +4,17 @@
 //!   [`manifest::check_store`] to check a folder that arrived by any means.
 //! - [`fetch`]: resumable, verified download of a store over HTTP(S).
 //! - [`serve`]: a small hardened HTTP server for one store, to fetch from.
+//! - [`keep_awake`]: keep the computer from sleeping while it serves.
 //!
 //! Every long operation takes a [`tenfold_store::Reporter`] for progress and cancel.
 //! See `docs/sharing.md`.
 
 pub mod fetch;
+pub mod keep_awake;
 pub mod manifest;
 pub mod serve;
 
-pub use fetch::{fetch, FetchOptions, FetchReport};
+pub use fetch::{fetch, fetch_manifest, gave_up, FetchOptions, FetchReport, GaveUp};
 pub use manifest::{
     build_manifest, check_store, read_manifest, write_manifest, CheckReport, Manifest,
     ManifestEntry, Problem,
