@@ -226,6 +226,52 @@ the first mips of a package whose header is shorter than those units, and a scan
 decodes the mips at the end of each package it sees opened. For a file without a region
 table the same reads decode the whole file.
 
+## The cost of first opens (on-access scanning)
+
+The first open of each file in a mount session is much slower than a native open; later
+opens of the same file in that session cost about as much as native ones. The cost is
+on-access virus scanning, not the mount's own open path. How this was established, without
+changing any security setting:
+
+- **Who reads.** Opening a file without reading it still produces reads on the mount:
+  the head of the file and its last pieces, once per file and session. Logging the
+  process ID of every open (`FspFileSystemOperationProcessId`) showed only the opening
+  program; the extra reads arrive inside its `CreateFile` as paging I/O, which is how a
+  minifilter scans in the create path. `fltmc instances -v <drive>` lists the filters
+  on a mounted volume: on Windows 11 with Defender these are UCPD, WdFilter (Defender,
+  in the anti-virus altitude band), bfs and FileInfo, and only WdFilter reads file
+  content.
+- **Repeat opens.** Reopening the same files in the same session is cheap and produces
+  no reads: Defender caches its verdict per file for the life of the volume.
+- **Across a remount.** Every file pays again after a remount: the verdicts go with the
+  volume. Native files on NTFS that were opened before stay cheap, even after the
+  Windows cache is dropped.
+- **Volume identity.** WinFsp leaves the volume serial number at 0 unless it is set,
+  and the mount reports mount time as every store file's time. Setting a fixed serial
+  number and volume creation time, and fixed file times, made no difference: the
+  verdicts still did not survive a remount.
+- **Decode share.** Part of the cost is the mount's own: the scanner's head and tail
+  reads decode the blocks they touch, which is usually a block nobody else needs yet.
+  With those blocks already decoded (a `--prewarm` trace recorded through the mount
+  holds the scanner's reads too) the first opens got faster but stayed far slower than
+  native: the rest is the scan.
+
+What would remove or hide the cost, and what each option costs in protection (the
+choice is the user's; the mount changes nothing):
+
+| Option | Effect on the cost | Protection given up |
+| --- | --- | --- |
+| Do nothing | Every first open per session pays the scan | None |
+| `--prewarm <trace>` recorded through the mount | Removes the decode share of the scanner's reads | None |
+| Open the files ahead of the program (`--prewarm-os` does for traced files, one at a time; a tool opening them from several threads overlaps the scans, for a far smaller total) | Moves the scans before the program starts | None: every file is still scanned once per session |
+| Defender exclusion of the mount path | Removes the scan on the mount | Nothing under that path is scanned on open or on execution. The store's files are byte-identical (BLAKE3-verified) to the files ingested, which real-time protection scanned when ingest opened them, but never with signatures newer than that |
+| Defender process exclusion for the program | Removes scans of files that program opens | Everything that program opens anywhere is unscanned, so a compromised or tampered program is not caught by on-access scanning |
+| Defender performance mode | Not applicable: Microsoft documents it for Dev Drive (ReFS) volumes only | |
+
+`open_s` from `tenfold replay` includes this scan on the mount, but not on native
+NTFS files that Defender has already seen, so a cold mount and a cold native folder
+differ in open time for this reason alone. See `measuring.md`.
+
 ## Counters printed at unmount
 
 ```

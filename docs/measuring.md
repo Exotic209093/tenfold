@@ -126,7 +126,7 @@ Write down, for each run, the report fields:
 | `missing_files`, `skipped_touches` | trace paths that could not be opened, and the lines skipped for them |
 | `read_errors` | touches abandoned after a read error; must be 0 for a valid run |
 | `wall_s`, `mb_per_s` | elapsed time and requested MB (10^6 bytes) per second |
-| `open_s` | time spent opening files, summed over threads |
+| `open_s` | time spent opening files, summed over threads; on a fresh mount it includes the on-access scan of each first open (`mount.md`, "The cost of first opens") |
 | `read_p50_us` .. `read_max_us` | latency of single read requests |
 
 Also record: cold or warm, buffered or `--unbuffered`, thread count, the trace file,
