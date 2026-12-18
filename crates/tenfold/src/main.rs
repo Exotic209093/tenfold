@@ -19,8 +19,10 @@ use tenfold_store::gc::{gc, GcOptions};
 use tenfold_store::io::{
     open_unbuffered, read_at, read_file_unbuffered, round_up, AlignedBuf, ALIGN,
 };
-use tenfold_store::order::{apply_order, parse_order_file, procmon_paths};
-use tenfold_store::repack::repack;
+use tenfold_store::order::{
+    apply_order, parse_order_file, parse_trace, procmon_paths, procmon_ranges, trace_line,
+};
+use tenfold_store::repack::repack_hot;
 use tenfold_store::update::{update, UpdateOptions};
 use tenfold_store::{
     clear_thread_caches, scan, Codec, Order, ReadMode, SourceFile, Store, WriteOptions, Writer,
@@ -42,7 +44,9 @@ enum Cmd {
         #[command(flatten)]
         opts: WriteArgs,
         /// Text file, one relative path per line: pack these first, in this order.
-        /// Unlisted files follow in the --order order. See docs/trace.md.
+        /// Unlisted files follow in the --order order. Lines with byte ranges
+        /// (path<TAB>offset<TAB>length) also put the bytes read first, in read order.
+        /// See docs/trace.md.
         #[arg(long)]
         order_file: Option<PathBuf>,
     },
@@ -76,6 +80,11 @@ enum Cmd {
         /// Average chunk size in KiB.
         #[arg(long, default_value_t = 16)]
         chunk_kib: u32,
+        /// Trace or order file: put the data it reads at the start of the new store,
+        /// in trace order. Pass the trace a hot store was built with to keep that
+        /// layout. See docs/trace.md.
+        #[arg(long)]
+        order_file: Option<PathBuf>,
     },
     /// Turn a Process Monitor CSV export into an order file for `ingest --order-file`.
     Trace {
@@ -83,6 +92,10 @@ enum Cmd {
         /// Game folder: only files under it are kept, as paths relative to it.
         #[arg(long)]
         root: String,
+        /// Emit the byte ranges read (ReadFile rows, rounded out to 64 KiB pages)
+        /// instead of whole files. Needs the Detail column.
+        #[arg(long)]
+        ranges: bool,
         /// Write the list here instead of stdout.
         #[arg(long)]
         out: Option<PathBuf>,
@@ -369,10 +382,16 @@ fn main() -> Result<()> {
             order_file,
         } => {
             let (mut files, skipped) = scan(&src, opts.order())?;
+            let mut touches = Vec::new();
             if let Some(path) = order_file {
                 let text = fs::read_to_string(&path)
                     .with_context(|| format!("read {}", path.display()))?;
                 let listed = parse_order_file(&text);
+                // A plain path list orders whole files only; ranges add a hot pass.
+                let trace = parse_trace(&text);
+                if trace.iter().any(|t| t.range.is_some()) {
+                    touches = trace;
+                }
                 let (ordered, unmatched) = apply_order(files, &listed);
                 files = ordered;
                 println!(
@@ -387,6 +406,9 @@ fn main() -> Result<()> {
             if let Some(dicts) = dicts {
                 w = w.with_dicts(dicts);
             }
+            if !touches.is_empty() {
+                w.add_hot_files(&src, &files, &touches)?;
+            }
             w.add_files(&src, &files)?;
             let r = w.finish()?;
             println!(
@@ -398,6 +420,9 @@ fn main() -> Result<()> {
                 ratio(r.logical_bytes, r.stored_bytes),
                 t.elapsed().as_secs_f64()
             );
+            if !touches.is_empty() {
+                print_hot(&r);
+            }
         }
         Cmd::Update { store, src, opts } => {
             let r = update(
@@ -453,7 +478,15 @@ fn main() -> Result<()> {
             codec,
             block_kib,
             chunk_kib,
+            order_file,
         } => {
+            let trace = match order_file {
+                Some(path) => parse_trace(
+                    &fs::read_to_string(&path)
+                        .with_context(|| format!("read {}", path.display()))?,
+                ),
+                None => Vec::new(),
+            };
             let s = Store::open(&src)?;
             let opts = WriteOptions {
                 codec,
@@ -462,7 +495,7 @@ fn main() -> Result<()> {
                 ..WriteOptions::default()
             };
             let t = Instant::now();
-            let r = repack(&s, &dst, opts)?;
+            let r = repack_hot(&s, &dst, opts, &trace)?;
             println!(
                 "{} files verified, {} -> {} ({:.2}x) in {:.1}s; source store was {}",
                 r.files,
@@ -472,17 +505,33 @@ fn main() -> Result<()> {
                 t.elapsed().as_secs_f64(),
                 gb(s.stored_bytes())
             );
+            if !trace.is_empty() {
+                print_hot(&r);
+            }
         }
-        Cmd::Trace { csv, root, out } => {
+        Cmd::Trace {
+            csv,
+            root,
+            ranges,
+            out,
+        } => {
             let text = fs::read_to_string(&csv)
                 .or_else(|_| fs::read(&csv).map(|b| String::from_utf8_lossy(&b).into_owned()))
                 .with_context(|| format!("read {}", csv.display()))?;
-            let paths = procmon_paths(&text, &root)?;
-            let list = paths.iter().map(|p| format!("{p}\n")).collect::<String>();
+            let lines: Vec<String> = if ranges {
+                procmon_ranges(&text, &root)?
+                    .iter()
+                    .map(|t| trace_line(&t.path, t.range.as_ref()))
+                    .collect()
+            } else {
+                procmon_paths(&text, &root)?
+            };
+            let list = lines.iter().map(|p| format!("{p}\n")).collect::<String>();
+            let what = if ranges { "ranges" } else { "paths" };
             match out {
                 Some(path) => {
                     fs::write(&path, list)?;
-                    eprintln!("{} paths -> {}", paths.len(), path.display());
+                    eprintln!("{} {what} -> {}", lines.len(), path.display());
                 }
                 None => print!("{list}"),
             }
@@ -959,6 +1008,18 @@ fn time(f: impl Fn() -> Result<u64>) -> Result<f64> {
     let t = Instant::now();
     f()?;
     Ok(t.elapsed().as_secs_f64())
+}
+
+/// Print the hot-pass part of an ingest or repack report.
+fn print_hot(r: &tenfold_store::IngestReport) {
+    println!(
+        "hot: {} trace lines ({} paths not found), {} -> {} in the first {} blocks",
+        r.hot_touches,
+        r.hot_unmatched,
+        gb(r.hot_bytes),
+        gb(r.hot_pack_bytes),
+        r.hot_blocks
+    );
 }
 
 fn ratio(a: u64, b: u64) -> f64 {

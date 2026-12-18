@@ -6,6 +6,7 @@ use std::path::Path;
 use anyhow::{ensure, Result};
 use rayon::prelude::*;
 
+use crate::order::Touch;
 use crate::write::{IngestReport, WriteOptions, Writer};
 use crate::Store;
 
@@ -14,8 +15,25 @@ use crate::Store;
 /// checked against its BLAKE3 hash while read from `src`, and the finished store is
 /// reopened and every file verified against the hash recorded in `src`.
 pub fn repack(src: &Store, dst: &Path, opts: WriteOptions) -> Result<IngestReport> {
+    repack_hot(src, dst, opts, &[])
+}
+
+/// [`repack`] with a hot pass first (see [`Writer::add_hot_from_store`]): the chunks
+/// `trace` reads go to the start of the new store in trace order, then every file
+/// follows in the source order. Pass the trace a hot store was built with to keep its
+/// hot layout; a plain path list puts those files first, whole. An empty trace is a
+/// plain repack.
+pub fn repack_hot(
+    src: &Store,
+    dst: &Path,
+    opts: WriteOptions,
+    trace: &[Touch],
+) -> Result<IngestReport> {
     let all: Vec<usize> = (0..src.index().files.len()).collect();
     let mut w = Writer::create(dst, opts)?;
+    if !trace.is_empty() {
+        w.add_hot_from_store(src, trace)?;
+    }
     w.add_from_store(src, &all)?;
     let report = w.finish()?;
     verify_repack(src, &Store::open(dst)?)?;
