@@ -106,21 +106,27 @@ impl Stats {
             g(&self.decode_errors)
         );
         let ms = g(&self.prewarm_ms);
-        let took = if ms == u64::MAX {
-            "not finished".to_string()
+        if ms == u64::MAX && g(&self.hot_blocks) == 0 {
+            // No hot list was installed: no `--prewarm`, or its trace was still being
+            // resolved (or was unreadable) at unmount.
+            let _ = writeln!(s, "prewarm: off (no hot list)");
         } else {
-            format!("{:.2} s", ms as f64 / 1000.0)
-        };
-        let _ = writeln!(
-            s,
-            "prewarm: hot list {} blocks ({:.1} MiB), {} within budget, {}; paged in {} more ({:.1} MiB compressed)",
-            g(&self.hot_blocks),
-            mib(g(&self.hot_bytes)),
-            g(&self.prewarm_target),
-            took,
-            g(&self.touched_blocks),
-            mib(g(&self.touched_bytes))
-        );
+            let took = if ms == u64::MAX {
+                "not finished".to_string()
+            } else {
+                format!("{:.2} s", ms as f64 / 1000.0)
+            };
+            let _ = writeln!(
+                s,
+                "prewarm: hot list {} blocks ({:.1} MiB), {} within budget, {}; paged in {} more ({:.1} MiB compressed)",
+                g(&self.hot_blocks),
+                mib(g(&self.hot_bytes)),
+                g(&self.prewarm_target),
+                took,
+                g(&self.touched_blocks),
+                mib(g(&self.touched_bytes))
+            );
+        }
         let _ = write!(
             s,
             "whole-file decodes: {} ({:.1} MiB), {} from cached blocks",
@@ -667,6 +673,21 @@ mod tests {
             path: path.into(),
             range,
         }
+    }
+
+    #[test]
+    fn report_says_prewarm_off_without_a_hot_list() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = small_store(tmp.path());
+        let blocks = Blocks::new(store, 64 << 20, 0, false);
+        let r = blocks.stats().report();
+        assert!(r.contains("prewarm: off (no hot list)"), "{r}");
+        assert!(!r.contains("not finished"), "{r}");
+        // An empty hot list is installed prewarm, finished at once.
+        blocks.start_prewarm(HotList::from_blocks(Vec::new()), 1 << 20);
+        let r = blocks.stats().report();
+        assert!(r.contains("prewarm: hot list 0 blocks"), "{r}");
+        assert!(r.contains("0.00 s"), "{r}");
     }
 
     #[test]

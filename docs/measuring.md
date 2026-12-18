@@ -67,7 +67,9 @@ folder. Record two traces, kept as separate files:
 When recording through the mount, start from a fresh mount: a read that Windows
 serves from its cache above the file system never reaches the mount, so it would be
 missing from the trace. Process Monitor sees requests before the cache, so it records
-them either way.
+them either way. The mount's trace also holds reads by other processes (an on-access
+virus scanner reads the head and tail of each file opened) and the cache manager's
+widened reads (`mount.md`, `--trace`).
 
 **Through the mount.** Mount with `--trace <file>`; the mount writes one range line
 per 64 KiB page, each page once, in first-read order. Start the game from the mounted

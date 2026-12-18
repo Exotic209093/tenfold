@@ -39,6 +39,17 @@ are written with one write per read and flushed at once: a killed game or mount 
 nothing already logged. After warm-up nearly every read hits pages that are already
 logged, and then the trace costs one lock and a hash lookup per read.
 
+The trace records what reaches the mount, not what one program asked for:
+
+- **Every process.** Reads by other processes are logged too. With Windows Defender
+  real-time protection on, merely opening a file on the mount makes the scanner read
+  its first page and its last pages, so a trace holds head and tail pages of every
+  file the program opened, even files it never read.
+- **Widened reads.** Buffered reads arrive as the Windows cache manager issues them:
+  in larger units and with its own read-ahead, so the logged pages are a superset of
+  the bytes requested. Unbuffered reads (FILE_FLAG_NO_BUFFERING) arrive sector-aligned
+  (4 KiB), which stays inside the same 64 KiB pages.
+
 ## `--prewarm`: decoding the load before it is asked for
 
 At mount, a background thread reads the trace (at most 256 MiB; a bad or missing file
@@ -100,6 +111,13 @@ Whole-file decodes of transformed files take their blocks from the shared cache 
 every block is cached (for example after prewarm), and otherwise read the packs with
 the store's parallel reader.
 
+Whether a read stays inside a package's untouched prefix is decided on the range that
+reaches the mount. Buffered reads arrive in cache-manager units (often 64 KiB or
+more), unbuffered ones sector-aligned (4 KiB), and an on-access virus scanner reads
+the tail of each file it sees opened. So a program's small header reads still decode
+the package whole when its prefix is shorter than those units, or when a scanner is
+active.
+
 ## Counters printed at unmount
 
 ```
@@ -107,6 +125,7 @@ foreground reads: <reads> (<MiB>)
 block cache: <hits> hits (<n> after waiting for a decode in flight), <misses> misses
 blocks decoded: foreground <n> (<MiB>), read-ahead <n> (<MiB>), prewarm <n> (<MiB>), errors <n>
 prewarm: hot list <n> blocks (<MiB>), <n> within budget, <seconds | not finished>; paged in <n> more (<MiB> compressed)
+         (or "prewarm: off (no hot list)" without --prewarm, or before the hot list is ready)
 whole-file decodes: <n> (<MiB>), <n> from cached blocks
 ```
 
@@ -119,7 +138,8 @@ whole-file decodes: <n> (<MiB>), <n> from cached blocks
   find untouched prefixes.
 - **prewarm**: hot-list size, how many leading blocks fit the budget, and the time
   from the hot list being ready to the last budgeted block being done. "Paged in" is
-  the compressed-byte touch past the budget.
+  the compressed-byte touch: every hot block not yet cached when the walk reaches it,
+  which can include blocks within the budget that the decoders had not reached yet.
 - **whole-file decodes**: transformed files decoded whole, and how many of those were
   assembled from cached blocks.
 

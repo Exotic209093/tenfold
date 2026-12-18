@@ -55,3 +55,29 @@ fn unreal_transform_round_trips_through_the_store() {
     let store = Store::open(&tmp.path().join("a")).unwrap();
     assert!(store.index().files.iter().all(|f| f.transform == 0));
 }
+
+/// Write a handful of synthetic texture packages for manual checks, e.g. lazy decode
+/// through the mount (`docs/mount.md`):
+/// `TENFOLD_SYNTH_DIR=<empty folder> cargo test --release -p tenfold-store --test unreal
+/// write_synthetic_packages -- --ignored --nocapture`. Prints each file's untouched prefix.
+#[test]
+#[ignore = "needs TENFOLD_SYNTH_DIR"]
+fn write_synthetic_packages() {
+    let Ok(dir) = std::env::var("TENFOLD_SYNTH_DIR") else {
+        eprintln!("set TENFOLD_SYNTH_DIR to an empty folder");
+        return;
+    };
+    let dir = std::path::Path::new(&dir).join("Content");
+    fs::create_dir_all(&dir).unwrap();
+    let kinds = [Bcn::Bc1, Bcn::Bc3, Bcn::Bc4, Bcn::Bc5];
+    for i in 0..8u64 {
+        let kind = kinds[i as usize % kinds.len()];
+        let side = 512 << (i % 3);
+        let pkg = texture_package(kind, side, side, 4, i);
+        let name = format!("T_Synth{i}.uasset");
+        let head = &pkg[..pkg.len().min(64 << 10)];
+        let prefix = tenfold_store::unreal::transform::untouched_prefix(head, pkg.len());
+        println!("{name}\t{}\tuntouched_prefix={prefix}", pkg.len());
+        fs::write(dir.join(name), pkg).unwrap();
+    }
+}
