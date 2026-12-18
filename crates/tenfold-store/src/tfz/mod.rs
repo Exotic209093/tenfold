@@ -617,9 +617,36 @@ fn write_sections_cm(out: &mut Vec<u8>, src: &[u8], st: &Streams, wide: bool) {
 /// Compress one block. Levels 1 (fastest) to 9 (smallest Huffman-coded), then 10-12
 /// (context mixing: smaller still, slow to encode and decode).
 ///
-/// Output: `filter:u8` followed by the LZ block of the filtered data. The filter is
-/// chosen per block by trial compression (see `choose_filter`).
+/// Output: a filter spec followed by the LZ block of the filtered data. The filter is
+/// chosen by trial compression (see `choose_filter`). Blocks larger than `SEGMENT` are
+/// segmented: each `SEGMENT` bytes gets its own filter (game data changes layout every
+/// few hundred KiB), and LZ still runs over the whole block, so long-range matches
+/// survive. Layout: `SEGMENTED`, then one spec per segment, then the LZ block.
 pub fn compress(src: &[u8], level: u8) -> Vec<u8> {
+    if src.len() > SEGMENT {
+        let specs: Vec<filter::Spec> = src
+            .chunks(SEGMENT)
+            .map(|seg| choose_filter(seg, level))
+            .collect();
+        let mut out = Vec::new();
+        if specs.iter().all(filter::Spec::is_none) {
+            filter::Spec::Plain(filter::Filter::None).write(&mut out);
+            out.extend_from_slice(&compress_lz(src, level));
+            return out;
+        }
+        out.push(SEGMENTED);
+        let mut filtered = Vec::with_capacity(src.len());
+        for (seg, spec) in src.chunks(SEGMENT).zip(&specs) {
+            spec.write(&mut out);
+            if spec.is_none() {
+                filtered.extend_from_slice(seg);
+            } else {
+                filtered.extend_from_slice(&spec.apply(seg));
+            }
+        }
+        out.extend_from_slice(&compress_lz(&filtered, level));
+        return out;
+    }
     let spec = choose_filter(src, level);
     let mut out = Vec::new();
     spec.write(&mut out);
@@ -703,6 +730,12 @@ fn choose_filter(src: &[u8], level: u8) -> filter::Spec {
     }
     best.1
 }
+
+/// First byte of a segmented block (never a filter id: those are small).
+const SEGMENTED: u8 = 0xFE;
+/// Filter segment size for blocks larger than this (matches the size the filters were
+/// tuned on).
+const SEGMENT: usize = 256 * 1024;
 
 /// A `Lanes4` plan is only trialled when its estimated bits are below this fraction of
 /// the estimate for plain byte planes.
@@ -992,6 +1025,9 @@ pub fn decompress(src: &[u8], dst: &mut [u8]) -> Result<()> {
 /// one and gets none, or the wrong one, is an error or decodes to wrong bytes (which the
 /// store's BLAKE3 check catches), never UB or a panic.
 pub fn decompress_dict(src: &[u8], dst: &mut [u8], dict: Option<&Dict>) -> Result<()> {
+    if let Some(rest) = src.strip_prefix(&[SEGMENTED]) {
+        return decompress_segmented(rest, dst);
+    }
     let (f, lz) = filter::Spec::read(src)?;
     let wants_dict = lz.get(1).is_some_and(|&flags| flags & FLAG_DICT != 0);
     if wants_dict {
@@ -1013,6 +1049,47 @@ pub fn decompress_dict(src: &[u8], dst: &mut [u8], dict: Option<&Dict>) -> Resul
             let tmp = &mut tmp[..dst.len()];
             decompress_with(lz, tmp, 0, &mut s)?;
             f.undo(tmp, dst)
+        })
+    })
+}
+
+/// Decode a segmented block (see `compress`): one filter spec per `SEGMENT` bytes of
+/// output, then the LZ block of the filtered data.
+fn decompress_segmented(mut rest: &[u8], dst: &mut [u8]) -> Result<()> {
+    let n = dst.len().div_ceil(SEGMENT);
+    ensure!(n >= 2, "tfz segmented block smaller than two segments");
+    let mut specs = Vec::with_capacity(n);
+    for _ in 0..n {
+        let (spec, r) = filter::Spec::read(rest)?;
+        specs.push(spec);
+        rest = r;
+    }
+    let lz = rest;
+    ensure!(
+        lz.get(1).is_none_or(|&flags| flags & FLAG_DICT == 0),
+        "tfz segmented block cannot use a dictionary"
+    );
+    SCRATCH.with(|cell| {
+        let mut s = cell.borrow_mut();
+        FILTERED.with(|fb| {
+            let mut tmp = fb.borrow_mut();
+            if tmp.len() < dst.len() {
+                tmp.resize(dst.len(), 0);
+            }
+            let tmp = &mut tmp[..dst.len()];
+            decompress_with(lz, tmp, 0, &mut s)?;
+            for ((spec, from), to) in specs
+                .iter()
+                .zip(tmp.chunks(SEGMENT))
+                .zip(dst.chunks_mut(SEGMENT))
+            {
+                if spec.is_none() {
+                    to.copy_from_slice(from);
+                } else {
+                    spec.undo(from, to)?;
+                }
+            }
+            Ok(())
         })
     })
 }
@@ -1576,7 +1653,10 @@ mod tests {
                 for level in [1, 3, 7] {
                     let enc = compress(&data, level);
                     if cells >= 20_000 {
-                        assert_eq!(enc[0], filter::Filter::Lanes4 as u8, "cells {cells}");
+                        // Over one segment the block is segmented; its first segment
+                        // must still pick Lanes4.
+                        let first = if enc[0] == SEGMENTED { enc[1] } else { enc[0] };
+                        assert_eq!(first, filter::Filter::Lanes4 as u8, "cells {cells}");
                     }
                     let plain = compress_lz(&data, level).len();
                     if cells >= 20_000 {
@@ -2065,5 +2145,53 @@ mod cm_explore {
             mb / t_enc,
             mb / t_dec
         );
+    }
+}
+
+#[cfg(test)]
+mod segmented_tests {
+    use super::*;
+
+    fn grid(n: usize, width: usize, seed: u32) -> Vec<u8> {
+        (0..n / 4)
+            .flat_map(|i| {
+                let (x, y) = ((i % width) as u32, (i / width) as u32);
+                (x * 3 + y * 5 + seed).to_le_bytes()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn segmented_blocks_round_trip() {
+        // Three regions with different layouts, plus an odd-sized tail.
+        let mut data = grid(300_000, 512, 1);
+        data.extend((0..200_000u32).map(|i| (i % 251) as u8));
+        data.extend(grid(400_000, 128, 9));
+        data.extend_from_slice(b"tail");
+        for level in [1, 3, 5] {
+            let enc = compress(&data, level);
+            let mut out = vec![0u8; data.len()];
+            decompress(&enc, &mut out).unwrap();
+            assert_eq!(out, data, "level {level}");
+        }
+    }
+
+    #[test]
+    fn segmented_header_corruption_never_panics() {
+        let mut data = grid(600_000, 256, 3);
+        data.extend((0..100_000u32).map(|i| (i * 7) as u8));
+        let enc = compress(&data, 3);
+        assert_eq!(enc[0], SEGMENTED);
+        let mut out = vec![0u8; data.len()];
+        for at in 0..64.min(enc.len()) {
+            for x in [1u8, 0x80, 0xFF] {
+                let mut bad = enc.clone();
+                bad[at] ^= x;
+                let _ = decompress(&bad, &mut out);
+            }
+        }
+        // Wrong output length: segment count no longer matches.
+        let mut short = vec![0u8; SEGMENT];
+        assert!(decompress(&enc, &mut short).is_err());
     }
 }
