@@ -96,6 +96,33 @@ bytes and token-dependent branches mispredict. Next steps: entropy-code offsets,
 repeat offsets, two-phase decode (decode all sequences branch-light, then copy), and a
 wider match-length field.
 
+#### Cold-archive levels 10-12 (`tfz/cm.rs`, format version 5)
+
+Levels 10-12 trade decode speed for the smallest size. A section may use mode 2: bitwise
+binary arithmetic coding (12-bit probabilities) with several adaptive context models mixed
+by an online-trained logistic mixer, then a small APM stage. Counters have an adaptive rate
+(about 1/(n+1.5), capped), one cache line per model per nibble.
+
+| Section | Contexts |
+| --- | --- |
+| literals | previous 1, 2, 3 output bytes; the byte one repeat-offset back (the "match byte", which sees record strides) with the position in the literal run. Decoded interleaved with the parse, since the contexts are output bytes |
+| tokens, offset planes | previous 1, 2, 3 bytes of the section; offset hi/top planes also see the plane before them |
+| extras | the owning token (rep kind, literal-run and match-length codes), byte index in the LEB128 field, earlier fields of the same type; decoded by walking the tokens |
+
+A section is only context-mixed if it beats the best of raw/Huffman by 1/16, so
+incompressible planes keep their fast decode. The block parse is priced with order-1
+literal prices scaled down (`lit_scales`): the mixing coder codes literals so much more
+cheaply than Huffman that a Huffman-priced parse wastes matches on them. The best scale
+depends on the data, so level 10 tries one, 11 two and 12 three (plus deeper matching) and
+keeps the smallest block; a plain level-9 block is always a candidate, so levels 10-12 are
+never larger than level 9. Levels 1-9 still write version 4; the decoder reads both, and
+mode 2 is an error in a version-4 block.
+
+Cost: decoding is a serial chain of about 60 cycles per bit, so it runs at roughly
+10-20 MB/s of literals on one core (Huffman: GB/s). Output speed therefore depends on the
+literal share: 20-60 MB/s on map and terrain data, about 5 MB/s on texture data. Encoding is
+1-3 MB/s. Use it where size matters and reads are rare.
+
 ### Cold read path (`reader.rs`, `ReadMode::Direct`)
 
 A synchronous Windows handle serialises its I/O, so queue depth needs several handles.

@@ -591,7 +591,7 @@ fn huffman_mutator(rng: &mut Rng, seed: &[u8], donors: &[Vec<u8>]) -> Vec<u8> {
 fn tfz_decompress_seeds() -> Vec<Vec<u8>> {
     let mut seeds = Vec::new();
     for data in plain_corpus(200_000) {
-        for level in [1, 3, 6, 9] {
+        for level in [1, 3, 6, 9, tfz::CM_LEVEL] {
             let enc = tfz::compress(&data, level);
             seeds.push(with_len(data.len(), &enc));
         }

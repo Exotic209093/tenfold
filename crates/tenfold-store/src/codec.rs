@@ -160,6 +160,9 @@ mod tests {
         assert_eq!("tfz".parse::<Codec>().unwrap(), Codec::Tfz(3));
         assert_eq!("tfz:7".parse::<Codec>().unwrap(), Codec::Tfz(7));
         assert!("tfz:0".parse::<Codec>().is_err());
+        assert_eq!("tfz:10".parse::<Codec>().unwrap(), Codec::Tfz(10));
+        assert_eq!("tfz:12".parse::<Codec>().unwrap(), Codec::Tfz(12));
+        assert!("tfz:13".parse::<Codec>().is_err());
     }
 
     #[test]
@@ -171,6 +174,7 @@ mod tests {
             Codec::Zstd(19),
             Codec::Tfz(1),
             Codec::Tfz(5),
+            Codec::Tfz(10),
         ] {
             let (tag, out) = compress(codec, &data).unwrap();
             assert_ne!(tag, BlockCodec::Raw);

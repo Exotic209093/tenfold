@@ -607,7 +607,8 @@ fn write_sections_cm(out: &mut Vec<u8>, src: &[u8], st: &Streams, wide: bool) {
     write_section_with(out, &st.extras, extras);
 }
 
-/// Compress one block. Levels 1 (fastest) to 9 (smallest).
+/// Compress one block. Levels 1 (fastest) to 9 (smallest Huffman-coded), then 10-12
+/// (context mixing: smaller still, slow to encode and decode).
 ///
 /// Output: `filter:u8` followed by the LZ block of the filtered data. The filter is
 /// chosen per block by trial compression (see `choose_filter`).
