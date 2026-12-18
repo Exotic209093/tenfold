@@ -1,9 +1,14 @@
-//! Read path: memory-mapped packs, a per-thread decoded-block cache, verification.
+//! Read path: packs read through a memory map (warm) or with unbuffered I/O (cold),
+//! a per-thread decoded-block cache, intra-file parallelism and verification.
+//!
+//! A file is split into parts of ~`PART_BYTES` of output. Parts decode in parallel, so
+//! one huge file uses every core. Within a part, blocks are fetched in batches; blocks
+//! that sit next to each other in a pack are fetched with one large read.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{bail, ensure, Context, Result};
@@ -11,7 +16,8 @@ use memmap2::Mmap;
 use rayon::prelude::*;
 
 use crate::codec::{self, BlockCodec};
-use crate::index::Index;
+use crate::index::{BlockEntry, Index};
+use crate::io::{open_unbuffered, read_at, round_up, AlignedBuf, ALIGN};
 use crate::write::pack_name;
 
 static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
@@ -19,16 +25,53 @@ static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
 /// Decoded blocks keyed by (store id, block id), most recent first.
 type BlockCache = VecDeque<((u64, u32), Vec<u8>)>;
 
-/// Decoded blocks kept per thread. Files are laid out in order, so consecutive chunks
-/// usually hit the same block; dedup'd chunks hit older blocks.
-const CACHE_BLOCKS: usize = 16;
+/// Unique blocks fetched per batch inside a part.
+const BATCH_BLOCKS: usize = 32;
+/// Decoded blocks kept per thread. Must be at least 2 * BATCH_BLOCKS so a batch never
+/// evicts a block it is about to copy from.
+const CACHE_BLOCKS: usize = 2 * BATCH_BLOCKS;
+/// Output bytes per parallel part of one file.
+const PART_BYTES: u64 = 8 << 20;
+/// Largest single unbuffered read when coalescing neighbouring blocks.
+const MAX_RUN_BYTES: u64 = 8 << 20;
+
+/// Per-thread state for direct (unbuffered) reads: one handle per open pack, and an
+/// aligned staging buffer.
+struct DirectState {
+    handles: Vec<((u64, u32), File)>,
+    buf: Option<AlignedBuf>,
+}
 
 thread_local! {
     static CACHE: RefCell<BlockCache> = const { RefCell::new(VecDeque::new()) };
+    static DIRECT: RefCell<DirectState> = const {
+        RefCell::new(DirectState { handles: Vec::new(), buf: None })
+    };
+}
+
+/// How blocks are fetched from packs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadMode {
+    /// Through the memory map: served from the OS page cache when warm.
+    Mapped,
+    /// Unbuffered reads straight from the device: what a cold read costs.
+    Direct,
+}
+
+/// Drop every thread's decoded-block cache and direct-read handles (all stores).
+/// Benchmarks call this between passes so one pass cannot warm the next.
+pub fn clear_thread_caches() {
+    rayon::broadcast(|_| {
+        CACHE.with(|c| c.borrow_mut().clear());
+        DIRECT.with(|d| d.borrow_mut().handles.clear());
+    });
+    CACHE.with(|c| c.borrow_mut().clear());
+    DIRECT.with(|d| d.borrow_mut().handles.clear());
 }
 
 pub struct Store {
     id: u64,
+    dir: PathBuf,
     index: Index,
     packs: Vec<Mmap>,
     by_path: HashMap<String, usize>,
@@ -56,6 +99,7 @@ impl Store {
             .collect();
         Ok(Self {
             id: NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed),
+            dir: dir.to_path_buf(),
             index,
             packs,
             by_path,
@@ -74,23 +118,217 @@ impl Store {
         self.packs.iter().map(|m| m.len() as u64).sum()
     }
 
-    /// Read a whole file into `out` (cleared first).
+    /// Read a whole file into `out` (resized to the file length) through the memory map.
     pub fn read_file_into(&self, file: usize, out: &mut Vec<u8>) -> Result<()> {
+        self.read_file_with(file, out, ReadMode::Mapped)
+    }
+
+    /// Read a whole file into `out` (resized to the file length) using `mode`.
+    pub fn read_file_with(&self, file: usize, out: &mut Vec<u8>, mode: ReadMode) -> Result<()> {
         let f = &self.index.files[file];
-        out.clear();
-        out.reserve(f.size as usize);
-        for &cid in &f.chunks {
-            let c = &self.index.chunks[cid as usize];
-            let b = &self.index.blocks[c.block as usize];
-            let (s, e) = (c.offset as usize, c.offset as usize + c.len as usize);
-            if b.codec == BlockCodec::Raw {
-                let base = b.offset as usize;
-                out.extend_from_slice(&self.packs[b.pack as usize][base + s..base + e]);
-            } else {
-                self.with_block(c.block, |blk| out.extend_from_slice(&blk[s..e]))?;
+        let size = f.size as usize;
+        // Only zero-fill on growth: buffers are reused across files.
+        if out.len() < size {
+            out.resize(size, 0);
+        } else {
+            out.truncate(size);
+        }
+
+        // Split the chunk list into parts of about PART_BYTES of output.
+        let mut parts: Vec<(&[u32], &mut [u8])> = Vec::new();
+        let mut rest: &mut [u8] = out;
+        let mut start = 0;
+        let mut acc = 0u64;
+        for (i, &cid) in f.chunks.iter().enumerate() {
+            acc += self.index.chunks[cid as usize].len as u64;
+            if acc >= PART_BYTES || i + 1 == f.chunks.len() {
+                let (head, tail) = std::mem::take(&mut rest).split_at_mut(acc as usize);
+                parts.push((&f.chunks[start..=i], head));
+                rest = tail;
+                start = i + 1;
+                acc = 0;
+            }
+        }
+
+        if parts.len() <= 1 {
+            for (chunks, dst) in parts {
+                self.read_part(chunks, dst, mode)?;
+            }
+            Ok(())
+        } else {
+            parts
+                .into_par_iter()
+                .try_for_each(|(chunks, dst)| self.read_part(chunks, dst, mode))
+        }
+    }
+
+    /// Fill `out` with the bytes of `chunks`, fetching blocks in batches.
+    fn read_part(&self, chunks: &[u32], out: &mut [u8], mode: ReadMode) -> Result<()> {
+        let mut pos = 0;
+        let mut i = 0;
+        let mut uniq: Vec<u32> = Vec::with_capacity(BATCH_BLOCKS);
+        while i < chunks.len() {
+            uniq.clear();
+            let mut j = i;
+            while j < chunks.len() {
+                let b = self.index.chunks[chunks[j] as usize].block;
+                if !uniq.contains(&b) {
+                    if uniq.len() == BATCH_BLOCKS {
+                        break;
+                    }
+                    uniq.push(b);
+                }
+                j += 1;
+            }
+            self.ensure_cached(&uniq, mode)?;
+            CACHE.with(|cell| -> Result<()> {
+                let cache = cell.borrow();
+                for &cid in &chunks[i..j] {
+                    let c = &self.index.chunks[cid as usize];
+                    let b = &self.index.blocks[c.block as usize];
+                    let (s, e) = (c.offset as usize, c.offset as usize + c.len as usize);
+                    let dst = &mut out[pos..pos + c.len as usize];
+                    if mode == ReadMode::Mapped && b.codec == BlockCodec::Raw {
+                        let base = b.offset as usize;
+                        dst.copy_from_slice(&self.packs[b.pack as usize][base + s..base + e]);
+                    } else {
+                        let key = (self.id, c.block);
+                        let blk = &cache
+                            .iter()
+                            .find(|(k, _)| *k == key)
+                            .context("block missing from cache")?
+                            .1;
+                        dst.copy_from_slice(&blk[s..e]);
+                    }
+                    pos += c.len as usize;
+                }
+                Ok(())
+            })?;
+            i = j;
+        }
+        Ok(())
+    }
+
+    /// Make sure every block in `uniq` is decoded in this thread's cache (except raw
+    /// blocks in mapped mode, which are copied straight from the map).
+    fn ensure_cached(&self, uniq: &[u32], mode: ReadMode) -> Result<()> {
+        let missing: Vec<u32> = CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            let mut missing = Vec::new();
+            for &b in uniq {
+                if mode == ReadMode::Mapped
+                    && self.index.blocks[b as usize].codec == BlockCodec::Raw
+                {
+                    continue;
+                }
+                let key = (self.id, b);
+                // Touch hits so inserting the misses cannot evict them.
+                if let Some(pos) = cache.iter().position(|(k, _)| *k == key) {
+                    let hit = cache.remove(pos).expect("position is valid");
+                    cache.push_front(hit);
+                } else {
+                    missing.push(b);
+                }
+            }
+            missing
+        });
+        if missing.is_empty() {
+            return Ok(());
+        }
+
+        // Group misses into runs that are contiguous on disk.
+        let mut run_start = 0;
+        for k in 1..=missing.len() {
+            let contiguous = k < missing.len() && {
+                let prev = &self.index.blocks[missing[k - 1] as usize];
+                let next = &self.index.blocks[missing[k] as usize];
+                let run_first = &self.index.blocks[missing[run_start] as usize];
+                next.pack == prev.pack
+                    && next.offset == prev.offset + prev.clen as u64
+                    && next.offset + next.clen as u64 - run_first.offset <= MAX_RUN_BYTES
+            };
+            if !contiguous {
+                self.fetch_run(&missing[run_start..k], mode)?;
+                run_start = k;
             }
         }
         Ok(())
+    }
+
+    /// Fetch and decode a run of blocks that are adjacent in one pack.
+    fn fetch_run(&self, run: &[u32], mode: ReadMode) -> Result<()> {
+        let first = &self.index.blocks[run[0] as usize];
+        let last = &self.index.blocks[run[run.len() - 1] as usize];
+        let span_start = first.offset;
+        let span_end = last.offset + last.clen as u64;
+        match mode {
+            ReadMode::Mapped => {
+                let map = &self.packs[first.pack as usize];
+                self.decode_run(
+                    run,
+                    &map[span_start as usize..span_end as usize],
+                    span_start,
+                )
+            }
+            ReadMode::Direct => DIRECT.with(|cell| {
+                let mut state = cell.borrow_mut();
+                let DirectState { handles, buf } = &mut *state;
+                let key = (self.id, first.pack);
+                let idx = match handles.iter().position(|(k, _)| *k == key) {
+                    Some(i) => i,
+                    None => {
+                        let path = self.dir.join("packs").join(pack_name(first.pack));
+                        handles.push((key, open_unbuffered(&path)?));
+                        handles.len() - 1
+                    }
+                };
+                let aligned_start = span_start as usize / ALIGN * ALIGN;
+                let want = round_up(span_end as usize, ALIGN) - aligned_start;
+                if buf.as_ref().is_none_or(|x| x.len() < want) {
+                    *buf = Some(AlignedBuf::new(want));
+                }
+                let buf = buf.as_mut().expect("allocated above");
+                let need = span_end as usize - aligned_start;
+                let mut got = 0;
+                while got < need {
+                    let n = read_at(
+                        &handles[idx].1,
+                        (aligned_start + got) as u64,
+                        &mut buf.as_mut_slice()[got..want],
+                    )?;
+                    ensure!(n > 0, "pack ended before block end");
+                    got += n;
+                }
+                let lead = span_start as usize - aligned_start;
+                self.decode_run(
+                    run,
+                    &buf.as_slice()[lead..lead + (span_end - span_start) as usize],
+                    span_start,
+                )
+            }),
+        }
+    }
+
+    /// Decode each block of a run from `span` (which starts at pack offset `base`)
+    /// into this thread's cache.
+    fn decode_run(&self, run: &[u32], span: &[u8], base: u64) -> Result<()> {
+        CACHE.with(|cell| -> Result<()> {
+            let mut cache = cell.borrow_mut();
+            for &id in run {
+                let b: &BlockEntry = &self.index.blocks[id as usize];
+                let mut out = if cache.len() >= CACHE_BLOCKS {
+                    cache.pop_back().expect("cache is full").1
+                } else {
+                    Vec::new()
+                };
+                out.clear();
+                out.resize(b.ulen as usize, 0);
+                let s = (b.offset - base) as usize;
+                codec::decompress_into(b.codec, &span[s..s + b.clen as usize], &mut out)?;
+                cache.push_front(((self.id, id), out));
+            }
+            Ok(())
+        })
     }
 
     /// Read a file and check it against its stored BLAKE3 hash.
@@ -120,33 +358,6 @@ impl Store {
                 Ok(buf.len() as u64)
             })
             .sum()
-    }
-
-    fn with_block<R>(&self, block: u32, f: impl FnOnce(&[u8]) -> R) -> Result<R> {
-        let key = (self.id, block);
-        CACHE.with(|cell| {
-            let mut cache = cell.borrow_mut();
-            if let Some(pos) = cache.iter().position(|(k, _)| *k == key) {
-                if pos != 0 {
-                    let hit = cache.remove(pos).expect("position is valid");
-                    cache.push_front(hit);
-                }
-                return Ok(f(&cache[0].1));
-            }
-            let mut buf = if cache.len() >= CACHE_BLOCKS {
-                cache.pop_back().expect("cache is full").1
-            } else {
-                Vec::new()
-            };
-            let b = &self.index.blocks[block as usize];
-            buf.clear();
-            buf.resize(b.ulen as usize, 0);
-            let start = b.offset as usize;
-            let src = &self.packs[b.pack as usize][start..start + b.clen as usize];
-            codec::decompress_into(b.codec, src, &mut buf)?;
-            cache.push_front((key, buf));
-            Ok(f(&cache[0].1))
-        })
     }
 }
 

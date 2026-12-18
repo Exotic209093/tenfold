@@ -23,7 +23,7 @@ use anyhow::Result;
 use walkdir::WalkDir;
 
 pub use codec::Codec;
-pub use read::Store;
+pub use read::{clear_thread_caches, ReadMode, Store};
 pub use write::{IngestReport, WriteOptions, Writer};
 
 /// A file found by `scan`, relative to the scanned root.

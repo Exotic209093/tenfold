@@ -1,7 +1,9 @@
 use std::fs;
 use std::path::Path;
 
-use tenfold_store::{scan, Codec, Order, Store, WriteOptions, Writer};
+use tenfold_store::{
+    clear_thread_caches, scan, Codec, Order, ReadMode, Store, WriteOptions, Writer,
+};
 
 fn noise(len: usize, mut seed: u64) -> Vec<u8> {
     (0..len)
@@ -25,6 +27,16 @@ fn make_tree(root: &Path) {
     fs::write(root.join("copy/blob.bin"), &random).unwrap();
     fs::write(root.join("empty.txt"), b"").unwrap();
     fs::write(root.join("tiny.txt"), b"x").unwrap();
+    // Larger than one 8 MiB read part, half compressible: exercises parallel parts.
+    let mut big = Vec::with_capacity(20 << 20);
+    for i in 0..20u64 {
+        if i % 2 == 0 {
+            big.extend_from_slice(&noise(1 << 20, i + 7));
+        } else {
+            big.extend_from_slice(&format!("section {i} ").repeat(200_000).as_bytes()[..1 << 20]);
+        }
+    }
+    fs::write(root.join("big.dat"), &big).unwrap();
     // Shares a long prefix with blob.bin, so most of its chunks should dedup.
     let mut edited = random.clone();
     edited.extend_from_slice(b"appended tail");
@@ -39,22 +51,26 @@ fn round_trip(codec: Codec, order: Order, block_size: usize) {
 
     let (files, skipped) = scan(&src, order).unwrap();
     assert_eq!(skipped, 0);
-    assert_eq!(files.len(), 7);
+    assert_eq!(files.len(), 8);
 
     let opts = WriteOptions {
         codec,
         chunk_avg: 4096,
         block_size,
-        pack_size: 512 * 1024, // force several packs
-        batch_bytes: 1 << 20,  // force several batches
+        pack_size: 4 << 20,   // force several packs
+        batch_bytes: 1 << 20, // force several batches
     };
     let mut w = Writer::create(&store_dir, opts).unwrap();
     w.add_files(&src, &files).unwrap();
     let report = w.finish().unwrap();
 
-    assert_eq!(report.files, 7);
+    assert_eq!(report.files, 8);
     // Two copies of text and blob plus the edited blob: dedup must remove most of it.
-    assert!(report.unique_bytes * 2 < report.logical_bytes, "{report:?}");
+    // ~1.5 MB of duplicate content (copies + edited blob) must be deduped.
+    assert!(
+        report.logical_bytes - report.unique_bytes > 1_200_000,
+        "{report:?}"
+    );
     assert!(report.stored_bytes < report.logical_bytes);
     assert!(report.raw_blocks > 0, "random data should be stored raw");
 
@@ -66,6 +82,18 @@ fn round_trip(codec: Codec, order: Order, block_size: usize) {
         assert_eq!(buf, fs::read(src.join(&f.path)).unwrap(), "{}", f.path);
     }
     assert!(store.find("src/deep/blob.bin").is_some());
+
+    // Direct (unbuffered) reads must return identical bytes, including raw blocks.
+    clear_thread_caches();
+    for (i, f) in store.index().files.iter().enumerate() {
+        store.read_file_with(i, &mut buf, ReadMode::Direct).unwrap();
+        assert_eq!(
+            buf,
+            fs::read(src.join(&f.path)).unwrap(),
+            "direct {}",
+            f.path
+        );
+    }
 
     let out = tmp.path().join("restored");
     store.restore_all(&out).unwrap();

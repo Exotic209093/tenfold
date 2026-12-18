@@ -11,7 +11,12 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use rayon::prelude::*;
 use serde::Serialize;
-use tenfold_store::{scan, Codec, Order, SourceFile, Store, WriteOptions, Writer};
+use tenfold_store::io::{
+    open_unbuffered, read_at, read_file_unbuffered, round_up, AlignedBuf, ALIGN,
+};
+use tenfold_store::{
+    clear_thread_caches, scan, Codec, Order, ReadMode, SourceFile, Store, WriteOptions, Writer,
+};
 
 #[derive(Parser)]
 #[command(version, about = "Transparent-compression research store")]
@@ -209,6 +214,9 @@ struct BenchResult {
     ingest_secs: f64,
     native_read_secs: [f64; 2],
     store_read_secs: [f64; 2],
+    /// Unbuffered reads that bypass the OS cache: the cold-read cost.
+    native_cold_secs: f64,
+    store_cold_secs: f64,
     verify_failures: u64,
 }
 
@@ -256,8 +264,22 @@ impl BenchResult {
             mbps(best(self.store_read_secs))
         );
         println!(
-            "SPEED          {:.2}x  (best native / best store, warm cache)",
+            "native cold    {:.2}s  ({:.0} MB/s, unbuffered)",
+            self.native_cold_secs,
+            mbps(self.native_cold_secs)
+        );
+        println!(
+            "store cold     {:.2}s  ({:.0} MB/s, unbuffered)",
+            self.store_cold_secs,
+            mbps(self.store_cold_secs)
+        );
+        println!(
+            "SPEED warm     {:.2}x  (best native / best store, OS cache allowed)",
             best(self.native_read_secs) / best(self.store_read_secs).max(1e-9)
+        );
+        println!(
+            "SPEED cold     {:.2}x  (native / store, both bypass the OS cache)",
+            self.native_cold_secs / self.store_cold_secs.max(1e-9)
         );
         println!(
             "verify         {}",
@@ -274,9 +296,11 @@ fn bench(src: &Path, dir: &Path, opts: &WriteArgs) -> Result<BenchResult> {
     let (files, scan_skipped) = scan(src, opts.order())?;
     eprintln!("scanned {} files", files.len());
 
+    let native_cold = time(|| native_read_cold(src, &files))?;
+    eprintln!("native cold read done");
     let native1 = time(|| native_read(src, &files))?;
     let native2 = time(|| native_read(src, &files))?;
-    eprintln!("native read done");
+    eprintln!("native warm read done");
 
     let t = Instant::now();
     let mut w = Writer::create(dir, opts.options()).context("create bench store")?;
@@ -287,17 +311,21 @@ fn bench(src: &Path, dir: &Path, opts: &WriteArgs) -> Result<BenchResult> {
 
     let store = Store::open(dir)?;
     let n = store.index().files.len();
-    let read_all = || -> Result<u64> {
+    let read_all = |mode: ReadMode| -> Result<u64> {
+        clear_thread_caches();
         (0..n)
             .into_par_iter()
             .map_init(Vec::new, |buf, i| -> Result<u64> {
-                store.read_file_into(i, buf)?;
+                store.read_file_with(i, buf, mode)?;
                 Ok(std::hint::black_box(buf.len()) as u64)
             })
             .sum()
     };
-    let store1 = time(read_all)?;
-    let store2 = time(read_all)?;
+    let store_cold = time(|| read_all(ReadMode::Direct))?;
+    eprintln!("store cold read done");
+    let store1 = time(|| read_all(ReadMode::Mapped))?;
+    let store2 = time(|| read_all(ReadMode::Mapped))?;
+    eprintln!("store warm read done");
 
     let verify_failures: u64 = (0..n)
         .into_par_iter()
@@ -333,22 +361,89 @@ fn bench(src: &Path, dir: &Path, opts: &WriteArgs) -> Result<BenchResult> {
         ingest_secs,
         native_read_secs: [native1, native2],
         store_read_secs: [store1, store2],
+        native_cold_secs: native_cold,
+        store_cold_secs: store_cold,
         verify_failures,
     })
 }
 
-/// Read every source file in parallel into a reused buffer.
+/// Files above this size are read natively as parallel parts, so the native baseline
+/// gets the same intra-file parallelism the store uses. Keeps the comparison fair.
+const NATIVE_PART: u64 = 8 << 20;
+
+/// Read every source file in parallel (large files in parallel parts), through the
+/// OS cache.
 fn native_read(src: &Path, files: &[SourceFile]) -> Result<u64> {
     Ok(files
         .par_iter()
-        .map_init(Vec::new, |buf, f| {
-            buf.clear();
-            match File::open(src.join(&f.rel)).and_then(|mut h| h.read_to_end(buf)) {
-                Ok(n) => std::hint::black_box(n) as u64,
-                Err(_) => 0,
+        .map(|f| {
+            let path = src.join(&f.rel);
+            if f.size <= NATIVE_PART {
+                let mut buf = Vec::with_capacity(f.size as usize);
+                return match File::open(&path).and_then(|mut h| h.read_to_end(&mut buf)) {
+                    Ok(n) => std::hint::black_box(n) as u64,
+                    Err(_) => 0,
+                };
             }
+            (0..f.size.div_ceil(NATIVE_PART))
+                .into_par_iter()
+                .map_init(
+                    || vec![0u8; NATIVE_PART as usize],
+                    |buf, p| {
+                        let off = p * NATIVE_PART;
+                        let len = NATIVE_PART.min(f.size - off) as usize;
+                        File::open(&path)
+                            .and_then(|h| read_fully_at(&h, off, &mut buf[..len]))
+                            .map(|n| std::hint::black_box(n) as u64)
+                            .unwrap_or(0)
+                    },
+                )
+                .sum()
         })
         .sum())
+}
+
+/// Same as `native_read`, but unbuffered: bypasses the OS cache.
+fn native_read_cold(src: &Path, files: &[SourceFile]) -> Result<u64> {
+    Ok(files
+        .par_iter()
+        .map(|f| {
+            let path = src.join(&f.rel);
+            if f.size <= NATIVE_PART {
+                let mut buf = AlignedBuf::new(f.size as usize);
+                return read_file_unbuffered(&path, &mut buf)
+                    .map(|n| std::hint::black_box(n) as u64)
+                    .unwrap_or(0);
+            }
+            (0..f.size.div_ceil(NATIVE_PART))
+                .into_par_iter()
+                .map_init(
+                    || AlignedBuf::new(NATIVE_PART as usize),
+                    |buf, p| {
+                        let off = p * NATIVE_PART;
+                        let len = round_up(NATIVE_PART.min(f.size - off) as usize, ALIGN);
+                        open_unbuffered(&path)
+                            .and_then(|h| read_fully_at(&h, off, &mut buf.as_mut_slice()[..len]))
+                            .map(|n| std::hint::black_box(n) as u64)
+                            .unwrap_or(0)
+                    },
+                )
+                .sum()
+        })
+        .sum())
+}
+
+/// Positional read until `buf` is full or the file ends.
+fn read_fully_at(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut got = 0;
+    while got < buf.len() {
+        let n = read_at(file, offset + got as u64, &mut buf[got..])?;
+        if n == 0 {
+            break;
+        }
+        got += n;
+    }
+    Ok(got)
 }
 
 fn time(f: impl Fn() -> Result<u64>) -> Result<f64> {
