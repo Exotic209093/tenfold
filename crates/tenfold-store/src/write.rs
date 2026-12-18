@@ -102,6 +102,8 @@ pub struct Writer {
     dicts: DictSet,
     /// Bytes each dictionary id (0 = none) contributes to the open block.
     votes: Vec<(u16, u64)>,
+    /// Codec and block size of the hot pass, when they differ from `opts`.
+    hot_tier: Option<(Codec, usize)>,
 }
 
 impl Writer {
@@ -119,6 +121,21 @@ impl Writer {
     pub fn with_dicts(mut self, dicts: DictSet) -> Self {
         self.dicts = dicts;
         self
+    }
+
+    /// Store the hot pass (`add_hot_files`, `add_hot_from_store`) with its own codec and
+    /// block size. The hot set is a small share of a store but it is what a load waits
+    /// on, so a fast codec and small blocks there cost little space and cut decode time
+    /// and the bytes decoded per small read. Every block records its codec, so the
+    /// format does not change. Without this the hot pass uses the writer's options.
+    pub fn with_hot_tier(mut self, codec: Codec, block_size: usize) -> Result<Self> {
+        check_options(&WriteOptions {
+            codec,
+            block_size,
+            ..self.opts
+        })?;
+        self.hot_tier = Some((codec, block_size));
+        Ok(self)
     }
 
     /// Create a new store in `dir`, which must be missing or empty.
@@ -175,6 +192,7 @@ impl Writer {
             unreal: false,
             dicts: DictSet::new(),
             votes: Vec::new(),
+            hot_tier: None,
         }
     }
 
@@ -221,6 +239,25 @@ impl Writer {
         })
     }
 
+    /// Run the hot pass with the hot tier's codec and block size, if one is set (see
+    /// [`Writer::with_hot_tier`]). Blocks before and after it keep the normal options.
+    fn hot_pass(&mut self, src: &dyn HotSource, touches: &[Touch]) -> Result<()> {
+        // Data added before the hot pass is sealed and compressed with the normal options.
+        if !self.cur_block.is_empty() {
+            self.seal_block();
+        }
+        self.flush_sealed()?;
+        let normal = self.opts;
+        if let Some((codec, block_size)) = self.hot_tier {
+            self.opts.codec = codec;
+            self.opts.block_size = block_size;
+        }
+        // `add_hot` seals and compresses its last block before it returns.
+        let done = self.add_hot(src, touches);
+        self.opts = normal;
+        done
+    }
+
     /// Hot pass over files under `root`: store the chunks a trace read, in trace order,
     /// before anything else. Call it before [`Writer::add_files`] with the same files;
     /// see [`Writer::add_hot`] for what it does and guarantees.
@@ -236,7 +273,7 @@ impl Writer {
             bounds: self.chunk_bounds(),
             unreal: self.unreal,
         };
-        self.add_hot(&src, touches)
+        self.hot_pass(&src, touches)
     }
 
     /// Hot pass over the files of another store, as [`Writer::add_hot_files`]. Call it
@@ -247,7 +284,7 @@ impl Writer {
             bounds: self.chunk_bounds(),
             unreal: self.unreal,
         };
-        self.add_hot(&src, touches)
+        self.hot_pass(&src, touches)
     }
 
     /// Hot pass: store the chunks each trace line reads, in trace order, so the data a

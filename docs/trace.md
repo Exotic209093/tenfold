@@ -107,3 +107,21 @@ previous line's file and range extend that line. Files are compared case-insensi
 The export must include the `Detail` column (on by default); without it, or if no
 `ReadFile` row has a readable offset and length, the command fails. Without `--ranges`
 the output is the whole-file list described above.
+
+### Hot tier
+
+The hot pass can use its own codec and block size:
+
+```sh
+tenfold ingest "D:\Games\ARK" store --codec tfz:6 --block-kib 4096 \
+  --order-file load-trace.txt --hot-codec lz4 --hot-block-kib 256
+```
+
+`--hot-codec` and `--hot-block-kib` apply to the blocks the hot pass writes; everything
+after it keeps `--codec` and `--block-kib`. `repack` takes the same two options
+(`repack::repack_tiered`). Each block records its codec, so the store format does not
+change and any reader opens a tiered store. The trade: a fast codec and small blocks
+make the hot set quicker to decode and make a small read decode less, at the cost of a
+weaker ratio on the hot set only. Whether that is a net gain depends on how large the
+hot set is, so measure both ways (`measuring.md`). Without these options the hot pass
+uses the store's codec and block size.

@@ -8,7 +8,7 @@ use rayon::prelude::*;
 
 use crate::order::Touch;
 use crate::write::{IngestReport, WriteOptions, Writer};
-use crate::Store;
+use crate::{Codec, Store};
 
 /// Rewrite every file of `src` into a new store at `dst` (missing or empty), keeping
 /// the file order, so an access-ordered store stays access-ordered. Each file is
@@ -29,8 +29,23 @@ pub fn repack_hot(
     opts: WriteOptions,
     trace: &[Touch],
 ) -> Result<IngestReport> {
+    repack_tiered(src, dst, opts, trace, None)
+}
+
+/// [`repack_hot`] with the hot pass stored in its own codec and block size (see
+/// [`Writer::with_hot_tier`]): a fast hot set in front of a strongly compressed rest.
+pub fn repack_tiered(
+    src: &Store,
+    dst: &Path,
+    opts: WriteOptions,
+    trace: &[Touch],
+    hot_tier: Option<(Codec, usize)>,
+) -> Result<IngestReport> {
     let all: Vec<usize> = (0..src.index().files.len()).collect();
     let mut w = Writer::create(dst, opts)?;
+    if let Some((codec, block_size)) = hot_tier {
+        w = w.with_hot_tier(codec, block_size)?;
+    }
     if !trace.is_empty() {
         w.add_hot_from_store(src, trace)?;
     }

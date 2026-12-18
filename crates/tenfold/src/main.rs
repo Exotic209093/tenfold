@@ -23,7 +23,7 @@ use tenfold_store::io::{
 use tenfold_store::order::{
     apply_order, parse_order_file, parse_trace, procmon_paths, procmon_ranges, trace_line,
 };
-use tenfold_store::repack::repack_hot;
+use tenfold_store::repack::repack_tiered;
 use tenfold_store::update::{update, UpdateOptions};
 use tenfold_store::{
     clear_thread_caches, scan, Codec, Order, ReadMode, SourceFile, Store, WriteOptions, Writer,
@@ -50,6 +50,8 @@ enum Cmd {
         /// See docs/trace.md.
         #[arg(long)]
         order_file: Option<PathBuf>,
+        #[command(flatten)]
+        hot: HotArgs,
     },
     /// Bring a store up to date with a changed source folder (for example a patched
     /// game): only new or changed data is read, chunked and stored.
@@ -86,6 +88,8 @@ enum Cmd {
         /// layout. See docs/trace.md.
         #[arg(long)]
         order_file: Option<PathBuf>,
+        #[command(flatten)]
+        hot: HotArgs,
     },
     /// Turn a Process Monitor CSV export into an order file for `ingest --order-file`.
     Trace {
@@ -297,6 +301,31 @@ struct CodecArgs {
     codecs: Vec<Codec>,
 }
 
+/// Options for the hot pass (the data an `--order-file` trace reads).
+#[derive(Args, Clone)]
+struct HotArgs {
+    /// Codec for the hot pass only (lz4, zstd[:level] or tfz[:level]); default: the
+    /// store's codec. A fast one costs little space, because the hot set is small.
+    #[arg(long)]
+    hot_codec: Option<Codec>,
+    /// Block size of the hot pass in KiB; default: the store's block size. Small
+    /// blocks mean a small read decodes less.
+    #[arg(long)]
+    hot_block_kib: Option<usize>,
+}
+
+impl HotArgs {
+    /// The hot tier to give the writer, if either option was set.
+    fn tier(&self, normal: &WriteOptions) -> Option<(Codec, usize)> {
+        (self.hot_codec.is_some() || self.hot_block_kib.is_some()).then(|| {
+            (
+                self.hot_codec.unwrap_or(normal.codec),
+                self.hot_block_kib.map_or(normal.block_size, |k| k * 1024),
+            )
+        })
+    }
+}
+
 #[derive(Args, Clone)]
 struct WriteArgs {
     /// lz4, zstd or zstd:<level>.
@@ -406,6 +435,7 @@ fn main() -> Result<()> {
             store,
             opts,
             order_file,
+            hot,
         } => {
             let (mut files, skipped) = scan(&src, opts.order())?;
             let mut touches = Vec::new();
@@ -431,6 +461,9 @@ fn main() -> Result<()> {
             let mut w = Writer::create(&store, opts.options())?.with_unreal_transform(opts.unreal);
             if let Some(dicts) = dicts {
                 w = w.with_dicts(dicts);
+            }
+            if let Some((codec, block_size)) = hot.tier(&opts.options()) {
+                w = w.with_hot_tier(codec, block_size)?;
             }
             if !touches.is_empty() {
                 w.add_hot_files(&src, &files, &touches)?;
@@ -505,6 +538,7 @@ fn main() -> Result<()> {
             block_kib,
             chunk_kib,
             order_file,
+            hot,
         } => {
             let trace = match order_file {
                 Some(path) => parse_trace(
@@ -521,7 +555,7 @@ fn main() -> Result<()> {
                 ..WriteOptions::default()
             };
             let t = Instant::now();
-            let r = repack_hot(&s, &dst, opts, &trace)?;
+            let r = repack_tiered(&s, &dst, opts, &trace, hot.tier(&opts))?;
             println!(
                 "{} files verified, {} -> {} ({:.2}x) in {:.1}s; source store was {}",
                 r.files,
