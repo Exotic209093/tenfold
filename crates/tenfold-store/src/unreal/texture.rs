@@ -129,12 +129,30 @@ pub fn parse(file: &[u8], pkg: &Package, export: &Export) -> Result<Texture> {
     let Some(payload) = file.get(export.serial_offset..end) else {
         bail!("unreal: export outside file");
     };
+    parse_payload(
+        payload,
+        export.serial_offset,
+        file.len(),
+        pkg.summary.bulk_data_start,
+    )
+}
+
+/// [`parse`] from the export's own bytes: `payload` is the export, which starts at
+/// file offset `serial_offset` in a `file_len`-byte package whose bulk data starts at
+/// `bulk_data_start`. Reads nothing else, so the same export bytes give the same
+/// texture whether or not the rest of the file is at hand.
+pub fn parse_payload(
+    payload: &[u8],
+    serial_offset: usize,
+    file_len: usize,
+    bulk_data_start: usize,
+) -> Result<Texture> {
     let Some(len_at) = find_pixel_format(payload) else {
         bail!("unreal: no pixel format in export");
     };
     ensure!(len_at >= 12, "unreal: pixel format too early");
     // Reads are confined to the export so the parse depends on nothing outside it.
-    let mut r = Reader::new(&file[..end], export.serial_offset + len_at - 12);
+    let mut r = Reader::new(payload, len_at - 12);
     let size_x = dim(r.i32()?)?;
     let size_y = dim(r.i32()?)?;
     r.skip(4)?; // slices
@@ -156,14 +174,14 @@ pub fn parse(file: &[u8], pkg: &Package, export: &Export) -> Result<Texture> {
             (Location::Elsewhere, 0..0)
         } else if flags & BULK_AT_END != 0 {
             let start = usize::try_from(offset)?
-                .checked_add(pkg.summary.bulk_data_start)
-                .filter(|s| s.checked_add(size).is_some_and(|e| e <= file.len()));
+                .checked_add(bulk_data_start)
+                .filter(|s| s.checked_add(size).is_some_and(|e| e <= file_len));
             let Some(start) = start else {
                 bail!("unreal: end-of-file mip outside file");
             };
             (Location::EndOfFile, start..start + size)
         } else {
-            let start = r.pos();
+            let start = serial_offset + r.pos();
             r.skip(size)?;
             (Location::Inline, start..start + size)
         };

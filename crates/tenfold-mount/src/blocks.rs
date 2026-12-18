@@ -8,6 +8,14 @@
 //! job never delays a foreground read: the reader claims and decodes the block itself
 //! and the worker later skips it. Lock order where two are held: `inflight`, then
 //! `cache`. `jobs` is never held together with another lock.
+//!
+//! Files stored with the Unreal texture transform are read region by region: bytes
+//! outside every rewritten texture mip come straight from the blocks, and each mip a
+//! read overlaps is decoded whole (its stored bytes through the block cache, then
+//! inverted) into `regions`, a byte-capped least-recently-used cache. A region decodes
+//! once in a `OnceLock` cell, so concurrent first readers wait for one decode.
+//! `tables` and `regions` are never held together with another lock; a region decode
+//! runs with no lock held.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
@@ -15,8 +23,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use tenfold_store::order::Touch;
+use tenfold_store::unreal::transform::Region;
 use tenfold_store::{unreal, Store};
 
 use crate::hot::{self, HotList};
@@ -32,7 +41,7 @@ pub enum Origin {
     Foreground,
     /// Per-file or load-order read-ahead.
     ReadAhead,
-    /// Prewarm along the hot list (including finding untouched prefixes for it).
+    /// Prewarm along the hot list (including building region tables for it).
     Prewarm,
 }
 
@@ -66,6 +75,18 @@ pub struct Stats {
     pub whole_bytes: AtomicU64,
     /// Of `whole_files`: assembled from cached blocks instead of read from the packs.
     pub whole_cached: AtomicU64,
+    /// Transformed files whose region table was built.
+    pub region_tables: AtomicU64,
+    /// Transformed files without a region table: read whole past their prefix.
+    pub region_fallbacks: AtomicU64,
+    /// Texture regions decoded (stored bytes read and the transform undone).
+    pub region_decodes: AtomicU64,
+    pub region_bytes: AtomicU64,
+    /// Region lookups served from the region cache.
+    pub region_hits: AtomicU64,
+    /// Of `region_hits`: lookups that first waited for another thread's decode.
+    pub region_waits: AtomicU64,
+    pub region_errors: AtomicU64,
 }
 
 fn add(c: &AtomicU64, n: u64) {
@@ -121,6 +142,17 @@ impl Stats {
             g(&self.touched_blocks),
             mib(g(&self.touched_bytes))
         );
+        let _ = writeln!(
+            s,
+            "texture regions: {} decoded ({:.1} MiB), {} cache hits ({} after waiting for a decode in flight), errors {}; region tables for {} files, {} files without one",
+            g(&self.region_decodes),
+            mib(g(&self.region_bytes)),
+            g(&self.region_hits),
+            g(&self.region_waits),
+            g(&self.region_errors),
+            g(&self.region_tables),
+            g(&self.region_fallbacks)
+        );
         let _ = write!(
             s,
             "whole-file decodes: {} ({:.1} MiB), {} from cached blocks",
@@ -130,6 +162,19 @@ impl Stats {
         );
         s
     }
+}
+
+/// One texture region of a file, decoded once and shared by every reader of it
+/// (`None` if the decode failed).
+type RegionCell = Arc<OnceLock<Option<Arc<Vec<u8>>>>>;
+
+/// Decoded texture regions with a byte cap and least-recently-used eviction.
+struct RegionCache {
+    /// (file, region index) -> (cell, last use, bytes counted against `cap`; 0 until
+    /// the decode finished).
+    map: HashMap<(usize, usize), (RegionCell, u64, usize)>,
+    bytes: usize,
+    cap: usize,
 }
 
 /// Decoded blocks with a byte cap and least-recently-used eviction.
@@ -175,6 +220,9 @@ pub struct Blocks {
     window: usize,
     /// Per transformed file: how many leading bytes the transform never changes.
     prefixes: Mutex<HashMap<usize, u64>>,
+    /// Per transformed file: its region table, or None when it cannot be built.
+    tables: Mutex<HashMap<usize, Option<Arc<Vec<Region>>>>>,
+    regions: Mutex<RegionCache>,
     stats: Stats,
     verbose: bool,
 }
@@ -204,9 +252,21 @@ impl Blocks {
             prewarm: OnceLock::new(),
             window,
             prefixes: Mutex::new(HashMap::new()),
+            tables: Mutex::new(HashMap::new()),
+            regions: Mutex::new(RegionCache {
+                map: HashMap::new(),
+                bytes: 0,
+                cap: cache_bytes,
+            }),
             stats,
             verbose,
         }
+    }
+
+    /// Cap the decoded texture-region cache at `bytes` (default: the block cache size).
+    pub fn with_region_cache(self, bytes: usize) -> Self {
+        lock(&self.regions).cap = bytes;
+        self
     }
 
     pub fn store(&self) -> &Store {
@@ -572,6 +632,222 @@ impl Blocks {
         p
     }
 
+    /// The region table of transformed file `file`, built once from its header and
+    /// texture exports read through the block cache (see
+    /// [`unreal::transform::region_table_from`]). None when it cannot be built: the
+    /// file is then read whole past its untouched prefix.
+    pub fn region_table(&self, file: usize, origin: Origin) -> Option<Arc<Vec<Region>>> {
+        if let Some(t) = lock(&self.tables).get(&file) {
+            return t.clone();
+        }
+        let table = self.build_table(file, origin).ok().map(Arc::new);
+        let counter = match &table {
+            Some(_) => &self.stats.region_tables,
+            None => &self.stats.region_fallbacks,
+        };
+        let mut tables = lock(&self.tables);
+        // Another thread may have built it meanwhile; keep the first and count once.
+        if let Some(t) = tables.get(&file) {
+            return t.clone();
+        }
+        add(counter, 1);
+        tables.insert(file, table.clone());
+        table
+    }
+
+    fn build_table(&self, file: usize, origin: Origin) -> Result<Vec<Region>> {
+        let size = self
+            .store
+            .index()
+            .files
+            .get(file)
+            .context("no such file")?
+            .size;
+        let starts = hot::chunk_starts(self.store.index(), file);
+        let len = usize::try_from(size)?;
+        unreal::transform::region_table_from(len, &mut |r| {
+            let mut buf = vec![0u8; r.len()];
+            self.read_exact(file, &starts, &mut buf, r.start as u64, origin)?;
+            Ok(buf)
+        })
+    }
+
+    /// Fill `buf` from the stored bytes of `file` at `offset`; short reads are errors.
+    fn read_exact(
+        &self,
+        file: usize,
+        starts: &[u64],
+        buf: &mut [u8],
+        offset: u64,
+        origin: Origin,
+    ) -> Result<usize> {
+        let (n, next) = self.read_range(file, starts, buf, offset, origin)?;
+        ensure!(n == buf.len(), "short read of file {file} at {offset}");
+        Ok(next)
+    }
+
+    /// Read transformed file `file` at `offset` with the transform undone, decoding only
+    /// the texture regions the read overlaps. Returns the bytes written (0 at or past
+    /// EOF) and the chunk index after the read, or None when the file has no region
+    /// table (the caller then falls back to the whole file).
+    pub fn read_transformed(
+        &self,
+        file: usize,
+        starts: &[u64],
+        buf: &mut [u8],
+        offset: u64,
+        origin: Origin,
+    ) -> Result<Option<(usize, usize)>> {
+        let Some(table) = self.region_table(file, origin) else {
+            return Ok(None);
+        };
+        let idx = self.store.index();
+        let f = idx.files.get(file).context("no such file")?;
+        if offset >= f.size || starts.len() != f.chunks.len() + 1 {
+            return Ok(Some((0, f.chunks.len())));
+        }
+        let end = offset.saturating_add(buf.len() as u64).min(f.size);
+        let at = |pos: u64| (pos - offset) as usize;
+        let mut pos = offset;
+        let first = table.partition_point(|r| r.range.end as u64 <= offset);
+        for (i, r) in table.iter().enumerate().skip(first) {
+            let (rs, re) = (r.range.start as u64, r.range.end as u64);
+            if rs >= end {
+                break;
+            }
+            if pos < rs {
+                self.read_exact(file, starts, &mut buf[at(pos)..at(rs)], pos, origin)?;
+                pos = rs;
+            }
+            let data = self.region(file, i, r, starts, origin)?;
+            let to = end.min(re);
+            let src = data
+                .get((pos - rs) as usize..(to - rs) as usize)
+                .context("region shorter than its range")?;
+            buf[at(pos)..at(to)].copy_from_slice(src);
+            pos = to;
+        }
+        if pos < end {
+            self.read_exact(file, starts, &mut buf[at(pos)..at(end)], pos, origin)?;
+        }
+        let next = starts.partition_point(|&s| s < end).min(f.chunks.len());
+        Ok(Some((at(end), next)))
+    }
+
+    /// Region `i` (`r`) of transformed file `file`, decoded: from the region cache, by
+    /// waiting for a decode in progress, or by decoding it on this thread.
+    fn region(
+        &self,
+        file: usize,
+        i: usize,
+        r: &Region,
+        starts: &[u64],
+        origin: Origin,
+    ) -> Result<Arc<Vec<u8>>> {
+        let tick = self.clock.fetch_add(1, Ordering::Relaxed);
+        let (cell, ready) = {
+            let mut c = lock(&self.regions);
+            let e = c
+                .map
+                .entry((file, i))
+                .or_insert_with(|| (RegionCell::default(), 0, 0));
+            e.1 = tick;
+            (e.0.clone(), e.0.get().is_some())
+        };
+        let mut ran = false;
+        let data = cell
+            .get_or_init(|| {
+                ran = true;
+                match self.decode_region(file, r, starts, origin) {
+                    Ok(d) => Some(Arc::new(d)),
+                    Err(e) => {
+                        if self.verbose {
+                            eprintln!("decode region {:?} of file {file}: {e:#}", r.range);
+                        }
+                        None
+                    }
+                }
+            })
+            .clone();
+        if !ran {
+            add(&self.stats.region_hits, 1);
+            if !ready {
+                add(&self.stats.region_waits, 1);
+            }
+        }
+        let mut c = lock(&self.regions);
+        let Some(data) = data else {
+            // Let a later read retry.
+            if c.map
+                .get(&(file, i))
+                .is_some_and(|e| Arc::ptr_eq(&e.0, &cell))
+            {
+                c.map.remove(&(file, i));
+            }
+            anyhow::bail!(
+                "texture region {:?} of file {file} failed to decode",
+                r.range
+            );
+        };
+        let counted = match c.map.get_mut(&(file, i)) {
+            Some(e) if e.2 == 0 && Arc::ptr_eq(&e.0, &cell) => {
+                e.2 = data.len();
+                true
+            }
+            _ => false,
+        };
+        if counted {
+            c.bytes += data.len();
+            while c.bytes > c.cap {
+                let Some((&old, _)) = c
+                    .map
+                    .iter()
+                    .filter(|(k, v)| **k != (file, i) && v.2 > 0)
+                    .min_by_key(|(_, v)| v.1)
+                else {
+                    break;
+                };
+                if let Some((_, _, n)) = c.map.remove(&old) {
+                    c.bytes -= n;
+                }
+            }
+        }
+        Ok(data)
+    }
+
+    /// Read the stored bytes of region `r` and undo the transform on them.
+    fn decode_region(
+        &self,
+        file: usize,
+        r: &Region,
+        starts: &[u64],
+        origin: Origin,
+    ) -> Result<Vec<u8>> {
+        let result = (|| {
+            let mut planes = vec![0u8; r.range.len()];
+            self.read_exact(file, starts, &mut planes, r.range.start as u64, origin)?;
+            let mut out = vec![0u8; r.range.len()];
+            r.undo(&planes, &mut out)?;
+            Ok(out)
+        })();
+        match &result {
+            Ok(d) => {
+                add(&self.stats.region_decodes, 1);
+                add(&self.stats.region_bytes, d.len() as u64);
+            }
+            Err(_) => add(&self.stats.region_errors, 1),
+        }
+        result
+    }
+
+    /// Whether region `i` of `file` is in the region cache (decoded).
+    pub fn region_cached(&self, file: usize, i: usize) -> bool {
+        lock(&self.regions)
+            .map
+            .get(&(file, i))
+            .is_some_and(|e| e.2 > 0)
+    }
+
     /// File `file` built from cached blocks with its transform undone, or None if a
     /// block is not cached (or the transform fails to undo).
     pub fn assemble_file(&self, file: usize) -> Option<Vec<u8>> {
@@ -617,13 +893,13 @@ impl Blocks {
         Ok(data)
     }
 
-    /// Resolve `touches` to a hot list. Untouched prefixes of transformed files are
-    /// found first on up to `threads` threads (their head blocks land in the cache,
-    /// counted as prewarm).
+    /// Resolve `touches` to a hot list. Region tables of transformed files are built
+    /// first on up to `threads` threads (their header and texture-export blocks land
+    /// in the cache, counted as prewarm).
     pub fn resolve_hot(&self, touches: &[Touch], threads: usize) -> HotList {
         let idx = self.store.index();
         let paths = hot::path_map(idx);
-        let need = hot::prefix_files(idx, touches, &paths);
+        let need = hot::table_files(idx, touches, &paths);
         let next = AtomicUsize::new(0);
         std::thread::scope(|s| {
             for _ in 0..threads.clamp(1, need.len().max(1)) {
@@ -633,12 +909,12 @@ impl Blocks {
                     if self.stopping() {
                         break;
                     }
-                    self.untouched_prefix(file, Origin::Prewarm);
+                    self.region_table(file, Origin::Prewarm);
                 });
             }
         });
         hot::resolve(idx, touches, &paths, |file| {
-            self.untouched_prefix(file, Origin::Prewarm)
+            self.region_table(file, Origin::Prewarm)
         })
     }
 }
@@ -808,43 +1084,297 @@ mod tests {
         );
     }
 
-    #[test]
-    fn transformed_files_need_every_block_past_the_prefix() {
-        use tenfold_store::unreal::synth::texture_package;
-        use tenfold_store::unreal::texture::Bcn;
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("src");
-        fs::create_dir_all(&src).unwrap();
-        // Larger than HEAD_BYTES, so finding the prefix does not cache every block.
-        let pkg = texture_package(Bcn::Bc1, 1024, 1024, 5, 3);
-        assert!(pkg.len() as u64 > 2 * HEAD_BYTES);
-        fs::write(src.join("T.uasset"), &pkg).unwrap();
-        let store = store_of(&src, &tmp.path().join("store"), true);
-        let t = file(&store, "T.uasset");
-        assert_ne!(store.index().files[t].transform, 0);
-        let all = blocks_of(&store, t, 0, u64::MAX);
-        assert!(all.len() > 2, "{} blocks", all.len());
-        let blocks = Blocks::new(store, 64 << 20, 0, false);
+    use tenfold_store::unreal::package::Package;
+    use tenfold_store::unreal::synth::{textures_package, TextureSpec};
+    use tenfold_store::unreal::texture::Bcn;
+    use tenfold_store::unreal::transform::region_table;
 
-        let prefix = blocks.untouched_prefix(t, Origin::Prewarm);
-        assert!(prefix > 0 && prefix < pkg.len() as u64, "prefix {prefix}");
+    fn spec(kind: Bcn, width: u32, height: u32, eof_mips: usize) -> TextureSpec {
+        TextureSpec {
+            kind,
+            width,
+            height,
+            eof_mips,
+        }
+    }
+
+    /// A package with several textures of every kind whose mips span many 32 KiB
+    /// blocks, larger than `HEAD_BYTES`; small mips (left untransformed) sit between
+    /// transformed ones.
+    fn mixed_package() -> Vec<u8> {
+        textures_package(
+            &[
+                spec(Bcn::Bc1, 1024, 512, 3),
+                spec(Bcn::Bc3, 256, 256, 3),
+                spec(Bcn::Bc5, 256, 128, 2),
+                spec(Bcn::Bc4, 128, 128, 2),
+                spec(Bcn::Bc1, 1024, 256, 1),
+            ],
+            9,
+        )
+    }
+
+    /// A package whose export table lies past the header size it declares: it is
+    /// transformed (the whole-file parse works) but its region table cannot be built.
+    fn tables_past_header(pkg: &[u8]) -> Vec<u8> {
+        let s = Package::parse(pkg).unwrap().summary;
+        let mut out = pkg.to_vec();
+        // `total_header_size` follows the magic, four version fields and the (zero)
+        // custom version count.
+        let declared = i32::from_le_bytes(out[24..28].try_into().unwrap());
+        assert_eq!(declared as usize, s.total_header_size);
+        out[24..28].copy_from_slice(&(s.export_offset as i32).to_le_bytes());
+        out
+    }
+
+    /// A store holding `files` (name, bytes) with the Unreal transform.
+    fn transformed_store(tmp: &std::path::Path, files: &[(&str, &[u8])]) -> Store {
+        let src = tmp.join("src");
+        fs::create_dir_all(&src).unwrap();
+        for (name, data) in files {
+            fs::write(src.join(name), data).unwrap();
+        }
+        let store = store_of(&src, &tmp.join("store"), true);
+        assert!(store.index().files.iter().all(|f| f.transform != 0));
+        store
+    }
+
+    fn read(b: &Blocks, file: usize, offset: u64, len: usize) -> Vec<u8> {
+        let starts = hot::chunk_starts(b.store().index(), file);
+        let mut buf = vec![0u8; len];
+        let (n, _) = b
+            .read_transformed(file, &starts, &mut buf, offset, Origin::Foreground)
+            .unwrap()
+            .expect("region table");
+        buf.truncate(n);
+        buf
+    }
+
+    #[test]
+    fn transformed_reads_match_the_original_region_by_region() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg = mixed_package();
+        assert!(pkg.len() as u64 > 2 * HEAD_BYTES);
+        let table = region_table(&pkg);
+        assert!(table.len() >= 8, "{} regions", table.len());
+        let store = transformed_store(tmp.path(), &[("T.uasset", &pkg)]);
+        let t = file(&store, "T.uasset");
+        // A region cache of about two mips, so reads also evict and decode again.
+        let blocks = Blocks::new(store, 1 << 20, 0, false).with_region_cache(200_000);
+        let len = pkg.len() as u64;
+
+        let mut cases: Vec<(u64, usize)> = vec![(0, 1), (0, pkg.len()), (len - 1, 1)];
+        let prefix = table[0].range.start as u64;
+        for r in &table {
+            let (s, e) = (r.range.start as u64, r.range.end as u64);
+            cases.extend([
+                (s - 1, 2),                                       // straddles the region start
+                (e - 1, 2),                                       // straddles the region end
+                (s, (e - s) as usize),                            // exactly the region
+                (s + 5, 7),                                       // inside
+                (prefix - 300, (s + 10 - prefix + 300) as usize), // prefix into it
+            ]);
+        }
+        cases.push((len - 5000, 10_000)); // ends at EOF
+        cases.push((len + 10, 10)); // past EOF
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..300 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let off = seed % len;
+            let n = (seed >> 40) as usize % 70_000 + 1;
+            cases.push((off, n));
+        }
+        for (off, n) in cases {
+            let got = read(&blocks, t, off, n);
+            let o = (off as usize).min(pkg.len());
+            let e = (off as usize).saturating_add(n).min(pkg.len());
+            assert_eq!(got, pkg[o..e], "read {off}+{n}");
+        }
+        let s = blocks.stats();
+        assert_eq!(get(&s.region_tables), 1);
+        assert_eq!(get(&s.region_fallbacks), 0);
+        assert_eq!(get(&s.region_errors), 0);
+        assert_eq!(get(&s.whole_files), 0);
+        assert!(
+            lock(&blocks.regions).bytes
+                <= 200_000 + table.iter().map(|r| r.range.len()).max().unwrap()
+        );
+        println!("{}", s.report());
+    }
+
+    #[test]
+    fn a_read_decodes_only_the_regions_it_overlaps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg = mixed_package();
+        let table = region_table(&pkg);
+        let store = transformed_store(tmp.path(), &[("T.uasset", &pkg)]);
+        let t = file(&store, "T.uasset");
+        let blocks = Blocks::new(store, 64 << 20, 0, false);
+        let s = blocks.stats();
+
+        // The header: no region decoded.
+        let prefix = table[0].range.start;
+        assert_eq!(read(&blocks, t, 0, 4096), pkg[..4096]);
+        assert_eq!(get(&s.region_decodes), 0);
+
+        // One byte of the smallest mip decodes that mip alone.
+        let (small, r) = table
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, r)| r.range.len())
+            .unwrap();
+        let at = r.range.start + 100;
+        assert_eq!(read(&blocks, t, at as u64, 1), pkg[at..at + 1]);
+        assert_eq!(get(&s.region_decodes), 1);
+        assert_eq!(get(&s.region_bytes), r.range.len() as u64);
+        assert!(blocks.region_cached(t, small));
+        assert_eq!(
+            (0..table.len())
+                .filter(|&i| blocks.region_cached(t, i))
+                .count(),
+            1
+        );
+
+        // Reading through the largest mip in 4 KiB steps decodes it once.
+        let (big, r) = table
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, r)| r.range.len())
+            .unwrap();
+        let mut pos = r.range.start;
+        let mut steps = 0;
+        while pos < r.range.end {
+            let n = 4096.min(r.range.end - pos);
+            assert_eq!(read(&blocks, t, pos as u64, n), pkg[pos..pos + n]);
+            pos += n;
+            steps += 1;
+        }
+        assert!(blocks.region_cached(t, big));
+        assert_eq!(get(&s.region_decodes), 2);
+        assert_eq!(get(&s.region_hits), steps - 1);
+
+        // A read from the prefix into the first mip decodes that one too (if new).
+        let from = prefix - 64;
+        assert_eq!(read(&blocks, t, from as u64, 128), pkg[from..from + 128]);
+        let decoded: HashSet<usize> = [small, big, 0].into();
+        assert_eq!(get(&s.region_decodes), decoded.len() as u64);
+        assert_eq!(get(&s.whole_files), 0);
+    }
+
+    #[test]
+    fn concurrent_first_reads_of_a_region_share_one_decode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg = mixed_package();
+        let table = region_table(&pkg);
+        let store = transformed_store(tmp.path(), &[("T.uasset", &pkg)]);
+        let t = file(&store, "T.uasset");
+        let blocks = Arc::new(Blocks::new(store, 64 << 20, 0, false));
+        // Build the table first so every thread goes straight to the region.
+        assert!(blocks.region_table(t, Origin::Foreground).is_some());
+        let r = table.iter().max_by_key(|r| r.range.len()).unwrap().clone();
+        let pkg = Arc::new(pkg);
+        let threads: Vec<_> = (0..4)
+            .map(|k| {
+                let (b, pkg, r) = (blocks.clone(), pkg.clone(), r.clone());
+                std::thread::spawn(move || {
+                    let at = r.range.start + k * 1000;
+                    assert_eq!(read(&b, t, at as u64, 3000), pkg[at..at + 3000]);
+                })
+            })
+            .collect();
+        for th in threads {
+            th.join().unwrap();
+        }
+        let s = blocks.stats();
+        assert_eq!(get(&s.region_decodes), 1);
+        assert_eq!(get(&s.region_hits), 3);
+        assert!(get(&s.region_waits) <= 3);
+    }
+
+    #[test]
+    fn hot_list_takes_the_regions_a_range_overlaps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg = mixed_package();
+        let table = region_table(&pkg);
+        let store = transformed_store(tmp.path(), &[("T.uasset", &pkg)]);
+        let t = file(&store, "T.uasset");
+        let all = blocks_of(&store, t, 0, u64::MAX);
+        let blocks = Blocks::new(store, 64 << 20, 0, false);
+        let prefix = table[0].range.start as u64;
         let head = blocks_of(blocks.store(), t, 0, prefix);
         assert!(head.len() < all.len());
 
+        // Inside the prefix: those blocks only.
         let inside = blocks.resolve_hot(&[touch("t.UASSET", Some(0..prefix))], 2);
         assert_eq!(inside.blocks, head);
         assert_eq!(inside.whole_files, 0);
-        let past = blocks.resolve_hot(&[touch("T.uasset", Some(prefix - 1..prefix + 1))], 2);
-        assert_eq!(past.blocks, all);
-        assert_eq!(past.whole_files, 1);
 
-        // Whole-file decode: from the packs while blocks are missing, then from cache.
-        let w = blocks.decode_whole(t).unwrap();
-        assert_eq!(w, pkg);
+        // One byte past the prefix: the prefix range plus the whole first mip.
+        let first = table[0].range.end as u64;
+        let past = blocks.resolve_hot(&[touch("T.uasset", Some(prefix - 1..prefix + 1))], 2);
+        assert_eq!(past.blocks, blocks_of(blocks.store(), t, prefix - 1, first));
+        assert!(past.len() < all.len());
+        assert_eq!(past.whole_files, 0);
+
+        // A byte inside a later mip: that mip whole, nothing else.
+        let r = &table[table.len() - 2];
+        let (s, e) = (r.range.start as u64, r.range.end as u64);
+        let mid = blocks.resolve_hot(&[touch("T.uasset", Some(s + 10..s + 11))], 2);
+        assert_eq!(mid.blocks, blocks_of(blocks.store(), t, s, e));
+
+        // A whole-file touch is the whole file.
+        let whole = blocks.resolve_hot(&[touch("T.uasset", None)], 2);
+        assert_eq!(whole.blocks, all);
+        assert_eq!(whole.whole_files, 1);
+
+        // Prewarming the hot range makes the region read hit cached blocks.
         blocks.start_prewarm(past, u64::MAX);
         drain(&blocks);
-        assert_eq!(blocks.decode_whole(t).unwrap(), pkg);
+        let before = get(&blocks.stats().fg_blocks);
+        let at = table[0].range.start + 7;
+        assert_eq!(read(&blocks, t, at as u64, 100), pkg[at..at + 100]);
+        assert_eq!(
+            get(&blocks.stats().fg_blocks),
+            before,
+            "no foreground decode"
+        );
+    }
+
+    #[test]
+    fn files_without_a_region_table_fall_back_to_whole_file_reads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg = tables_past_header(&mixed_package());
+        let store = transformed_store(tmp.path(), &[("T.uasset", &pkg)]);
+        let t = file(&store, "T.uasset");
+        let all = blocks_of(&store, t, 0, u64::MAX);
+        let blocks = Blocks::new(store, 64 << 20, 0, false);
+        let starts = hot::chunk_starts(blocks.store().index(), t);
+        let mut buf = vec![0u8; 100];
+        assert!(blocks
+            .read_transformed(t, &starts, &mut buf, 0, Origin::Foreground)
+            .unwrap()
+            .is_none());
         let s = blocks.stats();
+        assert_eq!((get(&s.region_tables), get(&s.region_fallbacks)), (0, 1));
+        // Asked again: the failure is cached, not rebuilt or counted twice.
+        assert!(blocks.region_table(t, Origin::Foreground).is_none());
+        assert_eq!(get(&s.region_fallbacks), 1);
+
+        // The hot list takes the whole file for a ranged touch.
+        let hot = blocks.resolve_hot(&[touch("T.uasset", Some(0..10))], 2);
+        assert_eq!(hot.blocks, all);
+        assert_eq!(hot.whole_files, 1);
+
+        // Whole-file decode: from the packs while blocks are missing, then from cache;
+        // the untouched prefix still serves header reads.
+        assert!(blocks.untouched_prefix(t, Origin::Foreground) > 0);
+        assert_eq!(blocks.decode_whole(t).unwrap(), pkg);
+        blocks.start_prewarm(hot, u64::MAX);
+        drain(&blocks);
+        assert_eq!(blocks.decode_whole(t).unwrap(), pkg);
         assert_eq!((get(&s.whole_files), get(&s.whole_cached)), (2, 1));
+        assert_eq!(get(&s.region_decodes), 0);
     }
 }

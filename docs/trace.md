@@ -76,10 +76,15 @@ chunk lists, then fetches the hot chunks in batches of about the batch size, rea
 those byte ranges, and checks each against its planned BLAKE3 hash. A file that changes
 during ingest is an error. Traced files are therefore read twice, plus their hot ranges.
 
-With `--unreal`, a transformed texture package changes only after its untouched prefix
-(`unreal::transform::untouched_prefix`), and the mount decodes the whole file for a read
-past that prefix. So if any range of a transformed file ends past its prefix, the whole
-file is hot (at its first trace line); otherwise its ranges are used as they are.
+With `--unreal`, a transformed texture package differs from the original only inside
+its rewritten texture mips (its *regions*, `unreal::transform::region_table`), and the
+mount undoes the transform one whole region at a time. So a range of a transformed file
+is widened to the full extent of every region it overlaps
+(`unreal::transform::read_extent`, the same function the mount's hot list uses), and
+its chunks are hot from that line on; offsets outside regions map 1:1. A line without a
+range still means the whole file. If a transformed file's region table cannot be built
+(`region_table_head` fails, for example a package whose tables lie past its declared
+header), the mount reads it whole, so any range makes the whole file hot.
 
 The report prints a `hot:` line: trace lines matched, paths not found, hot bytes before
 and after compression, and the number of hot blocks.

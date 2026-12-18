@@ -16,7 +16,7 @@ small stores built in temp directories.
 | `--writable <path>=<folder>` | none | Map a folder inside the mount to a real, writable folder (game saves). Repeatable. |
 | `--extra-file <path>=<text>` | none | Extra in-memory read-only file. Repeatable. |
 | `--cache-mib N` | 2048 | Shared decoded-block cache. |
-| `--file-cache-mib N` | 1024 | Cache of whole decoded files stored with the Unreal texture transform. |
+| `--file-cache-mib N` | 1024 | Cache of decoded texture mips of files stored with the Unreal texture transform (and of whole decoded files for packages without a region table). |
 | `--trace <file>` | off | Append the byte ranges served, in first-read order (below). |
 | `--prewarm <file>` | off | Trace to prewarm from at mount (below). |
 | `--prewarm-mib N` | half of `--cache-mib` | Decoded bytes prewarm may put in the cache. Capped at `--cache-mib`. |
@@ -31,7 +31,7 @@ Every read of a store file is logged at 64 KiB page granularity. The read's page
 (clamped to the file size) that were not logged before for that file are written as
 `path<TAB>offset<TAB>length` lines, consecutive new pages of one read coalesced into one
 line. Each (file, page) is logged once, so lines are in first-read order. The offsets
-are the ones the program asked for, also for files stored with a whole-file transform.
+are the ones the program asked for, also for files stored with the texture transform.
 The line format is `tenfold_store::order::trace_line`, and `parse_trace` reads it back.
 
 The file is opened for append, so several runs can be recorded into one file. Lines
@@ -50,12 +50,14 @@ list**: the store blocks the traced reads need, in first-use order, each block o
   counted. A line without a range means the whole file.
 - A range maps to the chunks it overlaps (through the file's chunk starts) and the
   chunks to their blocks.
-- For a file stored with a whole-file transform (`FileEntry.transform != 0`), reads
-  that end at or before the file's untouched prefix are served from its blocks, but any
-  read past it makes the mount decode the whole file. So a range that ends past the
-  prefix puts every block of the file on the hot list. Finding the prefix decodes the
-  file's head; this runs on `--bg-threads` threads before the hot list is built, and
-  those head blocks land in the cache (counted as prewarm).
+- For a file stored with the Unreal texture transform (`FileEntry.transform != 0`),
+  the mount undoes the transform one whole texture mip (region) at a time (see below).
+  So a range also needs the full extent of every region it overlaps
+  (`unreal::transform::read_extent`, the same rule as the ingest hot pass). Building a
+  file's region table reads its header and texture exports; this runs on
+  `--bg-threads` threads before the hot list is built, and those blocks land in the
+  cache (counted as prewarm). A file whose table cannot be built is read whole, so any
+  range of it puts every block of the file on the hot list.
 
 The background workers then decode the hot list in order into the shared cache, until
 the decoded size of the leading hot blocks would exceed `--prewarm-mib`. The mount does
@@ -96,9 +98,27 @@ claims and decodes it itself, and the worker later skips it. So a foreground rea
 waits behind queued work for other blocks. Where two locks are held, the order is
 `inflight`, then `cache`; the job queue lock is never held with another.
 
-Whole-file decodes of transformed files take their blocks from the shared cache when
-every block is cached (for example after prewarm), and otherwise read the packs with
-the store's parallel reader.
+## Files stored with the Unreal texture transform
+
+With `--unreal`, a package's end-of-file BCn texture mips are stored as byte planes,
+each mip (a *region*) in place and invertible on its own. The first read of such a file
+builds its region table once (`unreal::transform::region_table_from`, cached per file):
+it reads the summary, the header and the payload of each `Texture2D` export through the
+block cache, never bulk data. A read is then served piece by piece: bytes outside every
+region straight from the blocks, and for each region it overlaps, that region decoded
+whole (its stored bytes read through the block cache, then inverted) and the requested
+part copied. Decoded regions stay in a least-recently-used cache capped at
+`--file-cache-mib`, so sequential reads through a large mip decode it once. A region
+decodes in a once-cell: concurrent first reads of it wait for one decode, and a failed
+decode is dropped so a later read retries. The region cache and table locks are never
+held together with another lock, and no lock is held while a region decodes.
+
+If the table cannot be built (a read error, or a package whose tables are not inside
+its declared header), the file falls back to the old rule: reads inside its untouched
+prefix come from the blocks, any other read decodes the whole file into a separate
+whole-file cache, also capped at `--file-cache-mib`. Whole-file decodes take their
+blocks from the shared cache when every block is cached (for example after prewarm),
+and otherwise read the packs with the store's parallel reader.
 
 ## Counters printed at unmount
 
@@ -107,6 +127,7 @@ foreground reads: <reads> (<MiB>)
 block cache: <hits> hits (<n> after waiting for a decode in flight), <misses> misses
 blocks decoded: foreground <n> (<MiB>), read-ahead <n> (<MiB>), prewarm <n> (<MiB>), errors <n>
 prewarm: hot list <n> blocks (<MiB>), <n> within budget, <seconds | not finished>; paged in <n> more (<MiB> compressed)
+texture regions: <n> decoded (<MiB>), <n> cache hits (<n> after waiting for a decode in flight), errors <n>; region tables for <n> files, <n> files without one
 whole-file decodes: <n> (<MiB>), <n> from cached blocks
 ```
 
@@ -115,13 +136,17 @@ whole-file decodes: <n> (<MiB>), <n> from cached blocks
   cache, possibly after waiting for a background decode that was already running. A
   miss was decoded on the reading thread: this is the latency the program felt.
 - **blocks decoded**: decodes by origin. Foreground equals misses. Read-ahead covers
-  both per-file and load-order read-ahead. Prewarm includes the head blocks decoded to
-  find untouched prefixes.
+  both per-file and load-order read-ahead. Prewarm includes the blocks decoded to build
+  region tables for the hot list.
 - **prewarm**: hot-list size, how many leading blocks fit the budget, and the time
   from the hot list being ready to the last budgeted block being done. "Paged in" is
   the compressed-byte touch past the budget.
-- **whole-file decodes**: transformed files decoded whole, and how many of those were
-  assembled from cached blocks.
+- **texture regions**: mips of transformed files decoded (stored bytes read and the
+  transform undone) and their size, lookups served from the region cache (some after
+  waiting for another reader's decode), failed decodes, and how many files got a region
+  table or fell back to whole-file reads.
+- **whole-file decodes**: transformed files without a region table decoded whole, and
+  how many of those were assembled from cached blocks.
 
 Nothing is printed per read unless `--verbose` is set.
 

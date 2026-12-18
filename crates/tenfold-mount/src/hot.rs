@@ -3,9 +3,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::Arc;
 
 use tenfold_store::index::Index;
 use tenfold_store::order::Touch;
+use tenfold_store::unreal;
+use tenfold_store::unreal::transform::Region;
 
 /// Blocks in the order a recorded load first needs them.
 #[derive(Debug, Default)]
@@ -18,7 +21,8 @@ pub struct HotList {
     pub unmatched: usize,
     /// Trace lines that matched a file but no bytes of it (empty file, range past EOF).
     pub empty: usize,
-    /// Transformed files that needed every block (a range past the untouched prefix).
+    /// Transformed files that needed every block: a whole-file touch, or a ranged touch
+    /// of a file without a region table.
     pub whole_files: usize,
 }
 
@@ -107,12 +111,8 @@ pub fn path_map(index: &Index) -> HashMap<String, usize> {
 }
 
 /// Transformed files that some ranged touch reads, in first-touch order: the files
-/// whose untouched prefix [`resolve`] will ask for.
-pub fn prefix_files(
-    index: &Index,
-    touches: &[Touch],
-    paths: &HashMap<String, usize>,
-) -> Vec<usize> {
+/// whose region table [`resolve`] will ask for.
+pub fn table_files(index: &Index, touches: &[Touch], paths: &HashMap<String, usize>) -> Vec<usize> {
     let mut seen = HashSet::new();
     touches
         .iter()
@@ -123,21 +123,23 @@ pub fn prefix_files(
 }
 
 /// Resolve `touches` to a hot list. Paths match case-insensitively; ranges are
-/// clamped to the file and mapped to the blocks of the chunks they overlap. A file
-/// stored with a whole-file transform is read whole by the mount once a read ends past
-/// its untouched prefix, so such a range needs every block of the file; `prefix` gives
-/// that prefix (0 = unknown, so every range needs the whole file). Unknown paths and
-/// empty ranges are counted and skipped.
+/// clamped to the file and mapped to the blocks of the chunks they overlap. In a file
+/// stored with the Unreal texture transform the mount undoes one whole texture region
+/// at a time, so a range also needs every region it overlaps, whole
+/// ([`unreal::transform::read_extent`], the rule the ingest hot pass uses too);
+/// `regions` gives a file's region table (None = unknown: the mount reads the file
+/// whole, so every range needs every block). Unknown paths and empty ranges are
+/// counted and skipped.
 pub fn resolve(
     index: &Index,
     touches: &[Touch],
     paths: &HashMap<String, usize>,
-    mut prefix: impl FnMut(usize) -> u64,
+    mut regions: impl FnMut(usize) -> Option<Arc<Vec<Region>>>,
 ) -> HotList {
     let mut list = HotList::default();
     let mut seen = HashSet::new();
     let mut starts: HashMap<usize, Vec<u64>> = HashMap::new();
-    let mut prefixes: HashMap<usize, u64> = HashMap::new();
+    let mut tables: HashMap<usize, Option<Arc<Vec<Region>>>> = HashMap::new();
     let mut whole: HashSet<usize> = HashSet::new();
     for t in touches {
         let Some(&file) = paths.get(&path_key(&t.path)) else {
@@ -154,10 +156,10 @@ pub fn resolve(
             continue;
         }
         if f.transform != 0 && r != (0..f.size) {
-            let p = *prefixes.entry(file).or_insert_with(|| prefix(file));
-            if r.end > p {
-                r = 0..f.size;
-            }
+            r = match tables.entry(file).or_insert_with(|| regions(file)) {
+                Some(t) => unreal::transform::read_extent(t, r),
+                None => 0..f.size,
+            };
         }
         if f.transform != 0 && r == (0..f.size) && whole.insert(file) {
             list.whole_files += 1;
@@ -250,7 +252,7 @@ mod tests {
         let text = "\u{0}\t\t\n../../x\t1\t2\nData/A.bin\t18446744073709551615\t1\n\
                     Data/A.bin\t1\t18446744073709551615\n///\nDATA//A.BIN\t599999\t99\n";
         let touches = tenfold_store::order::parse_trace(text);
-        let list = resolve(store.index(), &touches, &path_map(store.index()), |_| 0);
+        let list = resolve(store.index(), &touches, &path_map(store.index()), |_| None);
         let a = file(&store, "Data/A.bin");
         // Overflowing ranges mean the whole file; the last line is a tail range.
         assert_eq!(list.blocks, blocks_of(&store, a, 0, u64::MAX));

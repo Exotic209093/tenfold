@@ -39,6 +39,17 @@ split into planes (colour endpoints, colour indices, alpha endpoints, alpha indi
 Header and export bytes are untouched, so apply and undo find the same regions without
 side data. The index stores a per-file `transform` byte (index magic v2; v1 still reads).
 
+Each mip (region) inverts on its own. The region table needs only the header
+(`total_header_size` bytes: summary and name/import/export tables) and the payloads of
+the `Texture2D` exports, never bulk data, so in cooked packages (exports before
+`bulk_data_start`) the untouched prefix is enough to build it
+(`transform::region_table_head`). It is not guaranteed by the parser alone: an export
+lying past `bulk_data_start` needs bytes past the prefix (still untouched, so
+`region_table_from` reads them from the stored file), and a package whose tables run past
+its declared header size gets no table (an error, and readers fall back to the whole
+file). A table built this way always equals the whole-file one. The mount uses it to
+decode only the mips a read overlaps (`docs/mount.md`).
+
 Gain on 500 `.uasset` files at tfz:5: BC1 -3.1%, BC3 -9.9%, BC5 -4.7%, overall -5.5%
 (219.1 → 207.1 MiB). Delta-coding endpoints across neighbouring blocks and per-byte
 selector planes added nothing or made it worse, so plain plane separation is used.

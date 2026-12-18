@@ -258,10 +258,12 @@ impl Writer {
     /// the range (all chunks for a whole-file touch; a range past the end is clamped)
     /// are appended unless already stored. No file entries are created: the normal
     /// pass that follows finds these chunks in `known` and only records them. With the
-    /// Unreal transform, a transformed file is hot as a whole (at its first touch) if
-    /// any of its ranges ends past [`unreal::transform::untouched_prefix`], because
-    /// the mount decodes the whole file for such a read; otherwise its ranges are used
-    /// as they are (offsets in the untouched prefix map 1:1).
+    /// Unreal transform, a range of a transformed file is widened by
+    /// [`unreal::transform::read_extent`] to every texture-mip region it overlaps,
+    /// because the mount undoes the transform one whole region at a time (offsets
+    /// outside regions map 1:1); the mount's hot list uses the same function. If the
+    /// region table of such a file cannot be built, a ranged touch makes the whole file
+    /// hot, as the mount then decodes it whole.
     ///
     /// Ordering guarantee: hot chunks are stored exactly in first-touch order across
     /// files (header of A, header of B, body of A), whatever `batch_bytes` is. The open
@@ -270,7 +272,8 @@ impl Writer {
     ///
     /// Memory bound: (1) plan: traced files are read and chunked in parallel batches of
     /// about `batch_bytes` (as `add_batched`), keeping only their chunk lists (about 48
-    /// bytes per chunk), from which the ordered list of hot chunks is built. (2) fetch:
+    /// bytes per chunk) and, for transformed files, their region tables (about 40
+    /// bytes per texture mip), from which the ordered list of hot chunks is built. (2) fetch:
     /// that list is walked in windows of about `batch_bytes` of chunk data; each window
     /// reads only its chunks' byte ranges (adjacent chunks of a file in one read), or
     /// the whole file where the stored bytes are a transform of it (that file's size
@@ -289,19 +292,15 @@ impl Writer {
         let pack_before = self.pack_bytes;
         let unique_before = self.report.unique_bytes;
 
-        // Traced files in first-touch order, with the furthest byte any touch reaches.
+        // Traced files in first-touch order.
         let mut order = Vec::new();
-        let mut reach: HashMap<usize, u64> = HashMap::new();
+        let mut traced = HashSet::new();
         for t in &touches {
-            let end = t.range.as_ref().map_or(u64::MAX, |r| r.end);
-            reach
-                .entry(t.file)
-                .and_modify(|m| *m = (*m).max(end))
-                .or_insert_with(|| {
-                    order.push(t.file);
-                    end
-                });
+            if traced.insert(t.file) {
+                order.push(t.file);
+            }
         }
+        drop(traced);
 
         // Plan: chunk lists of the traced files, a batch at a time.
         let sizes: Vec<u64> = order.iter().map(|&f| src.size(f)).collect();
@@ -314,9 +313,10 @@ impl Writer {
             for (&f, p) in order[batch].iter().zip(prepared) {
                 // Unreadable now: the normal pass counts it as skipped.
                 let Some(p) = p? else { continue };
-                let whole = p.transform != 0
-                    && reach[&f]
-                        > unreal::transform::untouched_prefix(&p.data, p.data.len()) as u64;
+                // The same table the mount builds from the stored bytes; without one,
+                // every chunk of the file is hot.
+                let regions = (p.transform != 0)
+                    .then(|| unreal::transform::region_table_head(&p.data, p.data.len()).ok());
                 plans.insert(
                     f,
                     HotPlan {
@@ -326,7 +326,7 @@ impl Writer {
                             .map(|&(off, len, hash)| (off as u64, len as u32, hash))
                             .collect(),
                         full: p.transform != 0 || !src.ranged(f),
-                        whole,
+                        regions,
                     },
                 );
             }
@@ -343,15 +343,23 @@ impl Writer {
             if done.contains(&t.file) {
                 continue;
             }
-            let picked = match (&t.range, plan.whole) {
-                (Some(r), false) => {
+            // A range of a transformed file also needs every region it overlaps whole.
+            let range = match (&t.range, &plan.regions) {
+                (Some(r), None) => Some(r.clone()),
+                (Some(r), Some(Some(table))) => {
+                    Some(unreal::transform::read_extent(table, r.clone()))
+                }
+                (None, _) | (Some(_), Some(None)) => None,
+            };
+            let picked = match &range {
+                Some(r) => {
                     let lo = plan
                         .chunks
                         .partition_point(|c| c.0 + u64::from(c.1) <= r.start);
                     let hi = plan.chunks.partition_point(|c| c.0 < r.end).max(lo);
                     &plan.chunks[lo..hi]
                 }
-                _ => {
+                None => {
                     done.insert(t.file);
                     &plan.chunks[..]
                 }
@@ -787,8 +795,9 @@ struct HotPlan {
     /// The stored bytes must be rebuilt from the whole file (transform, or a source
     /// that cannot read ranges of it).
     full: bool,
-    /// Every chunk is hot (transformed file read past its untouched prefix).
-    whole: bool,
+    /// Transformed file: its region table, or `Some(None)` when it cannot be built (a
+    /// ranged touch then makes every chunk hot). `None` for an untransformed file.
+    regions: Option<Option<Vec<unreal::transform::Region>>>,
 }
 
 /// One chunk the hot pass stores: where it is in the stored bytes of `file`.

@@ -1,8 +1,8 @@
 //! Synthetic cooked `Texture2D` packages for tests and benchmarks (no game data needed).
 //!
 //! Layout matches the ARK packages the parser targets: header with name/import/export
-//! tables, one `Texture2D` export holding the platform data, and the large mips as
-//! `PayloadAtEndOfFile` bulk data after the exports.
+//! tables, `Texture2D` exports holding the platform data (one per texture), and the
+//! large mips as `PayloadAtEndOfFile` bulk data after the exports.
 
 use super::texture::Bcn;
 
@@ -69,9 +69,34 @@ fn pixel_format_name(kind: Bcn) -> &'static str {
     }
 }
 
+/// One `Texture2D` of a synthetic package: `width` x `height` with a full mip chain,
+/// the first `eof_mips` levels stored at the end of the file and the rest inline.
+#[derive(Clone, Copy, Debug)]
+pub struct TextureSpec {
+    pub kind: Bcn,
+    pub width: u32,
+    pub height: u32,
+    pub eof_mips: usize,
+}
+
 /// Build a package with one `Texture2D` of `width` x `height` and a full mip chain.
 /// The first `eof_mips` levels are stored at the end of the file, the rest inline.
 pub fn texture_package(kind: Bcn, width: u32, height: u32, eof_mips: usize, seed: u64) -> Vec<u8> {
+    textures_package(
+        &[TextureSpec {
+            kind,
+            width,
+            height,
+            eof_mips,
+        }],
+        seed,
+    )
+}
+
+/// Build a package with one `Texture2D` export per spec, in order. The export payloads
+/// follow the header back to back; the end-of-file mips of every texture follow them,
+/// texture by texture. With one spec this is exactly [`texture_package`].
+pub fn textures_package(specs: &[TextureSpec], seed: u64) -> Vec<u8> {
     const NAMES: [&str; 7] = [
         "/Game/Synth",
         "/Script/CoreUObject",
@@ -81,45 +106,55 @@ pub fn texture_package(kind: Bcn, width: u32, height: u32, eof_mips: usize, seed
         "Texture2D",
         "Synth",
     ];
-    let mut mips = Vec::new();
-    let (mut w, mut h) = (width.max(1), height.max(1));
-    loop {
-        let blocks = (w as usize).div_ceil(4) * (h as usize).div_ceil(4);
-        mips.push((w, h, bcn_blocks(kind, blocks, seed + mips.len() as u64)));
-        if w == 1 && h == 1 {
-            break;
-        }
-        w = (w / 2).max(1);
-        h = (h / 2).max(1);
-    }
-
-    // Export payload.
-    let mut payload = vec![0u8; 4];
-    put_i32(&mut payload, 0); // skip offset
-    put_i32(&mut payload, width as i32);
-    put_i32(&mut payload, height as i32);
-    put_i32(&mut payload, 1); // slices
-    put_fstring(&mut payload, pixel_format_name(kind));
-    put_i32(&mut payload, 0); // first mip
-    put_i32(&mut payload, mips.len() as i32);
+    // Export payloads (end-of-file mip offsets relative to the shared bulk data).
+    let mut payloads = Vec::new();
     let mut bulk = Vec::new();
-    for (i, (w, h, data)) in mips.iter().enumerate() {
-        put_i32(&mut payload, 1); // cooked
-        let at_end = i < eof_mips;
-        put_i32(&mut payload, if at_end { 1 } else { 0x40 });
-        put_i32(&mut payload, data.len() as i32);
-        put_i32(&mut payload, data.len() as i32);
-        let offset = if at_end { bulk.len() as i64 } else { 0 };
-        payload.extend_from_slice(&offset.to_le_bytes());
-        if at_end {
-            bulk.extend_from_slice(data);
-        } else {
-            payload.extend_from_slice(data);
+    for (t, spec) in specs.iter().enumerate() {
+        // The first texture uses `seed` as is, so one spec reproduces `texture_package`.
+        let seed = seed + 1000 * t as u64;
+        let mut mips = Vec::new();
+        let (mut w, mut h) = (spec.width.max(1), spec.height.max(1));
+        loop {
+            let blocks = (w as usize).div_ceil(4) * (h as usize).div_ceil(4);
+            mips.push((
+                w,
+                h,
+                bcn_blocks(spec.kind, blocks, seed + mips.len() as u64),
+            ));
+            if w == 1 && h == 1 {
+                break;
+            }
+            w = (w / 2).max(1);
+            h = (h / 2).max(1);
         }
-        put_i32(&mut payload, *w as i32);
-        put_i32(&mut payload, *h as i32);
+
+        let mut payload = vec![0u8; 4];
+        put_i32(&mut payload, 0); // skip offset
+        put_i32(&mut payload, spec.width as i32);
+        put_i32(&mut payload, spec.height as i32);
+        put_i32(&mut payload, 1); // slices
+        put_fstring(&mut payload, pixel_format_name(spec.kind));
+        put_i32(&mut payload, 0); // first mip
+        put_i32(&mut payload, mips.len() as i32);
+        for (i, (w, h, data)) in mips.iter().enumerate() {
+            put_i32(&mut payload, 1); // cooked
+            let at_end = i < spec.eof_mips;
+            put_i32(&mut payload, if at_end { 1 } else { 0x40 });
+            put_i32(&mut payload, data.len() as i32);
+            put_i32(&mut payload, data.len() as i32);
+            let offset = if at_end { bulk.len() as i64 } else { 0 };
+            payload.extend_from_slice(&offset.to_le_bytes());
+            if at_end {
+                bulk.extend_from_slice(data);
+            } else {
+                payload.extend_from_slice(data);
+            }
+            put_i32(&mut payload, *w as i32);
+            put_i32(&mut payload, *h as i32);
+        }
+        payload.extend_from_slice(&[0; 8]);
+        payloads.push(payload);
     }
-    payload.extend_from_slice(&[0; 8]);
 
     // Summary with placeholders for the offsets patched below.
     let mut h = Vec::new();
@@ -134,7 +169,7 @@ pub fn texture_package(kind: Bcn, width: u32, height: u32, eof_mips: usize, seed
     put_i32(&mut h, NAMES.len() as i32);
     let name_off_at = h.len();
     put_i32(&mut h, 0);
-    put_i32(&mut h, 1); // exports
+    put_i32(&mut h, specs.len() as i32); // exports
     let export_off_at = h.len();
     put_i32(&mut h, 0);
     put_i32(&mut h, 2); // imports
@@ -147,7 +182,7 @@ pub fn texture_package(kind: Bcn, width: u32, height: u32, eof_mips: usize, seed
     put_i32(&mut h, 0); // thumbnail table
     h.extend_from_slice(&[7; 16]); // guid
     put_i32(&mut h, 1); // generations
-    put_i32(&mut h, 1);
+    put_i32(&mut h, specs.len() as i32);
     put_i32(&mut h, NAMES.len() as i32);
     h.extend_from_slice(&[0; 10]); // engine version
     put_i32(&mut h, 0); // empty branch
@@ -174,13 +209,17 @@ pub fn texture_package(kind: Bcn, width: u32, height: u32, eof_mips: usize, seed
         put_i32(&mut h, 0);
     }
     let export_offset = h.len();
-    for v in [-1, 0, 0, 6, 0, 0] {
-        put_i32(&mut h, v); // class, super, outer, name, name number, flags
+    let mut serial_at = Vec::new();
+    for (t, payload) in payloads.iter().enumerate() {
+        // class, super, outer, name "Synth", name number (Synth, Synth_0, ...), flags
+        for v in [-1, 0, 0, 6, t as i32, 0] {
+            put_i32(&mut h, v);
+        }
+        put_i32(&mut h, payload.len() as i32);
+        serial_at.push(h.len());
+        put_i32(&mut h, 0);
+        h.extend_from_slice(&[0; 36]);
     }
-    put_i32(&mut h, payload.len() as i32);
-    let serial_at = h.len();
-    put_i32(&mut h, 0);
-    h.extend_from_slice(&[0; 36]);
     let depends_offset = h.len();
     let header_size = h.len();
 
@@ -189,12 +228,18 @@ pub fn texture_package(kind: Bcn, width: u32, height: u32, eof_mips: usize, seed
     patch_i32(&mut h, export_off_at, export_offset as i32);
     patch_i32(&mut h, import_off_at, import_offset as i32);
     patch_i32(&mut h, depends_at, depends_offset as i32);
-    patch_i32(&mut h, serial_at, header_size as i32);
+    let mut at = header_size;
+    for (s, payload) in serial_at.iter().zip(&payloads) {
+        patch_i32(&mut h, *s, at as i32);
+        at += payload.len();
+    }
     patch_i32(&mut h, tail_at, header_size as i32 - 4);
-    let bulk_start = header_size + payload.len();
+    let bulk_start = at;
     h[tail_at + 4..tail_at + 12].copy_from_slice(&(bulk_start as i64).to_le_bytes());
 
-    h.extend_from_slice(&payload);
+    for payload in &payloads {
+        h.extend_from_slice(payload);
+    }
     h.extend_from_slice(&bulk);
     h
 }
@@ -220,5 +265,51 @@ mod tests {
             assert_eq!(mips.len(), 7);
             assert_eq!(mips[0].blocks_x, 25);
         }
+    }
+
+    #[test]
+    fn several_textures_parse_in_order() {
+        let specs = [
+            TextureSpec {
+                kind: Bcn::Bc1,
+                width: 64,
+                height: 32,
+                eof_mips: 2,
+            },
+            TextureSpec {
+                kind: Bcn::Bc5,
+                width: 16,
+                height: 16,
+                eof_mips: 1,
+            },
+            TextureSpec {
+                kind: Bcn::Bc3,
+                width: 8,
+                height: 8,
+                eof_mips: 0,
+            },
+        ];
+        let file = textures_package(&specs, 4);
+        let pkg = Package::parse(&file).unwrap();
+        assert_eq!(pkg.exports.len(), 3);
+        let (tex, errors) = probe::textures(&file, &pkg);
+        assert!(errors.is_empty(), "{errors:?}");
+        let formats: Vec<&str> = tex
+            .iter()
+            .map(|t| t.texture.pixel_format.as_str())
+            .collect();
+        assert_eq!(formats, ["PF_DXT1", "PF_BC5", "PF_DXT5"]);
+        // End-of-file mips follow every export, texture by texture, without overlap.
+        let mut eof: Vec<_> = tex
+            .iter()
+            .flat_map(|t| &t.texture.mips)
+            .filter(|m| m.location == crate::unreal::texture::Location::EndOfFile)
+            .map(|m| m.payload.clone())
+            .collect();
+        assert_eq!(eof.len(), 3);
+        assert_eq!(eof[0].start, pkg.summary.bulk_data_start);
+        eof.sort_by_key(|r| r.start);
+        assert!(eof.windows(2).all(|w| w[0].end == w[1].start));
+        assert_eq!(eof[2].end, file.len());
     }
 }
