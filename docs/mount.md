@@ -1,0 +1,139 @@
+# `tenfold-mount`: serving a store as a drive
+
+`tenfold-mount <store> <mount point>` serves a store read-only through WinFsp (Windows,
+WinFsp installed). Files decode on demand through one shared cache of decoded blocks.
+Press Ctrl+C to unmount; the counters below are printed then.
+
+The code is split in two. `crates/tenfold-mount/src/fs.rs` is the WinFsp glue (Windows
+only). The library part (`blocks.rs`, `hot.rs`, `trace.rs`) has the block cache,
+prewarm, read-ahead and trace logic, and its unit tests run on any platform against
+small stores built in temp directories.
+
+## Flags
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--writable <path>=<folder>` | none | Map a folder inside the mount to a real, writable folder (game saves). Repeatable. |
+| `--extra-file <path>=<text>` | none | Extra in-memory read-only file. Repeatable. |
+| `--cache-mib N` | 2048 | Shared decoded-block cache. |
+| `--file-cache-mib N` | 1024 | Cache of whole decoded files stored with the Unreal texture transform. |
+| `--trace <file>` | off | Append the byte ranges served, in first-read order (below). |
+| `--prewarm <file>` | off | Trace to prewarm from at mount (below). |
+| `--prewarm-mib N` | half of `--cache-mib` | Decoded bytes prewarm may put in the cache. Capped at `--cache-mib`. |
+| `--prefetch-mib N` | 4096 | Compressed bytes of hot blocks past the prewarm budget to page in (0 = off). |
+| `--bg-threads N` | a quarter of the logical cores, 2 to 4 | Background decode threads (prewarm and read-ahead). |
+| `--readahead-blocks N` | 32 | Load-order read-ahead window, in hot-list blocks (0 = off). |
+| `--verbose` | off | Print each block decode, and the counters once the prewarm thread has finished paging in. |
+
+## `--trace`: recording what a program reads
+
+Every read of a store file is logged at 64 KiB page granularity. The read's pages
+(clamped to the file size) that were not logged before for that file are written as
+`path<TAB>offset<TAB>length` lines, consecutive new pages of one read coalesced into one
+line. Each (file, page) is logged once, so lines are in first-read order. The offsets
+are the ones the program asked for, also for files stored with a whole-file transform.
+The line format is `tenfold_store::order::trace_line`, and `parse_trace` reads it back.
+
+The file is opened for append, so several runs can be recorded into one file. Lines
+are written with one write per read and flushed at once: a killed game or mount loses
+nothing already logged. After warm-up nearly every read hits pages that are already
+logged, and then the trace costs one lock and a hash lookup per read.
+
+## `--prewarm`: decoding the load before it is asked for
+
+At mount, a background thread reads the trace (at most 256 MiB; a bad or missing file
+is reported and the mount carries on without prewarm) and resolves it to the **hot
+list**: the store blocks the traced reads need, in first-use order, each block once.
+
+- Paths match case-insensitively, like the mount's own name lookup. Lines naming no
+  file, and ranges that are empty or start past the end of the file, are skipped and
+  counted. A line without a range means the whole file.
+- A range maps to the chunks it overlaps (through the file's chunk starts) and the
+  chunks to their blocks.
+- For a file stored with a whole-file transform (`FileEntry.transform != 0`), reads
+  that end at or before the file's untouched prefix are served from its blocks, but any
+  read past it makes the mount decode the whole file. So a range that ends past the
+  prefix puts every block of the file on the hot list. Finding the prefix decodes the
+  file's head; this runs on `--bg-threads` threads before the hot list is built, and
+  those head blocks land in the cache (counted as prewarm).
+
+The background workers then decode the hot list in order into the shared cache, until
+the decoded size of the leading hot blocks would exceed `--prewarm-mib`. The mount does
+not wait: the program can start reading at once.
+
+**Budget.** The default is half the block cache. Prewarmed blocks are the oldest
+entries in a least-recently-used cache, so if prewarm filled the whole cache, the
+program's first own misses would evict warmed blocks it has not reached yet. The other
+half holds the program's reads outside the trace and the read-ahead window.
+
+**Past the budget.** `Store::decode_block` reads compressed bytes through the pack
+memory maps. So after the hot list is installed, the prewarm thread walks it in order
+and touches the compressed bytes (one byte per 4 KiB page) of every hot block not yet
+decoded, up to `--prefetch-mib` of compressed data. A later decode of those blocks
+finds its input in the OS page cache instead of waiting on the disk. The walk starts
+at the front of the list, so it also runs ahead of the prewarm decoders.
+
+**Threads.** One pool of `--bg-threads` workers does prewarm and read-ahead. Queued
+read-ahead goes first, because it follows where the program is now. The default leaves
+at least three quarters of the cores to the program.
+
+## Read-ahead
+
+- **Along the load order.** When a foreground read needs the block at hot-list
+  position p, the hot blocks at p+1..=p+N (N = `--readahead-blocks`) that are not
+  cached, being decoded or already queued are queued for the workers. A hot set larger
+  than the prewarm budget then streams ahead of the program instead of being decoded
+  on its reads. Repeated reads inside one block scan the window once.
+- **Per file.** For blocks outside the hot list, a read queues the next 3 blocks of the
+  same file, as before.
+
+## Cache, claims and locking
+
+A block being decoded is *claimed* (`inflight`). A reader that needs a claimed block
+waits for that decode instead of decoding it twice. Background jobs are claimed only
+when a worker starts them, never when queued: a foreground read of a queued block
+claims and decodes it itself, and the worker later skips it. So a foreground read never
+waits behind queued work for other blocks. Where two locks are held, the order is
+`inflight`, then `cache`; the job queue lock is never held with another.
+
+Whole-file decodes of transformed files take their blocks from the shared cache when
+every block is cached (for example after prewarm), and otherwise read the packs with
+the store's parallel reader.
+
+## Counters printed at unmount
+
+```
+foreground reads: <reads> (<MiB>)
+block cache: <hits> hits (<n> after waiting for a decode in flight), <misses> misses
+blocks decoded: foreground <n> (<MiB>), read-ahead <n> (<MiB>), prewarm <n> (<MiB>), errors <n>
+prewarm: hot list <n> blocks (<MiB>), <n> within budget, <seconds | not finished>; paged in <n> more (<MiB> compressed)
+whole-file decodes: <n> (<MiB>), <n> from cached blocks
+```
+
+- **foreground reads**: read requests for store files and the bytes returned.
+- **hits / misses**: block lookups by foreground reads. A hit was served from the
+  cache, possibly after waiting for a background decode that was already running. A
+  miss was decoded on the reading thread: this is the latency the program felt.
+- **blocks decoded**: decodes by origin. Foreground equals misses. Read-ahead covers
+  both per-file and load-order read-ahead. Prewarm includes the head blocks decoded to
+  find untouched prefixes.
+- **prewarm**: hot-list size, how many leading blocks fit the budget, and the time
+  from the hot list being ready to the last budgeted block being done. "Paged in" is
+  the compressed-byte touch past the budget.
+- **whole-file decodes**: transformed files decoded whole, and how many of those were
+  assembled from cached blocks.
+
+Nothing is printed per read unless `--verbose` is set.
+
+## Typical use
+
+```sh
+# 1. Record: mount with a trace, start the game, reach the menu, quit, Ctrl+C.
+tenfold-mount store T: --trace load.trace
+# 2. Play from the store with prewarm along the recorded load.
+tenfold-mount store T: --prewarm load.trace
+```
+
+The same trace feeds `tenfold ingest`, which can place the traced ranges at the front
+of the store in trace order (see `trace.md`), so prewarm and read-ahead read the packs
+mostly sequentially.
