@@ -5,6 +5,7 @@ mod gauge;
 mod keep_awake;
 mod progress_line;
 mod replay;
+mod study;
 mod unreal_probe;
 
 use std::fs::{self, File};
@@ -364,6 +365,11 @@ enum Cmd {
         #[arg(long)]
         json: Option<PathBuf>,
     },
+    /// Is there dedup or similarity left to take? Ingest a working set of a store's
+    /// near-duplicate files plus an ordinary slice at several chunk sizes, and measure a
+    /// long-window bound on near-duplicate pairs; or (--whole) count unique bytes per
+    /// chunk size over a whole folder. Reads the source in place. See docs/dedup.md.
+    DedupStudy(study::StudyArgs),
     /// Empty the Windows file cache and standby list so the next reads come from
     /// disk (needs an elevated terminal). See docs/measuring.md.
     DropCache,
@@ -1080,6 +1086,7 @@ fn main() -> Result<()> {
                 eprintln!("wrote {}", path.display());
             }
         }
+        Cmd::DedupStudy(a) => study::run(&a)?,
         Cmd::DropCache => replay::drop_cache::run()?,
     }
     Ok(())

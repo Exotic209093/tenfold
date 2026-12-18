@@ -187,7 +187,7 @@ request-size sweep, and the roofline uses its best point as the disk ceiling.
 | --- | --- | --- |
 | M1 | Store engine, CLI, bench (done) | baseline for both |
 | M2 | Format-aware transforms: inflate deflate streams inside zip/jar/docx/xlsx/png/pdf and git packs, store the raw content, rebuild bit-exact on read | SIZE (65% of stored bytes on the dev sample) |
-| M3 | Trained zstd dictionaries per file type; similarity grouping of chunks; long-range matching for cold blocks | SIZE |
+| M3 | Trained zstd dictionaries per file type; similarity grouping of chunks; long-range matching for cold blocks (similarity grouping measured and dropped for game data: under 1% of the ARK store, see `docs/dedup.md`) | SIZE |
 | M4 | Two-tier storage: LZ4 on write, background recompression of cold blocks to zstd high levels | SIZE without write latency |
 | M5 | Mount: WinFsp (Windows) and FUSE (Linux) with read-ahead and a shared decoded-block cache | SPEED as users feel it |
 | M6 | Writes, deletes, garbage collection of unreferenced chunks, crash consistency tests | Safety |

@@ -42,7 +42,9 @@ up to hardware limits. All Rust. Public, MIT. Never commit private measurement d
 - `crates/tenfold-store/src/repack.rs` – `repack(src_store, dst, opts)`: recompress a store
   into another codec/block size without the original files, BLAKE3-verified
   (`Writer::add_from_store` in `write.rs`; `repack_hot` = repack with a trace). `dedup.rs` – `dedup_report(index)`: whole-file
-  dups, chunk savings, near-duplicates. `order.rs` – traces (`Touch`, `parse_trace`,
+  dups, chunk savings, near-duplicates. `study.rs` – `unique_by_chunk_size`, `pair_bound`
+  behind `tenfold dedup-study` (`crates/tenfold/src/study.rs`); result in `docs/dedup.md`:
+  smaller chunks and similarity grouping are worth under 1% on ARK, not built. `order.rs` – traces (`Touch`, `parse_trace`,
   `trace_line`: `path` or `path<TAB>offset<TAB>length`), `parse_order_file`/`apply_order`,
   `PathMatcher`/`resolve_touches`, and Process Monitor CSV parsers `procmon_paths` and
   `procmon_ranges` (64 KiB pages from `ReadFile` Detail). Format and use: `docs/trace.md`.
