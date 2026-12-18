@@ -894,7 +894,9 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "tempfile",
  "tenfold-store",
+ "windows",
  "zstd",
 ]
 

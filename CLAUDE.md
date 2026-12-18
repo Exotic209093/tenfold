@@ -49,7 +49,10 @@ up to hardware limits. All Rust. Public, MIT. Never commit private measurement d
 - `crates/tenfold/` – CLI: `ingest [--order-file list]`, `repack <src> <dst> [--codec
   tfz:6 --block-kib 16384]`, `stats [--dedup]`, `trace <procmon.csv> --root <dir>`
   (see `docs/trace.md`), `restore`, `bench`, `gauge` (`src/gauge.rs`:
-  disk/memory/codec limits + roofline = min(disk*ratio, decode all-core, memcpy)).
+  disk/memory/codec limits + roofline = min(disk*ratio, decode all-core, memcpy)),
+  `replay <trace> --root <dir> [--unbuffered --threads N --json f]` (`src/replay.rs`: same
+  code for native folder and mount) and `drop-cache` (`src/replay/drop_cache.rs`, elevated,
+  Windows). Cold/warm protocol: `docs/measuring.md`.
 - `crates/tenfold-probe/` – read-only compressibility survey; `--every N` samples.
 - Corrupt-input hardening: `fuzz/` (libFuzzer targets; bodies in `fuzz/src/lib.rs`, shared
   with `crates/tenfold-store/tests/fuzz_corrupt.rs`, a deterministic mutator fuzzer with a

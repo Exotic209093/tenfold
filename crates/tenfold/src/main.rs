@@ -2,6 +2,7 @@
 
 mod corpus;
 mod gauge;
+mod replay;
 mod unreal_probe;
 
 use std::fs::{self, File};
@@ -249,6 +250,31 @@ enum Cmd {
         #[arg(long)]
         json: Option<PathBuf>,
     },
+    /// Read a recorded trace (`path` or `path<TAB>offset<TAB>length` lines) in order
+    /// from a folder: a native install or a mounted store, through the same code.
+    /// Reports opens, reads, bytes, wall time and read latency. Read-only.
+    Replay {
+        /// Trace file (from the mount's --trace or `tenfold trace --ranges`).
+        trace: PathBuf,
+        /// Folder the trace paths are relative to.
+        #[arg(long)]
+        root: PathBuf,
+        /// Bypass the OS file cache (FILE_FLAG_NO_BUFFERING, sector-aligned reads).
+        #[arg(long)]
+        unbuffered: bool,
+        /// Worker threads taking touches in trace order (1 = serial, like a game).
+        #[arg(long, default_value_t = 1)]
+        threads: usize,
+        /// Most files kept open at once; the least recently used is closed past it.
+        #[arg(long, default_value_t = replay::DEFAULT_MAX_OPEN)]
+        max_open: usize,
+        /// Write the report as JSON.
+        #[arg(long)]
+        json: Option<PathBuf>,
+    },
+    /// Empty the Windows file cache and standby list so the next reads come from
+    /// disk (needs an elevated terminal). See docs/measuring.md.
+    DropCache,
 }
 
 #[derive(Args, Clone)]
@@ -697,6 +723,28 @@ fn main() -> Result<()> {
                 eprintln!("wrote {}", path.display());
             }
         }
+        Cmd::Replay {
+            trace,
+            root,
+            unbuffered,
+            threads,
+            max_open,
+            json,
+        } => {
+            let r = replay::run(&replay::Options {
+                trace: &trace,
+                root: &root,
+                unbuffered,
+                threads,
+                max_open,
+            })?;
+            r.print();
+            if let Some(path) = json {
+                fs::write(&path, serde_json::to_string_pretty(&r)?)?;
+                eprintln!("wrote {}", path.display());
+            }
+        }
+        Cmd::DropCache => replay::drop_cache::run()?,
     }
     Ok(())
 }
