@@ -11,7 +11,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 pub enum Codec {
     Lz4,
     Zstd(i32),
-    /// tenfold's own codec, levels 1-9.
+    /// tenfold's own codec: levels 1-9 (Huffman), 10-12 (context mixing, smallest).
     Tfz(u8),
 }
 
@@ -26,8 +26,9 @@ impl FromStr for Codec {
             _ if s.starts_with("tfz:") => {
                 let level: u8 = s[4..].parse().context("invalid tfz level")?;
                 ensure!(
-                    (1..=9).contains(&level),
-                    "tfz level must be between 1 and 9"
+                    (1..=crate::tfz::MAX_LEVEL).contains(&level),
+                    "tfz level must be between 1 and {}",
+                    crate::tfz::MAX_LEVEL
                 );
                 Ok(Codec::Tfz(level))
             }

@@ -17,6 +17,11 @@ up to hardware limits. All Rust. Public, MIT. Never commit private measurement d
   filters with `filter_explore` / `undo_speed` (`--ignored`, `TFZ_PROFILE_FILE`). Profile with
   `TFZ_PROFILE_FILE=<file> cargo test --release -p tenfold-store --lib profile_phases -- --ignored --nocapture`.
   Compare codecs: `tenfold codecs <file> --mib 64` (single core, light).
+  `cm.rs` = cold-archive tier (levels 10-12, format version 5, section mode 2): bitwise
+  arithmetic coder + adaptive context mixing (`Cm<N>` counters/mixer/APM; `LitModel` codes
+  literals interleaved with the parse using output-byte contexts; token-aware extras). Levels
+  1-9 keep writing version 4. Tune with `cm_explore` (`--ignored`, `TFZ_PROFILE_FILE`,
+  `TFZ_LEVEL=10`, `TFZ_SCALE`); the literal price scale in `lit_scales` is empirical.
 - `crates/tenfold-store/src/io.rs` – unbuffered (FILE_FLAG_NO_BUFFERING) aligned reads.
 - `crates/tenfold-store/src/repack.rs` – `repack(src_store, dst, opts)`: recompress a store
   into another codec/block size without the original files, BLAKE3-verified

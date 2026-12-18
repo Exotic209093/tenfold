@@ -15,13 +15,19 @@
 //! ```text
 //! version:u8 flags:u8 sequences:u32
 //! section literals | tokens | off_lo | off_hi | off_top | extras
-//! section = mode:u8 (0 raw, 1 huffman) count:u32 payload_len:u32 payload
+//! section = mode:u8 (0 raw, 1 huffman, 2 context-mixed) count:u32 payload_len:u32 payload
 //! ```
 //! Literals after the last match are the tail of the literal stream. `off_top` is empty
 //! unless the block is larger than 64 KiB.
 //!
+//! Levels 10-12 write version 5, where a section may also be mode 2: adaptive context
+//! mixing with a binary arithmetic coder (`cm.rs`). A mode-2 literal section is decoded
+//! interleaved with the parse, since its contexts come from the output; the offset
+//! planes use the plane before them as a side context. Levels 1-9 still write version 4.
+//!
 //! The decoder is safe Rust: corrupt input returns an error or wrong bytes, never UB.
 
+mod cm;
 pub mod filter;
 mod huffman;
 mod lanes;
@@ -31,8 +37,20 @@ use std::cell::RefCell;
 
 use anyhow::{bail, ensure, Result};
 
-/// Block format version, the second byte of every tfz block (after the filter spec).
+/// Block format version written by levels 1-9, the first byte of the LZ block (after the
+/// filter spec).
 pub const VERSION: u8 = 4;
+/// Version written by levels from `CM_LEVEL`: sections may use the context-mixing mode.
+pub const VERSION_CM: u8 = 5;
+/// Lowest level that writes `VERSION_CM` blocks.
+pub const CM_LEVEL: u8 = 10;
+/// Highest level `compress` accepts.
+pub const MAX_LEVEL: u8 = 12;
+/// Sections smaller than this are not tried with the context-mixing coder.
+const MIN_CM: usize = 32;
+/// A context-mixed section replaces the best other mode only if it is smaller by at
+/// least `1 / CM_MIN_GAIN_DIV`.
+const CM_MIN_GAIN_DIV: usize = 16;
 const FLAG_WIDE_OFFSETS: u8 = 1;
 const MIN_MATCH: usize = 4;
 const LIT_EXT: usize = 7;
@@ -85,7 +103,9 @@ impl Params {
             6 => (32, 448, 128),
             7 => (32, 448, usize::MAX),
             8 => (96, 768, usize::MAX),
-            _ => (192, 1024, usize::MAX),
+            9 | 10 => (192, 1024, usize::MAX),
+            11 => (384, 2048, usize::MAX),
+            _ => (768, 4096, usize::MAX),
         };
         Self {
             hash_bits,
@@ -487,20 +507,104 @@ impl Streams {
 }
 
 fn write_section(out: &mut Vec<u8>, data: &[u8]) {
-    if data.len() >= MIN_HUFFMAN {
-        let enc = huffman::encode(data);
-        if enc.len() < data.len() {
-            out.push(1);
-            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            out.extend_from_slice(&(enc.len() as u32).to_le_bytes());
-            out.extend_from_slice(&enc);
-            return;
+    write_section_with(out, data, None);
+}
+
+/// Write `data` raw, Huffman-coded or as the given context-mixed payload, whichever is
+/// smallest.
+fn write_section_with(out: &mut Vec<u8>, data: &[u8], mixed: Option<Vec<u8>>) {
+    let huff = (data.len() >= MIN_HUFFMAN).then(|| huffman::encode(data));
+    let mut best: (u8, &[u8]) = (0, data);
+    if let Some(h) = &huff {
+        if h.len() < best.1.len() {
+            best = (1, h);
         }
     }
-    out.push(0);
+    if let Some(m) = &mixed {
+        // Context mixing decodes far slower than Huffman: it must pay for itself.
+        if m.len() + best.1.len() / CM_MIN_GAIN_DIV < best.1.len() {
+            best = (2, m);
+        }
+    }
+    out.push(best.0);
     out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-    out.extend_from_slice(data);
+    out.extend_from_slice(&(best.1.len() as u32).to_le_bytes());
+    out.extend_from_slice(best.1);
+}
+
+/// Context-mix a section if it is long enough to be worth trying.
+fn mix_section(data: &[u8], side: Option<&[u8]>) -> Option<Vec<u8>> {
+    (data.len() >= MIN_CM).then(|| cm::encode_bytes(data, side))
+}
+
+/// Replay a parse and call `f(pos, rep0, run)` for every literal in output order: its
+/// output position, the most recent match offset and the literals since the last match.
+/// `total` is the block length; literals after the last match are included.
+fn for_each_literal(
+    st: &Streams,
+    wide: bool,
+    total: usize,
+    mut f: impl FnMut(usize, usize, usize),
+) {
+    let (mut pos, mut k, mut ep) = (0usize, 0usize, 0usize);
+    let mut reps = INITIAL_REPS;
+    for &t in &st.tokens {
+        let kind = t >> 6;
+        let mut ll = ((t >> 3) & 7) as usize;
+        let mut ml = (t & 7) as usize;
+        if ll == LIT_EXT {
+            ll += read_leb(&st.extras, &mut ep).expect("encoder extras are well formed");
+        }
+        if ml == ML_EXT {
+            ml += read_leb(&st.extras, &mut ep).expect("encoder extras are well formed");
+        }
+        for run in 0..ll {
+            f(pos, reps[0], run);
+            pos += 1;
+        }
+        let off = if kind == 0 {
+            let mut o = st.off_lo[k] as usize | (st.off_hi[k] as usize) << 8;
+            if wide {
+                o |= (st.off_top[k] as usize) << 16;
+            }
+            k += 1;
+            o
+        } else {
+            reps[kind as usize - 1]
+        };
+        update_reps(&mut reps, kind, off);
+        pos += ml + MIN_MATCH;
+    }
+    for run in 0..total - pos {
+        f(pos + run, reps[0], run);
+    }
+}
+
+/// Context-mix the literals of a parse. The model's contexts are the output bytes, so the
+/// parse is replayed to know each literal's position and the repeat offset in force.
+fn mix_literals(src: &[u8], st: &Streams, wide: bool) -> Option<Vec<u8>> {
+    if st.lits.len() < MIN_CM {
+        return None;
+    }
+    let mut model = cm::LitModel::new(st.lits.len());
+    let mut enc = cm::Encoder::new();
+    for_each_literal(st, wide, src.len(), |pos, rep0, run| {
+        model.code(&mut enc, src, pos, rep0, run, src[pos]);
+    });
+    Some(enc.finish())
+}
+
+/// Version-5 sections: each is stored raw, Huffman-coded or context-mixed.
+fn write_sections_cm(out: &mut Vec<u8>, src: &[u8], st: &Streams, wide: bool) {
+    write_section_with(out, &st.lits, mix_literals(src, st, wide));
+    write_section_with(out, &st.tokens, mix_section(&st.tokens, None));
+    write_section_with(out, &st.off_lo, mix_section(&st.off_lo, None));
+    write_section_with(out, &st.off_hi, mix_section(&st.off_hi, Some(&st.off_lo)));
+    write_section_with(out, &st.off_top, mix_section(&st.off_top, Some(&st.off_hi)));
+    let extras = (st.extras.len() >= MIN_CM)
+        .then(|| cm::encode_extras(&st.tokens, &st.extras))
+        .flatten();
+    write_section_with(out, &st.extras, extras);
 }
 
 /// Compress one block. Levels 1 (fastest) to 9 (smallest).
@@ -570,23 +674,59 @@ fn choose_filter(src: &[u8], level: u8) -> filter::Spec {
 /// the estimate for plain byte planes.
 const LANES_TRIAL_RATIO: f32 = 0.97;
 
+/// Literal price scales (see `optimal::order1_prices`) tried by the context-mixing
+/// levels. Each is a full parse and encode; the smallest block wins.
+fn lit_scales(level: u8) -> &'static [f64] {
+    match level {
+        0..=CM_LEVEL => &[0.45],
+        11 => &[0.35, 0.6],
+        _ => &[0.3, 0.45, 0.7],
+    }
+}
+
 /// LZ-compress one block without a filter.
 fn compress_lz(src: &[u8], level: u8) -> Vec<u8> {
     assert!(src.len() <= MAX_BLOCK, "tfz block larger than 16 MiB");
     let wide = src.len() > 1 << 16;
-    let (st, sequences) = if level >= 6 && src.len() >= MIN_MATCH + 8 {
-        // Learn symbol prices from a cheap greedy parse, then parse by price.
-        let (first, _) = parse_lazy(src, Params::for_level(3), wide);
-        let prices = optimal::Prices::from_streams(&first);
-        optimal::parse(src, Params::for_level(level), &prices, wide)
-    } else {
-        parse_lazy(src, Params::for_level(level), wide)
-    };
+    if level < CM_LEVEL {
+        let (st, sequences) = parse(src, level, wide);
+        return write_block(src, &st, sequences, wide, false);
+    }
+    // Context-mixing levels: the parse prices literals from a first parse, scaled by a
+    // data-dependent factor, so try several and keep the smallest block.
+    let first = (src.len() >= MIN_MATCH + 8).then(|| parse_lazy(src, Params::for_level(3), wide));
+    lit_scales(level)
+        .iter()
+        .map(|&scale| {
+            let (st, sequences) = match &first {
+                Some((first, _)) => {
+                    let prices = optimal::Prices::from_streams(first, Some((src, wide, scale)));
+                    optimal::parse(src, Params::for_level(level), &prices, wide)
+                }
+                None => parse_lazy(src, Params::for_level(level), wide),
+            };
+            write_block(src, &st, sequences, wide, true)
+        })
+        // A plain level-9 block is also a candidate, so a context-mixing level is never
+        // larger than level 9 (tiny blocks cannot pay the arithmetic coder's flush bytes).
+        .chain(std::iter::once_with(|| {
+            let (st, sequences) = parse(src, 9, wide);
+            write_block(src, &st, sequences, wide, false)
+        }))
+        .min_by_key(Vec::len)
+        .expect("at least one candidate")
+}
 
+/// Serialise a parse: version, flags, sequence count and the six sections.
+fn write_block(src: &[u8], st: &Streams, sequences: u32, wide: bool, mixed: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(src.len() / 2 + 64);
-    out.push(VERSION);
+    out.push(if mixed { VERSION_CM } else { VERSION });
     out.push(if wide { FLAG_WIDE_OFFSETS } else { 0 });
     out.extend_from_slice(&sequences.to_le_bytes());
+    if mixed {
+        write_sections_cm(&mut out, src, st, wide);
+        return out;
+    }
     for s in [
         &st.lits,
         &st.tokens,
@@ -598,6 +738,19 @@ fn compress_lz(src: &[u8], level: u8) -> Vec<u8> {
         write_section(&mut out, s);
     }
     out
+}
+
+/// Parse a block into streams at a Huffman level (1-9). Returns the streams and the
+/// sequence count.
+fn parse(src: &[u8], level: u8, wide: bool) -> (Streams, u32) {
+    if level >= 6 && src.len() >= MIN_MATCH + 8 {
+        // Learn symbol prices from a cheap greedy parse, then parse by price.
+        let (first, _) = parse_lazy(src, Params::for_level(3), wide);
+        let prices = optimal::Prices::from_streams(&first, None);
+        optimal::parse(src, Params::for_level(level), &prices, wide)
+    } else {
+        parse_lazy(src, Params::for_level(level), wide)
+    }
 }
 
 /// Greedy/lazy hash-chain parse. Returns the streams and the sequence count.
@@ -670,7 +823,7 @@ struct Section<'a> {
     payload: &'a [u8],
 }
 
-fn parse_section<'a>(c: &mut Cursor<'a>, max_count: usize) -> Result<Section<'a>> {
+fn parse_section<'a>(c: &mut Cursor<'a>, max_count: usize, cm_ok: bool) -> Result<Section<'a>> {
     let mode = c.u8()?;
     let count = c.u32()?;
     let plen = c.u32()?;
@@ -679,6 +832,7 @@ fn parse_section<'a>(c: &mut Cursor<'a>, max_count: usize) -> Result<Section<'a>
     match mode {
         0 => ensure!(plen == count, "tfz raw section length mismatch"),
         1 => {}
+        2 if cm_ok => {}
         _ => bail!("tfz unknown section mode {mode}"),
     }
     Ok(Section {
@@ -689,25 +843,33 @@ fn parse_section<'a>(c: &mut Cursor<'a>, max_count: usize) -> Result<Section<'a>
 }
 
 /// Decode a section into `scratch` (grown, never shrunk or zeroed: callers only rely
-/// on `count + SLACK` bytes being addressable).
-fn decode_into(sec: &Section<'_>, scratch: &mut Vec<u8>) -> Result<()> {
+/// on `count + SLACK` bytes being addressable). `side` is the context plane of a
+/// context-mixed section.
+fn decode_into(sec: &Section<'_>, scratch: &mut Vec<u8>, side: Option<&[u8]>) -> Result<()> {
     if scratch.len() < sec.count + SLACK {
         scratch.resize(sec.count + SLACK, 0);
     }
-    if sec.mode == 0 {
-        scratch[..sec.count].copy_from_slice(sec.payload);
-        Ok(())
-    } else {
-        huffman::decode(sec.payload, &mut scratch[..sec.count])
+    let out = &mut scratch[..sec.count];
+    match sec.mode {
+        0 => {
+            out.copy_from_slice(sec.payload);
+            Ok(())
+        }
+        1 => huffman::decode(sec.payload, out),
+        _ => cm::decode_bytes(sec.payload, out, side),
     }
 }
 
-/// Borrow a raw section in place, or decode a Huffman one into `scratch`.
-fn section_bytes<'a>(sec: &Section<'a>, scratch: &'a mut Vec<u8>) -> Result<&'a [u8]> {
+/// Borrow a raw section in place, or decode a coded one into `scratch`.
+fn section_bytes<'a>(
+    sec: &Section<'a>,
+    scratch: &'a mut Vec<u8>,
+    side: Option<&[u8]>,
+) -> Result<&'a [u8]> {
     if sec.mode == 0 {
         return Ok(sec.payload);
     }
-    decode_into(sec, scratch)?;
+    decode_into(sec, scratch, side)?;
     Ok(&scratch[..sec.count])
 }
 
@@ -768,15 +930,20 @@ pub fn decompress(src: &[u8], dst: &mut [u8]) -> Result<()> {
 fn decompress_with(src: &[u8], dst: &mut [u8], s: &mut Scratch) -> Result<()> {
     let n = dst.len();
     let mut c = Cursor { buf: src };
-    ensure!(c.u8()? == VERSION, "tfz unknown version");
+    let version = c.u8()?;
+    ensure!(
+        version == VERSION || version == VERSION_CM,
+        "tfz unknown version"
+    );
+    let cm_ok = version == VERSION_CM;
     let flags = c.u8()?;
     let sequences = c.u32()?;
-    let lit_sec = parse_section(&mut c, n)?;
-    let tok_sec = parse_section(&mut c, n / MIN_MATCH + 1)?;
-    let lo_sec = parse_section(&mut c, n)?;
-    let hi_sec = parse_section(&mut c, n)?;
-    let top_sec = parse_section(&mut c, n)?;
-    let ext_sec = parse_section(&mut c, n)?;
+    let lit_sec = parse_section(&mut c, n, cm_ok)?;
+    let tok_sec = parse_section(&mut c, n / MIN_MATCH + 1, cm_ok)?;
+    let lo_sec = parse_section(&mut c, n, cm_ok)?;
+    let hi_sec = parse_section(&mut c, n, cm_ok)?;
+    let top_sec = parse_section(&mut c, n, cm_ok)?;
+    let ext_sec = parse_section(&mut c, n, cm_ok)?;
     ensure!(c.buf.is_empty(), "tfz trailing bytes");
     ensure!(tok_sec.count == sequences, "tfz token count mismatch");
     let n_off = lo_sec.count;
@@ -787,15 +954,11 @@ fn decompress_with(src: &[u8], dst: &mut [u8], s: &mut Scratch) -> Result<()> {
         "tfz offset planes differ"
     );
 
-    // Literals always go to scratch so 16-byte copies can overrun into slack.
-    decode_into(&lit_sec, &mut s.lits)?;
-    let lit_count = lit_sec.count;
-    let lits = &s.lits[..lit_count + SLACK];
-    let tokens = section_bytes(&tok_sec, &mut s.tokens)?;
-    let lo = section_bytes(&lo_sec, &mut s.lo)?;
-    let hi = section_bytes(&hi_sec, &mut s.hi)?;
+    let tokens = section_bytes(&tok_sec, &mut s.tokens, None)?;
+    let lo = section_bytes(&lo_sec, &mut s.lo, None)?;
+    let hi = section_bytes(&hi_sec, &mut s.hi, Some(lo))?;
     let top: &[u8] = if wide {
-        section_bytes(&top_sec, &mut s.top)?
+        section_bytes(&top_sec, &mut s.top, Some(hi))?
     } else {
         // A zero plane keeps the offset assembly branch-free.
         if s.top.len() < n_off {
@@ -804,8 +967,33 @@ fn decompress_with(src: &[u8], dst: &mut [u8], s: &mut Scratch) -> Result<()> {
         s.top[..n_off].fill(0);
         &s.top[..n_off]
     };
-    let extras = section_bytes(&ext_sec, &mut s.extras)?;
+    let extras = if ext_sec.mode == 2 {
+        // Context-mixed extras are coded field by field along the tokens.
+        if s.extras.len() < ext_sec.count + SLACK {
+            s.extras.resize(ext_sec.count + SLACK, 0);
+        }
+        let out = &mut s.extras[..ext_sec.count];
+        cm::decode_extras(ext_sec.payload, tokens, out)?;
+        &s.extras[..ext_sec.count]
+    } else {
+        section_bytes(&ext_sec, &mut s.extras, None)?
+    };
     let (lo, hi, top) = (&lo[..n_off], &hi[..n_off], &top[..n_off]);
+
+    let lit_count = lit_sec.count;
+    if lit_sec.mode == 2 {
+        let planes = Planes {
+            tokens,
+            lo,
+            hi,
+            top,
+            extras,
+        };
+        return decode_mixed(&lit_sec, &planes, dst);
+    }
+    // Literals always go to scratch so 16-byte copies can overrun into slack.
+    decode_into(&lit_sec, &mut s.lits, None)?;
+    let lits = &s.lits[..lit_count + SLACK];
 
     let (mut op, mut lp, mut k, mut ep) = (0usize, 0usize, 0usize, 0usize);
     let mut reps = INITIAL_REPS;
@@ -927,6 +1115,84 @@ fn decompress_with(src: &[u8], dst: &mut [u8], s: &mut Scratch) -> Result<()> {
     Ok(())
 }
 
+/// The decoded parse planes of a block.
+struct Planes<'a> {
+    tokens: &'a [u8],
+    lo: &'a [u8],
+    hi: &'a [u8],
+    top: &'a [u8],
+    extras: &'a [u8],
+}
+
+/// Decode a block whose literals are context-mixed: literals are decoded in place as the
+/// parse is replayed, since their contexts are the output bytes before them.
+fn decode_mixed(lit_sec: &Section<'_>, pl: &Planes<'_>, dst: &mut [u8]) -> Result<()> {
+    let n = dst.len();
+    let lit_count = lit_sec.count;
+    let mut model = cm::LitModel::new(lit_count);
+    let mut dec = cm::Decoder::new(lit_sec.payload);
+    let (mut op, mut lp, mut k, mut ep) = (0usize, 0usize, 0usize, 0usize);
+    let mut reps = INITIAL_REPS;
+    for &t in pl.tokens {
+        let kind = t >> 6;
+        let mut ll = ((t >> 3) & 7) as usize;
+        let mut ml = (t & 7) as usize;
+        if ll == LIT_EXT {
+            ll += read_leb(pl.extras, &mut ep)?;
+        }
+        if ml == ML_EXT {
+            ml += read_leb(pl.extras, &mut ep)?;
+        }
+        ml += MIN_MATCH;
+
+        ensure!(
+            lp + ll <= lit_count && op + ll <= n,
+            "tfz literal run out of range"
+        );
+        for run in 0..ll {
+            let b = model.code(&mut dec, dst, op, reps[0], run, 0);
+            dst[op] = b;
+            op += 1;
+        }
+        lp += ll;
+
+        let off = if kind == 0 {
+            let (Some(&a), Some(&b), Some(&c)) = (pl.lo.get(k), pl.hi.get(k), pl.top.get(k)) else {
+                bail!("tfz offsets truncated");
+            };
+            k += 1;
+            a as usize | (b as usize) << 8 | (c as usize) << 16
+        } else {
+            reps[kind as usize - 1]
+        };
+        ensure!(off != 0 && off <= op, "tfz match offset out of range");
+        update_reps(&mut reps, kind, off);
+        ensure!(op + ml <= n, "tfz match out of range");
+        let from = op - off;
+        if off >= ml {
+            dst.copy_within(from..from + ml, op);
+        } else {
+            // Overlapping (periodic) match: copy the pattern in doubling runs.
+            let mut copied = 0;
+            while copied < ml {
+                let run = (off + copied).min(ml - copied);
+                dst.copy_within(from..from + run, op + copied);
+                copied += run;
+            }
+        }
+        op += ml;
+    }
+    ensure!(k == pl.lo.len(), "tfz unused offsets");
+    let rest = lit_count - lp;
+    ensure!(op + rest == n, "tfz output length mismatch");
+    for run in 0..rest {
+        let b = model.code(&mut dec, dst, op, reps[0], run, 0);
+        dst[op] = b;
+        op += 1;
+    }
+    dec.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -975,7 +1241,13 @@ mod tests {
     #[test]
     fn round_trips_all_levels() {
         for data in corpus() {
-            for level in 1..=9 {
+            // Levels 11-12 try several parses per block: keep the large inputs to level 10.
+            let top = if data.len() > 100_000 {
+                CM_LEVEL
+            } else {
+                MAX_LEVEL
+            };
+            for level in 1..=top {
                 let enc = compress(&data, level);
                 let mut out = vec![0u8; data.len()];
                 decompress(&enc, &mut out)
@@ -1056,6 +1328,107 @@ mod tests {
         let _ = decompress(&huge_width, &mut out);
     }
 
+    /// The LZ block (after the filter byte) of a plain-filtered level-`level` block.
+    fn lz_block(data: &[u8], level: u8) -> Vec<u8> {
+        compress_lz(data, level)
+    }
+
+    #[test]
+    fn levels_pick_their_format_version() {
+        // Text is always smaller context-mixed; tiny strided data may fall back to level 9.
+        let data = &corpus()[6];
+        for level in [1, 9, CM_LEVEL, MAX_LEVEL] {
+            let lz = lz_block(data, level);
+            let want = if level >= CM_LEVEL {
+                VERSION_CM
+            } else {
+                VERSION
+            };
+            assert_eq!(lz[0], want, "level {level}");
+        }
+    }
+
+    #[test]
+    fn context_mixing_levels_are_never_larger_and_usually_smaller() {
+        for i in [6, 7, 9] {
+            let data = &corpus()[i];
+            let huffman = compress(data, 9).len();
+            let mixed = compress(data, CM_LEVEL).len();
+            assert!(mixed <= huffman, "corpus {i}: {mixed} vs {huffman}");
+            if i != 9 {
+                assert!(mixed < huffman, "corpus {i}: {mixed} vs {huffman}");
+            }
+        }
+    }
+
+    #[test]
+    fn mode_two_sections_need_version_five() {
+        // Take a version-5 block and relabel it version 4: its mode-2 sections must be
+        // refused, not decoded.
+        let data = &corpus()[6];
+        let mut lz = lz_block(data, CM_LEVEL);
+        let mut c = Cursor { buf: &lz[6..] };
+        let mut has_mixed = false;
+        for _ in 0..6 {
+            has_mixed |= parse_section(&mut c, data.len(), true).unwrap().mode == 2;
+        }
+        assert!(has_mixed, "text should use context mixing");
+        lz[0] = VERSION;
+        let mut out = vec![0u8; data.len()];
+        assert!(decompress_with(&lz, &mut out, &mut Scratch::default()).is_err());
+        lz[0] = VERSION_CM + 1;
+        assert!(decompress_with(&lz, &mut out, &mut Scratch::default()).is_err());
+    }
+
+    #[test]
+    fn level_nine_blocks_are_unchanged_by_the_new_mode() {
+        // Levels 1-9 never write mode 2 and keep decoding as before.
+        for data in corpus() {
+            for level in [1, 5, 9] {
+                let lz = lz_block(&data, level);
+                assert_eq!(lz[0], VERSION);
+                let mut c = Cursor { buf: &lz[6..] };
+                for _ in 0..6 {
+                    let sec = parse_section(&mut c, data.len(), false).unwrap();
+                    assert!(sec.mode < 2);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn corrupt_context_mixed_blocks_never_panic() {
+        let (text, mixed, strided) = (
+            corpus()[6].clone(),
+            corpus()[7].clone(),
+            corpus()[9].clone(),
+        );
+        for data in [
+            &text[..40_000],
+            &mixed[..60_000],
+            &strided[..30_000],
+            &landscape(20_000, 512)[..],
+        ] {
+            let enc = compress(data, CM_LEVEL);
+            let mut out = vec![0u8; data.len()];
+            decompress(&enc, &mut out).unwrap();
+            assert_eq!(&out, data);
+            let mut x = 0xDEAD_BEEF_1234_5678u64;
+            for _ in 0..600 {
+                let mut bad = enc.clone();
+                for _ in 0..1 + (x % 4) {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    let at = (x as usize) % bad.len();
+                    bad[at] ^= (x >> 32) as u8 | 1;
+                }
+                let _ = decompress(&bad, &mut out);
+                let _ = decompress(&bad[..bad.len() / 2], &mut out);
+            }
+        }
+    }
+
     #[test]
     fn corrupt_input_never_panics() {
         for data in [&corpus()[7], &corpus()[9], &landscape(70_000, 512)] {
@@ -1125,7 +1498,7 @@ mod profile {
                 c.u8().unwrap();
                 c.u32().unwrap();
                 for i in 0..6 {
-                    let sec = parse_section(&mut c, *len).unwrap();
+                    let sec = parse_section(&mut c, *len, false).unwrap();
                     if rep == 0 {
                         counts[i] += sec.count;
                         sizes[i] += sec.payload.len() + 9;
@@ -1139,7 +1512,7 @@ mod profile {
                         4 => &mut s.top,
                         _ => &mut s.extras,
                     };
-                    decode_into(&sec, scratch).unwrap();
+                    decode_into(&sec, scratch, None).unwrap();
                     let e = t.elapsed();
                     sec_rep += e;
                     if i == 0 {
@@ -1299,6 +1672,116 @@ mod explore {
         println!(
             "compress(level 3) {:.3}x",
             data.len() as f64 / chosen_total as f64
+        );
+    }
+}
+
+/// Section-by-section size and speed of the context-mixing mode against Huffman, on a
+/// real file: `TFZ_PROFILE_FILE=<file> [TFZ_PROFILE_OFFSET_MIB=<n> TFZ_MIB=<n> TFZ_LEVEL=<n>]
+/// cargo test --release -p tenfold-store --lib cm_explore -- --ignored --nocapture`.
+#[cfg(test)]
+mod cm_explore {
+    use super::*;
+    use std::io::{Read, Seek, SeekFrom};
+    use std::time::Instant;
+
+    fn env(name: &str, default: u64) -> u64 {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    }
+
+    #[test]
+    #[ignore]
+    fn cm_explore() {
+        let Ok(path) = std::env::var("TFZ_PROFILE_FILE") else {
+            return;
+        };
+        let mut f = std::fs::File::open(path).unwrap();
+        f.seek(SeekFrom::Start(env("TFZ_PROFILE_OFFSET_MIB", 0) << 20))
+            .unwrap();
+        let mut data = Vec::new();
+        f.take(env("TFZ_MIB", 16) << 20)
+            .read_to_end(&mut data)
+            .unwrap();
+        let level = env("TFZ_LEVEL", 6) as u8;
+        let names = [
+            "literals", "tokens", "off_lo", "off_hi", "off_top", "extras",
+        ];
+        let (mut huff, mut mixed) = ([0usize; 6], [0usize; 6]);
+        let (mut total_huff, mut total_mixed) = (0usize, 0usize);
+        let (mut t_enc, mut t_dec) = (0f64, 0f64);
+        let mut cm_syms = [0usize; 6];
+        for block in data.chunks(256 * 1024) {
+            let spec = choose_filter(block, 3);
+            let filtered = spec.apply(block);
+            let wide = filtered.len() > 1 << 16;
+            let (st, sequences) = if level >= CM_LEVEL {
+                let scale = env("TFZ_SCALE", 45) as f64 / 100.0;
+                let (first, _) = parse_lazy(&filtered, Params::for_level(3), wide);
+                let prices = optimal::Prices::from_streams(&first, Some((&filtered, wide, scale)));
+                optimal::parse(&filtered, Params::for_level(level), &prices, wide)
+            } else {
+                parse(&filtered, level, wide)
+            };
+            let planes = [
+                &st.lits,
+                &st.tokens,
+                &st.off_lo,
+                &st.off_hi,
+                &st.off_top,
+                &st.extras,
+            ];
+            for (i, p) in planes.iter().enumerate() {
+                let mut v = Vec::new();
+                write_section(&mut v, p);
+                huff[i] += v.len();
+            }
+            let mut v4 = vec![VERSION, wide as u8];
+            v4.extend_from_slice(&sequences.to_le_bytes());
+            for p in planes {
+                write_section(&mut v4, p);
+            }
+            total_huff += v4.len();
+
+            let t = Instant::now();
+            let mut v5 = vec![VERSION_CM, wide as u8];
+            v5.extend_from_slice(&sequences.to_le_bytes());
+            write_sections_cm(&mut v5, &filtered, &st, wide);
+            t_enc += t.elapsed().as_secs_f64();
+            total_mixed += v5.len();
+            let mut c = Cursor { buf: &v5[6..] };
+            for (i, m) in mixed.iter_mut().enumerate() {
+                let sec = parse_section(&mut c, filtered.len(), true).unwrap();
+                *m += sec.payload.len() + 9;
+                if sec.mode == 2 {
+                    cm_syms[i] += sec.count;
+                }
+            }
+            let mut out = vec![0u8; filtered.len()];
+            let mut best = f64::MAX;
+            for _ in 0..5 {
+                let t = Instant::now();
+                decompress_with(&v5, &mut out, &mut Scratch::default()).unwrap();
+                best = best.min(t.elapsed().as_secs_f64());
+            }
+            t_dec += best;
+            assert_eq!(out, filtered);
+        }
+        println!(
+            "cm symbols per section (lits,tok,lo,hi,top,ext): {cm_syms:?} of {} bytes",
+            data.len()
+        );
+        let mb = data.len() as f64 / 1e6;
+        for i in 0..6 {
+            println!("{:9} huffman {:9} cm {:9}", names[i], huff[i], mixed[i]);
+        }
+        println!(
+            "total huffman {total_huff} cm {total_mixed} ({:.2}%)  cm enc {:.1} MB/s dec {:.1} MB/s",
+            100.0 * total_mixed as f64 / total_huff as f64,
+            mb / t_enc,
+            mb / t_dec
         );
     }
 }

@@ -16,6 +16,8 @@ use tenfold_store::tfz::filter;
 pub const MAX_OUT: usize = 1 << 20;
 /// Largest input a round-trip body compresses.
 pub const MAX_ROUNDTRIP_IN: usize = 256 * 1024;
+/// Largest input a round-trip body compresses at a context-mixing level (slow encoder).
+pub const MAX_ROUNDTRIP_CM_IN: usize = 32 * 1024;
 
 /// `out_len:u32` then a tfz block, decoded into `out_len % (MAX_OUT + 1)` bytes.
 pub fn tfz_decompress(data: &[u8]) -> bool {
@@ -27,13 +29,19 @@ pub fn tfz_decompress(data: &[u8]) -> bool {
     tenfold_store::tfz::decompress(src, &mut dst).is_ok()
 }
 
-/// `level:u8` then bytes: compress at `level % 9 + 1`, decompress, compare.
+/// `level:u8` then bytes: compress at `level % MAX_LEVEL + 1`, decompress, compare. The
+/// slow context-mixing levels get a smaller input cap.
 pub fn tfz_roundtrip(data: &[u8]) -> bool {
     let Some((&level, input)) = data.split_first() else {
         return false;
     };
-    let level = level % 9 + 1;
-    let input = &input[..input.len().min(MAX_ROUNDTRIP_IN)];
+    let level = level % tenfold_store::tfz::MAX_LEVEL + 1;
+    let cap = if level >= tenfold_store::tfz::CM_LEVEL {
+        MAX_ROUNDTRIP_CM_IN
+    } else {
+        MAX_ROUNDTRIP_IN
+    };
+    let input = &input[..input.len().min(cap)];
     let enc = tenfold_store::tfz::compress(input, level);
     let mut out = vec![0u8; input.len()];
     tenfold_store::tfz::decompress(&enc, &mut out).expect("own output must decode");
