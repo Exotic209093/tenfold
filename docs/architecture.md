@@ -47,6 +47,25 @@ crates/tenfold-probe   compressibility survey of a folder
   at open, so a corrupt or hostile store errors instead of panicking or escaping the
   restore folder.
 
+### Hardware gauge (`tenfold gauge <large file>`)
+
+Measures, without the OS cache: sequential disk read (1 MiB requests, one unbuffered
+handle per thread), 4 KiB random read latency at queue depth 1, memory copy bandwidth,
+and per-codec ratio, encode and decode speed on a sample of the file. It then prints the
+**roofline** for each codec:
+
+```
+roofline = min(disk_seq × ratio, decode speed on all cores, memory copy bandwidth)
+```
+
+The roofline is the fastest any implementation of that codec can read this data on this
+machine. Engine work aims to reach it; codec work aims to raise it.
+
+Early codec numbers on a 32 MiB ARK map slice (Ryzen 7 9800X3D, 256 KiB blocks):
+LZ4 1.89x at 4.4 GB/s per core; zstd:3 2.97x at 1.3 GB/s per core (~10 GB/s all cores).
+On a ~7 GB/s NVMe drive, zstd is then decode-bound at roughly 1.4x native, which is why
+a custom codec with zstd-like ratio and LZ4-like decode speed is on the roadmap.
+
 ## Roadmap
 
 | Milestone | Work | Targets which number |

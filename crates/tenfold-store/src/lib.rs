@@ -13,6 +13,7 @@
 
 pub mod codec;
 pub mod index;
+pub mod io;
 pub mod read;
 pub mod write;
 

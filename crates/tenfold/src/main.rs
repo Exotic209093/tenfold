@@ -1,5 +1,7 @@
 //! tenfold CLI.
 
+mod gauge;
+
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -45,6 +47,21 @@ enum Cmd {
         json: Option<PathBuf>,
         #[command(flatten)]
         opts: WriteArgs,
+    },
+    /// Measure hardware limits (disk, memory, codec speed) using one large file,
+    /// and print the best read speed each codec could reach. Read-only.
+    Gauge {
+        /// A large file on the drive to measure (ideally several GB).
+        file: PathBuf,
+        /// Read at most this many GiB for the disk test.
+        #[arg(long, default_value_t = 4)]
+        max_gib: u64,
+        /// Threads for disk and memory tests (default: all logical CPUs).
+        #[arg(long)]
+        threads: Option<usize>,
+        /// Write the result as JSON.
+        #[arg(long)]
+        json: Option<PathBuf>,
     },
 }
 
@@ -153,6 +170,20 @@ fn main() -> Result<()> {
             }
             if result.verify_failures > 0 {
                 bail!("{} files failed verification", result.verify_failures);
+            }
+        }
+        Cmd::Gauge {
+            file,
+            max_gib,
+            threads,
+            json,
+        } => {
+            let threads = threads.unwrap_or_else(rayon::current_num_threads).max(1);
+            let g = gauge::run(&file, max_gib, threads)?;
+            g.print();
+            if let Some(path) = json {
+                fs::write(&path, serde_json::to_string_pretty(&g)?)?;
+                eprintln!("wrote {}", path.display());
             }
         }
     }
