@@ -35,61 +35,75 @@ Notes on the numbers:
   files.
 - WinFsp mount with a shared block cache, read-ahead workers and writable
   passthrough folders (for game saves).
-- Texture packages decode lazily: reads that fall inside a package's untouched
-  prefix (before `bulk_data_start`) go straight to the store; the whole file is
-  decoded only when a read reaches the transformed texture data.
+- Texture packages decode per region: a read of a package stored with `--unreal`
+  decodes only the BCn mips it overlaps, not the whole file. The mount hot list and
+  the ingest hot pass use the same rule (`mount.md`).
 - Range traces: one `path<TAB>offset<TAB>length` line per run of bytes read
   (`trace.md`). The mount's `--trace <file>` writes them in 64 KiB pages, each page
   once; `tenfold trace <procmon.csv> --ranges` converts a Process Monitor export.
 - Hot-set layout: `tenfold ingest --order-file <trace>` and `tenfold repack
   --order-file <trace>` store only the traced byte ranges at the front of the store,
   in first-read order, then everything else. The index format is unchanged.
+  `--hot-codec` and `--hot-block-kib` give the hot set its own codec and block size.
 - Mount `--prewarm <trace>`: decodes the traced blocks in trace order into the block
   cache before the game asks, pages in the compressed bytes of the rest, and reads
   ahead along the load order. Counters are printed at unmount (`mount.md`).
+- Mount `--kernel-cache` (on by default): Windows caches store files, so repeat reads
+  never reach the mount process. Files in `--writable` folders are opened uncached, so
+  saves stay correct. `--prewarm-os <MiB>` reads the traced ranges through the mount
+  at mount time, so they are in the Windows cache before the game starts.
 - `tenfold replay <trace> --root <dir>` reads a trace from a native folder or a
   mounted store through the same code, and `tenfold drop-cache` empties the Windows
   file cache for a cold run (`measuring.md`).
 
-### Built but not yet run on real hardware
+### Checked on real hardware, synthetic data only (2026-12-18)
 
-All of the following pass their unit tests only (2026-12-18):
-
-- The WinFsp code in `crates/tenfold-mount/src/fs.rs` (trace hook, prewarm start-up,
-  counters). Run the smoke test in `mount.md` first.
-- `tenfold drop-cache`: its system calls have never been executed.
-- `tenfold replay` against a mounted store.
-- The hot-set layout on the ARK install: its size and its effect on launch time are
-  unmeasured.
+On a second machine with WinFsp 2.2 and a 3.2 GB synthetic set: the mount, range
+trace, prewarm, kernel cache, `--prewarm-os`, writable folders with the cache on,
+region decode, the hot tier, `replay` and `drop-cache` all ran and returned correct
+bytes. With the kernel cache on, a warm replay through the mount matched the native
+warm replay, and with `--prewarm-os` a cold replay through the mount was faster than
+the native cold replay. On that small set the hot tier made no measurable difference.
+None of this has run on a real game or on real Unreal packages.
 
 ## Why launch is still slow
 
-Each small, scattered read decodes a whole compressed block that is read cold from
-disk. With 4 MiB blocks a 64 KiB header read paid for a 4 MiB decode. The load-order
-store with 1 MiB blocks cut cold header reads by about 2.5x, but they are still about
-5x slower than native.
+Three costs, in the order they were found:
+
+1. Each small, scattered read decoded a whole compressed block read cold from disk.
+   The hot-set layout, prewarm and per-region texture decode address this.
+2. Every read was a round trip into the mount process. The kernel cache removes it for
+   repeat reads, and `--prewarm-os` for first reads of traced data.
+3. The first open of each file through the mount costs milliseconds, against tens of
+   microseconds natively, because the on-access virus scanner reads the head and tail
+   of the file, and pays again after every remount. `mount.md` lists the options and
+   what each gives up in protection. A trace recorded through the mount contains these
+   scanner reads, so prewarm covers them.
 
 ## Next steps, in order
 
-1. **Smoke-test the mount** on a tiny synthetic store (`mount.md`), and run
-   `tenfold drop-cache` once from an elevated terminal.
-2. **Fix the baseline.** Time the native launch to the main menu cold (`measuring.md`):
+1. **Fix the baseline.** Time the native launch to the main menu cold (`measuring.md`):
    the 9.9 s and 13.1 s figures above were taken with a warm file cache.
-3. **Record two range traces** through the mount: launch to main menu, and a real play
-   session (load a save, move through the map). Keep them as separate files.
-4. **Re-ingest with the launch trace** and measure: hot-set size, launch to menu with
-   and without `--prewarm`, and `tenfold replay` cold and warm on both sides.
-5. **Two-tier store.** Keep the traced set on a fast level and recompress the rest
+2. **Record two range traces** through the mount (`--trace` turns the kernel cache off
+   so the trace is exact): launch to main menu, and a real play session (load a save,
+   move through the map). Keep them as separate files.
+3. **Re-ingest with the launch trace** and measure: hot-set size, launch to menu with
+   `--prewarm` and with `--prewarm --prewarm-os`, and `tenfold replay` cold and warm
+   on both sides. Decide the hot tier from this run, not from the synthetic one.
+4. **Two-tier store.** Keep the traced set on a fast level and recompress the rest
    with the context-mixing levels (tfz:10-12), which are too slow for the load path but
    stronger (hypothesis H4 in `research-plan.md`). The play-session trace decides what
    is cold: map data read during play must not land in the slow tier. On the three
    samples in `architecture.md` tfz:10 stores 10-19% less than tfz:9, which by itself
    would not reach 10x, so the gain on the full install has to be measured and a
    further source of savings found.
-6. **Gaps found on the way.** `repack` cannot apply the `--unreal` transform, so
+5. **Gaps found on the way.** `repack` cannot apply the `--unreal` transform, so
    repacking a transformed store loses it. A store does not record its hot layout, so
    `repack` needs the trace again. Prewarmed blocks are not pinned in the cache.
-   Background decode threads run at normal priority.
+   Background decode threads run at normal priority. With the kernel cache on, traced
+   data is held twice (block cache and Windows cache). Untested: saves written with
+   `ReplaceFileW`, heavy concurrent writes to a writable folder, `--prewarm-os` on a
+   hot set larger than memory.
 
 ## Limits
 
