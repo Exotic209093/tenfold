@@ -66,6 +66,36 @@ LZ4 1.89x at 4.4 GB/s per core; zstd:3 2.97x at 1.3 GB/s per core (~10 GB/s all 
 On a ~7 GB/s NVMe drive, zstd is then decode-bound at roughly 1.4x native, which is why
 a custom codec with zstd-like ratio and LZ4-like decode speed is on the roadmap.
 
+### tfz codec (`crates/tenfold-store/src/tfz`)
+
+tenfold's own block codec. LZ77 with a repeat offset; the parse is split into four
+streams so each is coded on its own:
+
+| Stream | Coding |
+| --- | --- |
+| literals | length-limited (11-bit) canonical Huffman, 4 interleaved streams, 4 symbols per 64-bit load |
+| tokens (1 byte per match: rep flag, literal run, match length) | same Huffman coder |
+| offsets | 2 or 3 raw bytes |
+| extras (long runs and lengths) | LEB128 |
+
+Encoder levels 1-9 trade hash-chain depth and lazy matching for ratio. The decoder is
+safe Rust: corrupt blocks return an error or wrong bytes (caught by BLAKE3), never UB;
+a test mutates compressed blocks 6,000 times to check this.
+
+v0 results, single core, 256 KiB blocks, 64 MiB samples (ratio / decode GB/s):
+
+| Data | zstd:3 | zstd:9 | tfz:3 |
+| --- | --- | --- | --- |
+| ARK map, start of file | 2.60 / 1.27 | 2.99 / 1.53 | 2.91 / 1.21 |
+| ARK map, at 512 MiB | 4.88 / 2.78 | 5.09 / 3.25 | 4.95 / 2.72 |
+| ARK terrain uasset | 15.9 / 3.56 | 18.1 / 4.78 | 15.4 / 3.93 |
+
+So v0 sits at about zstd:9's ratio on map data with zstd:3's decode speed. Profiling
+(`profile_phases` test) shows the sequence loop dominates: half of all matches are 4-7
+bytes and token-dependent branches mispredict. Next steps: entropy-code offsets, three
+repeat offsets, two-phase decode (decode all sequences branch-light, then copy), and a
+wider match-length field.
+
 ## Roadmap
 
 | Milestone | Work | Targets which number |

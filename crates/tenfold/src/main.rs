@@ -53,6 +53,12 @@ enum Cmd {
         #[command(flatten)]
         opts: WriteArgs,
     },
+    /// Compare codecs on one core: ratio, encode and decode speed. Light.
+    Codecs {
+        file: PathBuf,
+        #[command(flatten)]
+        args: CodecArgs,
+    },
     /// Measure hardware limits (disk, memory, codec speed) using one large file,
     /// and print the best read speed each codec could reach. Read-only.
     Gauge {
@@ -68,6 +74,26 @@ enum Cmd {
         #[arg(long)]
         json: Option<PathBuf>,
     },
+}
+
+#[derive(Args, Clone)]
+struct CodecArgs {
+    /// Start of the sample within the file, in MiB.
+    #[arg(long, default_value_t = 0)]
+    offset_mib: u64,
+    /// Sample size in MiB.
+    #[arg(long, default_value_t = 64)]
+    mib: u64,
+    /// Block size in KiB.
+    #[arg(long, default_value_t = 256)]
+    block_kib: usize,
+    /// Codecs to compare (comma-separated).
+    #[arg(
+        long,
+        value_delimiter = ',',
+        default_value = "lz4,zstd:1,zstd:3,zstd:9,tfz:1,tfz:3,tfz:5,tfz:9"
+    )]
+    codecs: Vec<Codec>,
 }
 
 #[derive(Args, Clone)]
@@ -176,6 +202,15 @@ fn main() -> Result<()> {
             if result.verify_failures > 0 {
                 bail!("{} files failed verification", result.verify_failures);
             }
+        }
+        Cmd::Codecs { file, args } => {
+            gauge::codecs(
+                &file,
+                args.offset_mib,
+                args.mib,
+                args.block_kib,
+                &args.codecs,
+            )?;
         }
         Cmd::Gauge {
             file,

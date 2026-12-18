@@ -11,6 +11,8 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 pub enum Codec {
     Lz4,
     Zstd(i32),
+    /// tenfold's own codec, levels 1-9.
+    Tfz(u8),
 }
 
 impl FromStr for Codec {
@@ -20,10 +22,19 @@ impl FromStr for Codec {
         match s {
             "lz4" => Ok(Codec::Lz4),
             "zstd" => Ok(Codec::Zstd(3)),
+            "tfz" => Ok(Codec::Tfz(3)),
+            _ if s.starts_with("tfz:") => {
+                let level: u8 = s[4..].parse().context("invalid tfz level")?;
+                ensure!(
+                    (1..=9).contains(&level),
+                    "tfz level must be between 1 and 9"
+                );
+                Ok(Codec::Tfz(level))
+            }
             _ => {
                 let level = s
                     .strip_prefix("zstd:")
-                    .context("codec must be lz4, zstd or zstd:<level>")?;
+                    .context("codec must be lz4, zstd, zstd:<level>, tfz or tfz:<level>")?;
                 let level: i32 = level.parse().context("invalid zstd level")?;
                 ensure!(
                     (-7..=22).contains(&level),
@@ -40,6 +51,7 @@ impl fmt::Display for Codec {
         match self {
             Codec::Lz4 => write!(f, "lz4"),
             Codec::Zstd(level) => write!(f, "zstd:{level}"),
+            Codec::Tfz(level) => write!(f, "tfz:{level}"),
         }
     }
 }
@@ -51,6 +63,7 @@ pub enum BlockCodec {
     Raw = 0,
     Lz4 = 1,
     Zstd = 2,
+    Tfz = 3,
 }
 
 impl BlockCodec {
@@ -59,6 +72,7 @@ impl BlockCodec {
             0 => BlockCodec::Raw,
             1 => BlockCodec::Lz4,
             2 => BlockCodec::Zstd,
+            3 => BlockCodec::Tfz,
             _ => bail!("unknown block codec {v}"),
         })
     }
@@ -89,6 +103,7 @@ pub fn compress(codec: Codec, data: &[u8]) -> Result<(BlockCodec, Vec<u8>)> {
                 Ok(slot.as_mut().expect("set above").1.compress(data)?)
             })?,
         ),
+        Codec::Tfz(level) => (BlockCodec::Tfz, crate::tfz::compress(data, level)),
     };
     if out.len() * 100 >= data.len() * (100 - MIN_SAVING_PERCENT) {
         return Ok((BlockCodec::Raw, data.to_vec()));
@@ -106,6 +121,10 @@ pub fn decompress_into(tag: BlockCodec, src: &[u8], dst: &mut [u8]) -> Result<()
         }
         BlockCodec::Lz4 => {
             lz4_flex::block::decompress_into(src, dst).map_err(|e| anyhow!("lz4: {e}"))?
+        }
+        BlockCodec::Tfz => {
+            crate::tfz::decompress(src, dst)?;
+            dst.len()
         }
         BlockCodec::Zstd => ZSTD_DCTX.with(|cell| -> Result<usize> {
             let mut slot = cell.borrow_mut();
@@ -137,12 +156,21 @@ mod tests {
         assert_eq!("zstd:19".parse::<Codec>().unwrap(), Codec::Zstd(19));
         assert!("zstd:99".parse::<Codec>().is_err());
         assert!("gzip".parse::<Codec>().is_err());
+        assert_eq!("tfz".parse::<Codec>().unwrap(), Codec::Tfz(3));
+        assert_eq!("tfz:7".parse::<Codec>().unwrap(), Codec::Tfz(7));
+        assert!("tfz:0".parse::<Codec>().is_err());
     }
 
     #[test]
     fn round_trips_every_codec() {
         let data = b"tenfold block ".repeat(5000);
-        for codec in [Codec::Lz4, Codec::Zstd(1), Codec::Zstd(19)] {
+        for codec in [
+            Codec::Lz4,
+            Codec::Zstd(1),
+            Codec::Zstd(19),
+            Codec::Tfz(1),
+            Codec::Tfz(5),
+        ] {
             let (tag, out) = compress(codec, &data).unwrap();
             assert_ne!(tag, BlockCodec::Raw);
             let mut back = vec![0u8; data.len()];

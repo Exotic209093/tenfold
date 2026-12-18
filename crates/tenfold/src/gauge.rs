@@ -65,7 +65,15 @@ pub fn run(file: &Path, max_gib: u64, threads: usize) -> Result<Gauge> {
     let blocks: Vec<&[u8]> = sample.chunks(BLOCK).collect();
 
     let mut codecs = Vec::new();
-    for c in [Codec::Lz4, Codec::Zstd(1), Codec::Zstd(3), Codec::Zstd(9)] {
+    for c in [
+        Codec::Lz4,
+        Codec::Zstd(1),
+        Codec::Zstd(3),
+        Codec::Zstd(9),
+        Codec::Tfz(1),
+        Codec::Tfz(3),
+        Codec::Tfz(5),
+    ] {
         let g = codec_gauge(c, &blocks, sample.len())?;
         let disk_side = disk_seq_gbps * g.0;
         let (roofline_gbps, limited_by) = [
@@ -231,4 +239,67 @@ fn codec_gauge(c: Codec, blocks: &[&[u8]], total: usize) -> Result<(f64, f64, f6
     let dec_all = (total * PASSES) as f64 / 1e9 / t.elapsed().as_secs_f64();
 
     Ok((total as f64 / stored as f64, enc, dec1, dec_all))
+}
+
+/// Single-core codec comparison on a slice of one file. Light: one thread only.
+pub fn codecs(
+    file: &Path,
+    offset_mib: u64,
+    mib: u64,
+    block_kib: usize,
+    list: &[Codec],
+) -> Result<()> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = fs::File::open(file)?;
+    f.seek(SeekFrom::Start(offset_mib << 20))?;
+    let mut sample = Vec::new();
+    f.take(mib << 20).read_to_end(&mut sample)?;
+    ensure!(
+        !sample.is_empty(),
+        "sample is empty (offset past end of file?)"
+    );
+    let block = block_kib * 1024;
+    let blocks: Vec<&[u8]> = sample.chunks(block).collect();
+    let total = sample.len() as f64;
+    println!(
+        "{} MiB sample at {} MiB, {} KiB blocks, single core",
+        sample.len() >> 20,
+        offset_mib,
+        block_kib
+    );
+    println!(
+        "{:<8} {:>7} {:>10} {:>10}",
+        "codec", "ratio", "enc MB/s", "dec MB/s"
+    );
+    for &c in list {
+        let t = Instant::now();
+        let enc: Vec<(BlockCodec, Vec<u8>, usize)> = blocks
+            .iter()
+            .map(|b| codec::compress(c, b).map(|(tag, out)| (tag, out, b.len())))
+            .collect::<Result<_>>()?;
+        let enc_s = t.elapsed().as_secs_f64();
+        let stored: usize = enc.iter().map(|e| e.1.len()).sum();
+        let mut buf = vec![0u8; block];
+        // Best of three decode passes.
+        let mut dec_s = f64::MAX;
+        for _ in 0..3 {
+            let t = Instant::now();
+            for (tag, data, len) in &enc {
+                codec::decompress_into(*tag, data, &mut buf[..*len])?;
+            }
+            dec_s = dec_s.min(t.elapsed().as_secs_f64());
+        }
+        for ((tag, data, len), orig) in enc.iter().zip(&blocks) {
+            codec::decompress_into(*tag, data, &mut buf[..*len])?;
+            ensure!(&buf[..*len] == *orig, "{c} round trip mismatch");
+        }
+        println!(
+            "{:<8} {:>7.3} {:>10.0} {:>10.0}",
+            c.to_string(),
+            total / stored as f64,
+            total / 1e6 / enc_s,
+            total / 1e6 / dec_s
+        );
+    }
+    Ok(())
 }
