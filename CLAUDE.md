@@ -10,7 +10,11 @@ up to hardware limits. All Rust. Public, MIT. Never commit private measurement d
   parallel compress, packs), `read.rs` (mmap packs, per-thread block LRU, validation),
   `index.rs` (binary index format), `codec.rs` (lz4/zstd, raw fallback).
 - `crates/tenfold-store/src/tfz/` – own codec: `mod.rs` (LZ parse, stream format, decoder),
-  `huffman.rs` (11-bit canonical Huffman, 4 streams). Profile with
+  `huffman.rs` (11-bit canonical Huffman, 4 streams), `filter.rs` (reversible pre-filters,
+  chosen per block by `choose_filter`; `Spec` = filter id + parameters at the block start),
+  `lanes.rs` (`Lanes4`: row-width detection + per-byte-lane 2-D predictors for grids of
+  4-byte cells; planned from a sample, undo is one const-generic loop per lane). Explore
+  filters with `filter_explore` / `undo_speed` (`--ignored`, `TFZ_PROFILE_FILE`). Profile with
   `TFZ_PROFILE_FILE=<file> cargo test --release -p tenfold-store --lib profile_phases -- --ignored --nocapture`.
   Compare codecs: `tenfold codecs <file> --mib 64` (single core, light).
 - `crates/tenfold-store/src/io.rs` – unbuffered (FILE_FLAG_NO_BUFFERING) aligned reads.

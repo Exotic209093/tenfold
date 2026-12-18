@@ -24,6 +24,7 @@
 
 pub mod filter;
 mod huffman;
+mod lanes;
 mod optimal;
 
 use std::cell::RefCell;
@@ -506,24 +507,27 @@ fn write_section(out: &mut Vec<u8>, data: &[u8]) {
 /// Output: `filter:u8` followed by the LZ block of the filtered data. The filter is
 /// chosen per block by trial compression (see `choose_filter`).
 pub fn compress(src: &[u8], level: u8) -> Vec<u8> {
-    let f = choose_filter(src, level);
-    let mut out = vec![f as u8];
-    if f == filter::Filter::None {
+    let spec = choose_filter(src, level);
+    let mut out = Vec::new();
+    spec.write(&mut out);
+    if spec.is_none() {
         out.extend_from_slice(&compress_lz(src, level));
     } else {
-        out.extend_from_slice(&compress_lz(&filter::apply(f, src), level));
+        out.extend_from_slice(&compress_lz(&spec.apply(src), level));
     }
     out
 }
 
 /// Pick the filter that compresses `src` smallest, by trial compression of a sample:
-/// 64 KiB at level 1 below level 7, 256 KiB at level 3 from level 7 up.
-fn choose_filter(src: &[u8], level: u8) -> filter::Filter {
-    use filter::Filter;
+/// 64 KiB at level 1 below level 7, 256 KiB at level 3 from level 7 up. The `Lanes4`
+/// plan is made from the same sample and only trialled when its estimate beats plain
+/// byte planes.
+fn choose_filter(src: &[u8], level: u8) -> filter::Spec {
+    use filter::{Filter, Spec};
     const SAMPLE: usize = 64 * 1024;
     const DEEP_SAMPLE: usize = 256 * 1024;
     if src.len() < 4096 {
-        return Filter::None;
+        return Spec::Plain(Filter::None);
     }
     let (sample, trial_level) = if level >= 7 {
         let n = DEEP_SAMPLE.min(src.len());
@@ -535,18 +539,35 @@ fn choose_filter(src: &[u8], level: u8) -> filter::Filter {
         let start = ((src.len() - SAMPLE) / 2) & !15;
         (&src[start..start + SAMPLE], 1)
     };
-    filter::ALL
-        .iter()
-        .copied()
-        .min_by_key(|&f| {
-            if f == Filter::None {
-                compress_lz(sample, trial_level).len()
-            } else {
-                compress_lz(&filter::apply(f, sample), trial_level).len()
+    let trial = |spec: Spec| {
+        if spec.is_none() {
+            compress_lz(sample, trial_level).len()
+        } else {
+            compress_lz(&spec.apply(sample), trial_level).len()
+        }
+    };
+    let mut best = (usize::MAX, Spec::Plain(Filter::None));
+    for f in filter::ALL {
+        let size = trial(Spec::Plain(f));
+        if size < best.0 {
+            best = (size, Spec::Plain(f));
+        }
+    }
+    if let Some(plan) = filter::plan_lanes(sample) {
+        if plan.bits < plan.raw_bits * LANES_TRIAL_RATIO {
+            let spec = Spec::Lanes(plan.lanes);
+            let size = trial(spec);
+            if size < best.0 {
+                best = (size, spec);
             }
-        })
-        .unwrap_or(Filter::None)
+        }
+    }
+    best.1
 }
+
+/// A `Lanes4` plan is only trialled when its estimated bits are below this fraction of
+/// the estimate for plain byte planes.
+const LANES_TRIAL_RATIO: f32 = 0.97;
 
 /// LZ-compress one block without a filter.
 fn compress_lz(src: &[u8], level: u8) -> Vec<u8> {
@@ -725,13 +746,10 @@ thread_local! {
 
 /// Decode one block into `dst`, which must be exactly the original length.
 pub fn decompress(src: &[u8], dst: &mut [u8]) -> Result<()> {
-    let Some((&f, lz)) = src.split_first() else {
-        bail!("tfz block empty");
-    };
-    let f = filter::Filter::from_u8(f)?;
+    let (f, lz) = filter::Spec::read(src)?;
     SCRATCH.with(|cell| {
         let mut s = cell.borrow_mut();
-        if f == filter::Filter::None {
+        if f.is_none() {
             return decompress_with(lz, dst, &mut s);
         }
         FILTERED.with(|fb| {
@@ -741,7 +759,7 @@ pub fn decompress(src: &[u8], dst: &mut [u8]) -> Result<()> {
             }
             let tmp = &mut tmp[..dst.len()];
             decompress_with(lz, tmp, &mut s)?;
-            filter::undo(f, tmp, dst)
+            f.undo(tmp, dst)
         })
     })
 }
@@ -978,9 +996,68 @@ mod tests {
         );
     }
 
+    /// Rows of 4-byte cells: smooth 16-bit height, a gradient byte and a constant byte.
+    fn landscape(cells: usize, width: usize) -> Vec<u8> {
+        let mut v = Vec::with_capacity(cells * 4);
+        for i in 0..cells {
+            let (r, c) = ((i / width) as i64, (i % width) as i64);
+            // Rough along a row, coherent down a column: only a 2-D predictor sees it.
+            let rough = ((c * 2_654_435_761) >> 7) % 4000;
+            let noise = ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 60) as i64 % 4;
+            let h = (10_000 + rough + r * 3 + noise) as u16;
+            v.extend_from_slice(&h.to_le_bytes());
+            v.push(((rough >> 3) + r) as u8);
+            v.push(0x80);
+        }
+        v
+    }
+
+    #[test]
+    fn grid_data_uses_lanes_and_round_trips() {
+        for cells in [65_536usize, 65_537, 20_000, 1100] {
+            for extra in [0usize, 1, 3] {
+                let mut data = landscape(cells, 512);
+                data.extend((0..extra).map(|i| i as u8 + 9));
+                for level in [1, 3, 7] {
+                    let enc = compress(&data, level);
+                    if cells >= 20_000 {
+                        assert_eq!(enc[0], filter::Filter::Lanes4 as u8, "cells {cells}");
+                    }
+                    let plain = compress_lz(&data, level).len();
+                    if cells >= 20_000 {
+                        assert!(enc.len() * 2 < plain, "{} vs plain {plain}", enc.len());
+                    }
+                    let mut out = vec![0u8; data.len()];
+                    decompress(&enc, &mut out).unwrap();
+                    assert_eq!(out, data, "cells {cells} extra {extra} level {level}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn corrupt_lanes_header_is_an_error() {
+        let data = landscape(30_000, 512);
+        let enc = compress(&data, 3);
+        assert_eq!(enc[0], filter::Filter::Lanes4 as u8);
+        let mut out = vec![0u8; data.len()];
+        let mut zero_width = enc.clone();
+        zero_width[1] = 0;
+        zero_width[2] = 0;
+        assert!(decompress(&zero_width, &mut out).is_err());
+        let mut bad_mode = enc.clone();
+        bad_mode[3] = 99;
+        assert!(decompress(&bad_mode, &mut out).is_err());
+        assert!(decompress(&enc[..4], &mut out).is_err());
+        let mut huge_width = enc;
+        huge_width[1] = 0xFF;
+        huge_width[2] = 0xFF;
+        let _ = decompress(&huge_width, &mut out);
+    }
+
     #[test]
     fn corrupt_input_never_panics() {
-        for data in [&corpus()[7], &corpus()[9]] {
+        for data in [&corpus()[7], &corpus()[9], &landscape(70_000, 512)] {
             let enc = compress(data, 3);
             let mut out = vec![0u8; data.len()];
             let mut x = 0x1234_5678_9ABC_DEF0u64;
@@ -1090,6 +1167,69 @@ mod explore {
     use super::*;
     use std::io::{Read, Seek, SeekFrom};
 
+    fn load64(off: u64) -> Option<Vec<u8>> {
+        let path = std::env::var("TFZ_PROFILE_FILE").ok()?;
+        let mut f = std::fs::File::open(path).unwrap();
+        f.seek(SeekFrom::Start(off << 20)).unwrap();
+        let mut data = Vec::new();
+        f.take(64 << 20).read_to_end(&mut data).unwrap();
+        Some(data)
+    }
+
+    /// Best-of-N speed of the filter undo alone (single core, in memory):
+    /// `TFZ_PROFILE_FILE=<path> cargo test --release -p tenfold-store --lib undo_speed -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn undo_speed() {
+        let off: u64 = std::env::var("TFZ_PROFILE_OFFSET_MIB")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let Some(data) = load64(off) else { return };
+        let blocks: Vec<&[u8]> = data
+            .chunks(256 * 1024)
+            .filter(|b| b.len() == 256 * 1024)
+            .collect();
+        let plan_specs: Vec<filter::Spec> = blocks
+            .iter()
+            .map(|b| match filter::plan_lanes(b) {
+                Some(p) => filter::Spec::Lanes(p.lanes),
+                None => filter::Spec::Plain(filter::Filter::None),
+            })
+            .collect();
+        let mut mc = [0usize; 8];
+        for s in &plan_specs {
+            if let filter::Spec::Lanes(l) = s {
+                for m in l.modes {
+                    mc[m as usize] += 1;
+                }
+            }
+        }
+        println!("planned lane modes (raw,left,up,grad): {mc:?}");
+        let run = |name: &str, specs: Vec<filter::Spec>| {
+            let enc: Vec<Vec<u8>> = blocks.iter().zip(&specs).map(|(b, s)| s.apply(b)).collect();
+            let mut out = vec![0u8; 256 * 1024];
+            let mut best = f64::MAX;
+            for _ in 0..15 {
+                let t = std::time::Instant::now();
+                for (e, s) in enc.iter().zip(&specs) {
+                    s.undo(e, &mut out).unwrap();
+                }
+                best = best.min(t.elapsed().as_secs_f64());
+            }
+            println!("undo {name:<8} {:.2} GB/s", data.len() as f64 / 1e9 / best);
+        };
+        run(
+            "delta32",
+            vec![filter::Spec::Plain(filter::Filter::Delta32); blocks.len()],
+        );
+        run(
+            "shuffle4",
+            vec![filter::Spec::Plain(filter::Filter::Shuffle4); blocks.len()],
+        );
+        run("lanes", plan_specs);
+    }
+
     /// Size of each filter + tfz on a real file (64 MiB, 256 KiB blocks), and the size
     /// of picking the best filter per block:
     /// `TFZ_PROFILE_FILE=<path> cargo test --release -p tenfold-store --lib filter_explore -- --ignored --nocapture`
@@ -1107,10 +1247,12 @@ mod explore {
         f.seek(SeekFrom::Start(off << 20)).unwrap();
         let mut data = Vec::new();
         f.take(64 << 20).read_to_end(&mut data).unwrap();
-        let mut totals = [0usize; 6];
+        let mut totals = [0usize; filter::ALL.len()];
         let mut best_total = 0usize;
-        let mut wins = [0usize; 6];
+        let mut chosen_total = 0usize;
+        let mut wins = [0usize; filter::ALL.len()];
         for block in data.chunks(256 * 1024) {
+            chosen_total += compress(block, 3).len();
             let sizes: Vec<usize> = filter::ALL
                 .iter()
                 .map(|&flt| compress_lz(&filter::apply(flt, block), 3).len())
@@ -1131,5 +1273,9 @@ mod explore {
             );
         }
         println!("best/block {:.3}x", data.len() as f64 / best_total as f64);
+        println!(
+            "compress(level 3) {:.3}x",
+            data.len() as f64 / chosen_total as f64
+        );
     }
 }

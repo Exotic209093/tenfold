@@ -7,6 +7,8 @@
 
 use anyhow::{bail, ensure, Result};
 
+pub use super::lanes::{plan as plan_lanes, Lanes, Plan};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Filter {
@@ -21,8 +23,12 @@ pub enum Filter {
     Delta16 = 4,
     /// Delta of u32 words, then 4 byte planes.
     Delta32 = 5,
+    /// 4-byte cells in rows, one predictor per byte lane (see `Lanes`). Carries
+    /// parameters, so it is only valid inside a `Spec`.
+    Lanes4 = 6,
 }
 
+/// The parameterless filters; `Lanes4` is planned per block by `plan_lanes`.
 pub const ALL: [Filter; 6] = [
     Filter::None,
     Filter::Delta8,
@@ -41,6 +47,7 @@ impl Filter {
             3 => Filter::Shuffle4,
             4 => Filter::Delta16,
             5 => Filter::Delta32,
+            6 => Filter::Lanes4,
             _ => bail!("tfz unknown filter {v}"),
         })
     }
@@ -112,11 +119,11 @@ fn delta_words(buf: &mut [u8], stride: usize) {
     }
 }
 
-/// Apply `f` to `src`.
+/// Apply a parameterless `f` to `src` (`Lanes4` needs parameters: use `Spec`).
 pub fn apply(f: Filter, src: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     match f {
-        Filter::None => out.extend_from_slice(src),
+        Filter::None | Filter::Lanes4 => out.extend_from_slice(src),
         Filter::Delta8 => {
             out.reserve(src.len());
             let mut prev = 0u8;
@@ -137,10 +144,12 @@ pub fn apply(f: Filter, src: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Undo `f`: `data` is the filtered bytes, `out` receives the original (same length).
+/// Undo a parameterless `f`: `data` is the filtered bytes, `out` receives the original
+/// (same length).
 pub fn undo(f: Filter, data: &[u8], out: &mut [u8]) -> Result<()> {
     ensure!(data.len() == out.len(), "tfz filter length mismatch");
     match f {
+        Filter::Lanes4 => bail!("tfz lanes filter without parameters"),
         Filter::None => out.copy_from_slice(data),
         Filter::Delta8 => {
             let mut prev = 0u8;
@@ -155,6 +164,58 @@ pub fn undo(f: Filter, data: &[u8], out: &mut [u8]) -> Result<()> {
         Filter::Delta32 => unshuffle4(data, out, true),
     }
     Ok(())
+}
+
+/// A filter together with its parameters, as stored at the start of a block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Spec {
+    Plain(Filter),
+    Lanes(Lanes),
+}
+
+impl Spec {
+    pub fn is_none(&self) -> bool {
+        *self == Spec::Plain(Filter::None)
+    }
+
+    /// Append the filter id and its parameters.
+    pub fn write(&self, out: &mut Vec<u8>) {
+        match self {
+            Spec::Plain(f) => out.push(*f as u8),
+            Spec::Lanes(l) => {
+                out.push(Filter::Lanes4 as u8);
+                l.write(out);
+            }
+        }
+    }
+
+    /// Parse the spec at the start of a block; returns it and the remaining bytes.
+    pub fn read(src: &[u8]) -> Result<(Self, &[u8])> {
+        let Some((&id, rest)) = src.split_first() else {
+            bail!("tfz block empty");
+        };
+        match Filter::from_u8(id)? {
+            Filter::Lanes4 => {
+                let (l, rest) = Lanes::read(rest)?;
+                Ok((Spec::Lanes(l), rest))
+            }
+            f => Ok((Spec::Plain(f), rest)),
+        }
+    }
+
+    pub fn apply(&self, src: &[u8]) -> Vec<u8> {
+        match self {
+            Spec::Plain(f) => apply(*f, src),
+            Spec::Lanes(l) => l.apply(src),
+        }
+    }
+
+    pub fn undo(&self, data: &[u8], out: &mut [u8]) -> Result<()> {
+        match self {
+            Spec::Plain(f) => undo(*f, data, out),
+            Spec::Lanes(l) => l.undo(data, out),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -173,5 +234,29 @@ mod tests {
                 assert_eq!(out, data, "{f:?} len {len}");
             }
         }
+    }
+
+    #[test]
+    fn spec_header_round_trips() {
+        let specs = [
+            Spec::Plain(Filter::None),
+            Spec::Plain(Filter::Delta32),
+            Spec::Lanes(Lanes {
+                width: 512,
+                modes: [0, 2, 3, 1],
+            }),
+        ];
+        for s in specs {
+            let mut b = Vec::new();
+            s.write(&mut b);
+            b.extend_from_slice(&[7, 8]);
+            let (back, rest) = Spec::read(&b).unwrap();
+            assert_eq!(back, s);
+            assert_eq!(rest, &[7, 8]);
+        }
+        assert!(Spec::read(&[]).is_err());
+        assert!(Spec::read(&[Filter::Lanes4 as u8, 1]).is_err());
+        assert!(Spec::read(&[200]).is_err());
+        assert!(undo(Filter::Lanes4, &[0; 4], &mut [0; 4]).is_err());
     }
 }
