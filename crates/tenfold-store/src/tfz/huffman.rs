@@ -1,24 +1,32 @@
-//! Length-limited canonical Huffman coding over bytes, with four interleaved streams
-//! so the decoder keeps four independent dependency chains in flight.
+//! Length-limited canonical Huffman coding over bytes, with six interleaved streams so
+//! the decoder keeps six independent dependency chains in flight. Symbol `i` goes to
+//! stream `i % 6`, which keeps the streams the same length and makes the decoder write
+//! consecutive output.
 //!
 //! Section payload:
 //! ```text
 //! lens[128]          code length per symbol, 4 bits each (low nibble = even symbol)
-//! len0 len1 len2:u32 byte length of streams 0..2 (stream 3 takes the rest)
-//! stream0..stream3   LSB-first bit streams, each followed by 8 zero padding bytes
+//! len0..len4:u32     byte length of streams 0..4 (stream 5 takes the rest)
+//! stream0..stream5   LSB-first bit streams, no padding (the decoder reads zeros past the end)
 //! ```
 
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{ensure, Result};
 
 /// Longest code. 11 bits keeps the decode table at 2048 entries (4 KiB, L1-resident).
 pub const MAX_BITS: u32 = 11;
 const TABLE_SIZE: usize = 1 << MAX_BITS;
 const MASK: u64 = TABLE_SIZE as u64 - 1;
-const PAD: usize = 8;
-const HEADER: usize = 128 + 12;
+/// Interleaved bit streams; more streams keep more independent decode chains in flight.
+const STREAMS: usize = 6;
+/// Symbols decoded per 64-bit load (PER_LOAD * MAX_BITS <= 57 valid bits).
+const PER_LOAD: usize = 4;
+/// Output symbols per decoder step: `PER_LOAD` per stream.
+const GROUP: usize = PER_LOAD * STREAMS;
+const HEADER: usize = 128 + 4 * (STREAMS - 1);
 
 /// Code lengths for each byte value, limited to MAX_BITS. 0 = symbol unused.
 pub fn code_lengths(counts: &[u64; 256]) -> [u8; 256] {
@@ -97,31 +105,52 @@ fn canonical_codes(lens: &[u8; 256]) -> [u16; 256] {
     codes
 }
 
-/// Decode table: entry = symbol | (length << 8), indexed by the next MAX_BITS bits.
-type Table = [u16; TABLE_SIZE];
+/// Decode tables indexed by the next MAX_BITS bits. Separate arrays keep the length
+/// (the loop-carried value) one load away from the index.
+struct Table {
+    len: [u8; TABLE_SIZE],
+    sym: [u8; TABLE_SIZE],
+}
 
-fn build_table(lens: &[u8; 256]) -> Result<Box<Table>> {
-    let mut kraft = 0u64;
-    for &l in lens.iter().filter(|&&l| l > 0) {
-        ensure!(u32::from(l) <= MAX_BITS, "huffman code too long");
-        kraft += 1u64 << (MAX_BITS - u32::from(l));
+fn build_table(lens: &[u8; 256], table: &mut Table) -> Result<()> {
+    let mut bl_count = [0u32; 16];
+    for &l in lens {
+        bl_count[l as usize & 15] += 1;
     }
-    ensure!(kraft <= TABLE_SIZE as u64, "huffman code over-subscribed");
-    let codes = canonical_codes(lens);
+    ensure!(
+        bl_count[MAX_BITS as usize + 1..].iter().all(|&c| c == 0),
+        "huffman code too long"
+    );
+    let mut kraft = 0u32;
+    let mut next = [0u32; MAX_BITS as usize + 1];
+    let mut code = 0u32;
+    for bits in 1..=MAX_BITS as usize {
+        kraft += bl_count[bits] << (MAX_BITS as usize - bits);
+        code = (code + bl_count[bits - 1] * (bits > 1) as u32) << 1;
+        next[bits] = code;
+    }
+    ensure!(kraft <= TABLE_SIZE as u32, "huffman code over-subscribed");
     // Unused slots decode as symbol 0 with length 1: wrong but memory-safe on corrupt
     // input. Valid streams never reach them; BLAKE3 verification catches corruption.
-    let mut table: Box<Table> = Box::new([1u16 << 8; TABLE_SIZE]);
-    for s in 0..256 {
-        let l = lens[s] as usize;
-        if l > 0 {
-            let mut idx = codes[s] as usize;
-            while idx < TABLE_SIZE {
-                table[idx] = s as u16 | ((l as u16) << 8);
-                idx += 1 << l;
-            }
+    if kraft < TABLE_SIZE as u32 {
+        table.len.fill(1);
+        table.sym.fill(0);
+    }
+    for (s, &l) in lens.iter().enumerate() {
+        if l == 0 {
+            continue;
+        }
+        let l = u32::from(l);
+        let c = next[l as usize];
+        next[l as usize] += 1;
+        let mut idx = (c.reverse_bits() >> (32 - l)) as usize;
+        while idx < TABLE_SIZE {
+            table.len[idx] = l as u8;
+            table.sym[idx] = s as u8;
+            idx += 1 << l;
         }
     }
-    Ok(table)
+    Ok(())
 }
 
 struct BitWriter {
@@ -156,75 +185,61 @@ impl BitWriter {
             self.acc >>= 8;
             self.n = self.n.saturating_sub(8);
         }
-        self.out.extend_from_slice(&[0u8; PAD]);
         self.out
     }
 }
 
-struct BitReader<'a> {
-    buf: &'a [u8],
-    pos: usize,
+/// Next 57+ bits of `body` at bit position `pos`, LSB-first.
+#[inline(always)]
+fn peek(body: &[u8], pos: usize) -> u64 {
+    let byte = pos >> 3;
+    let w = match body.get(byte..byte + 8) {
+        Some(s) => u64::from_le_bytes(s.try_into().expect("8 bytes")),
+        None => peek_tail(body, byte),
+    };
+    w >> (pos & 7)
 }
 
-impl BitReader<'_> {
-    /// Next 57+ bits, LSB-first. Past the end of a corrupt stream, reads zeros.
-    #[inline(always)]
-    fn word(&self) -> u64 {
-        let byte = self.pos >> 3;
-        let w = match self.buf.get(byte..byte + 8) {
-            Some(s) => u64::from_le_bytes(s.try_into().expect("8 bytes")),
-            None => {
-                let mut b = [0u8; 8];
-                if let Some(rest) = self.buf.get(byte..) {
-                    b[..rest.len()].copy_from_slice(rest);
-                }
-                u64::from_le_bytes(b)
-            }
-        };
-        w >> (self.pos & 7)
+/// `peek` near the end of `body` (or past it, on a corrupt stream): missing bytes read
+/// as zeros.
+#[cold]
+#[inline(never)]
+fn peek_tail(body: &[u8], byte: usize) -> u64 {
+    let mut b = [0u8; 8];
+    if let Some(rest) = body.get(byte..) {
+        let n = rest.len().min(8);
+        b[..n].copy_from_slice(&rest[..n]);
     }
-
-    #[inline(always)]
-    fn decode1(&mut self, t: &Table) -> u8 {
-        let e = t[(self.word() & MASK) as usize];
-        self.pos += (e >> 8) as usize;
-        e as u8
-    }
-
-    /// Four symbols from one 64-bit load (4 * MAX_BITS = 44 <= 57 bits).
-    #[inline(always)]
-    fn decode4(&mut self, t: &Table, out: &mut [u8; 4]) {
-        let w = self.word();
-        let e0 = t[(w & MASK) as usize];
-        let s0 = u32::from(e0 >> 8);
-        let e1 = t[((w >> s0) & MASK) as usize];
-        let s1 = s0 + u32::from(e1 >> 8);
-        let e2 = t[((w >> s1) & MASK) as usize];
-        let s2 = s1 + u32::from(e2 >> 8);
-        let e3 = t[((w >> s2) & MASK) as usize];
-        let s3 = s2 + u32::from(e3 >> 8);
-        out[0] = e0 as u8;
-        out[1] = e1 as u8;
-        out[2] = e2 as u8;
-        out[3] = e3 as u8;
-        self.pos += s3 as usize;
-    }
+    u64::from_le_bytes(b)
 }
 
-/// Bounds of the four streams' outputs for `count` symbols.
-fn part_bounds(count: usize) -> [usize; 5] {
-    let q = count.div_ceil(4);
-    [
-        0,
-        q.min(count),
-        (2 * q).min(count),
-        (3 * q).min(count),
-        count,
-    ]
+/// One symbol; advances `pos`.
+#[inline(always)]
+fn decode1(t: &Table, body: &[u8], pos: &mut usize) -> u8 {
+    let i = (peek(body, *pos) & MASK) as usize;
+    *pos += usize::from(t.len[i]);
+    t.sym[i]
 }
 
-/// Huffman-encode `data` into a section payload.
-pub fn encode4(data: &[u8]) -> Vec<u8> {
+/// `PER_LOAD` symbols from one 64-bit load; advances `pos`.
+#[inline(always)]
+fn decode_load(t: &Table, body: &[u8], pos: &mut usize) -> [u8; PER_LOAD] {
+    let w = peek(body, *pos);
+    let mut shift = 0u32;
+    let mut out = [0u8; PER_LOAD];
+    for o in &mut out {
+        let i = ((w >> shift) & MASK) as usize;
+        shift += u32::from(t.len[i]);
+        *o = t.sym[i];
+    }
+    *pos += shift as usize;
+    out
+}
+
+/// Huffman-encode `data` into a section payload. Symbol `i` goes to stream
+/// `i % STREAMS`, so every stream sees the same statistics and the decoder writes
+/// consecutive output.
+pub fn encode(data: &[u8]) -> Vec<u8> {
     let mut counts = [0u64; 256];
     for &b in data {
         counts[b as usize] += 1;
@@ -232,12 +247,10 @@ pub fn encode4(data: &[u8]) -> Vec<u8> {
     let lens = code_lengths(&counts);
     let codes = canonical_codes(&lens);
 
-    let bounds = part_bounds(data.len());
-    let streams: Vec<Vec<u8>> = (0..4)
+    let streams: Vec<Vec<u8>> = (0..STREAMS)
         .map(|k| {
-            let part = &data[bounds[k]..bounds[k + 1]];
-            let mut w = BitWriter::new(part.len() / 2 + 16);
-            for &b in part {
+            let mut w = BitWriter::new(data.len() / (2 * STREAMS) + 16);
+            for &b in data.iter().skip(k).step_by(STREAMS) {
                 w.put(u64::from(codes[b as usize]), u32::from(lens[b as usize]));
             }
             w.finish()
@@ -248,7 +261,7 @@ pub fn encode4(data: &[u8]) -> Vec<u8> {
     for pair in lens.chunks(2) {
         out.push(pair[0] | (pair[1] << 4));
     }
-    for s in &streams[..3] {
+    for s in &streams[..STREAMS - 1] {
         out.extend_from_slice(&(s.len() as u32).to_le_bytes());
     }
     for s in &streams {
@@ -257,74 +270,56 @@ pub fn encode4(data: &[u8]) -> Vec<u8> {
     out
 }
 
+thread_local! {
+    static TABLE: RefCell<Box<Table>> = RefCell::new(Box::new(Table {
+        len: [0; TABLE_SIZE],
+        sym: [0; TABLE_SIZE],
+    }));
+}
+
 /// Decode a section payload of `out.len()` symbols into `out`.
-pub fn decode4(payload: &[u8], out: &mut [u8]) -> Result<()> {
+pub fn decode(payload: &[u8], out: &mut [u8]) -> Result<()> {
+    TABLE.with(|t| decode_with(payload, out, &mut t.borrow_mut()))
+}
+
+#[inline(never)]
+fn decode_with(payload: &[u8], out: &mut [u8], table: &mut Table) -> Result<()> {
     ensure!(payload.len() >= HEADER, "huffman section truncated");
     let mut lens = [0u8; 256];
     for (i, &b) in payload[..128].iter().enumerate() {
         lens[2 * i] = b & 15;
         lens[2 * i + 1] = b >> 4;
     }
-    let table = build_table(&lens)?;
-    let len_at = |i: usize| -> usize {
-        u32::from_le_bytes(
-            payload[128 + 4 * i..132 + 4 * i]
-                .try_into()
-                .expect("4 bytes"),
-        ) as usize
-    };
-    let (l0, l1, l2) = (len_at(0), len_at(1), len_at(2));
+    build_table(&lens, table)?;
+    let table: &Table = table;
     let body = &payload[HEADER..];
-    let Some(s3_start) = l0.checked_add(l1).and_then(|x| x.checked_add(l2)) else {
-        bail!("huffman stream lengths overflow");
-    };
-    ensure!(s3_start <= body.len(), "huffman streams truncated");
-    let mut r0 = BitReader {
-        buf: &body[..l0],
-        pos: 0,
-    };
-    let mut r1 = BitReader {
-        buf: &body[l0..l0 + l1],
-        pos: 0,
-    };
-    let mut r2 = BitReader {
-        buf: &body[l0 + l1..s3_start],
-        pos: 0,
-    };
-    let mut r3 = BitReader {
-        buf: &body[s3_start..],
-        pos: 0,
-    };
-
-    let b = part_bounds(out.len());
-    let (o0, rest) = out.split_at_mut(b[1]);
-    let (o1, rest) = rest.split_at_mut(b[2] - b[1]);
-    let (o2, o3) = rest.split_at_mut(b[3] - b[2]);
-
-    // Stream 3 is the shortest; run all four streams together, 4 symbols at a time.
-    let quads = o3.len() / 4;
-    for (((c0, c1), c2), c3) in o0
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(o1.as_chunks_mut::<4>().0.iter_mut())
-        .zip(o2.as_chunks_mut::<4>().0.iter_mut())
-        .zip(o3.as_chunks_mut::<4>().0.iter_mut())
-        .take(quads)
-    {
-        r0.decode4(&table, c0);
-        r1.decode4(&table, c1);
-        r2.decode4(&table, c2);
-        r3.decode4(&table, c3);
+    let mut starts = [0usize; STREAMS + 1];
+    for k in 0..STREAMS - 1 {
+        let at = 128 + 4 * k;
+        let len = u32::from_le_bytes(payload[at..at + 4].try_into().expect("4 bytes")) as usize;
+        starts[k + 1] = starts[k].saturating_add(len).min(body.len() + 1);
+        ensure!(starts[k + 1] <= body.len(), "huffman streams truncated");
     }
-    let done = quads * 4;
-    for (o, r) in [(o0, &mut r0), (o1, &mut r1), (o2, &mut r2), (o3, &mut r3)] {
-        for x in o[done..].iter_mut() {
-            *x = r.decode1(&table);
+    starts[STREAMS] = body.len();
+    // Bit positions are absolute in `body`, so one slice bounds every stream; a
+    // corrupt stream can read its neighbour's bytes (memory-safe) and is rejected by
+    // the end check below when it overruns its own bytes.
+    let mut pos: [usize; STREAMS] = std::array::from_fn(|k| starts[k] * 8);
+
+    let (groups, rest) = out.as_chunks_mut::<GROUP>();
+    for win in groups {
+        for k in 0..STREAMS {
+            let s = decode_load(table, body, &mut pos[k]);
+            for (j, &sym) in s.iter().enumerate() {
+                win[k + j * STREAMS] = sym;
+            }
         }
     }
-    for r in [&r0, &r1, &r2, &r3] {
-        ensure!(r.pos <= r.buf.len() * 8, "huffman stream overrun");
+    for (i, x) in rest.iter_mut().enumerate() {
+        *x = decode1(table, body, &mut pos[i % STREAMS]);
+    }
+    for k in 0..STREAMS {
+        ensure!(pos[k] <= starts[k + 1] * 8, "huffman stream overrun");
     }
     Ok(())
 }
@@ -334,9 +329,9 @@ mod tests {
     use super::*;
 
     fn round_trip(data: &[u8]) {
-        let enc = encode4(data);
+        let enc = encode(data);
         let mut out = vec![0u8; data.len()];
-        decode4(&enc, &mut out).unwrap();
+        decode(&enc, &mut out).unwrap();
         assert_eq!(out, data);
     }
 
@@ -354,6 +349,46 @@ mod tests {
             skew.extend(std::iter::repeat_n(s, 1usize << (s / 2).min(20)));
         }
         round_trip(&skew);
+    }
+
+    fn skewed(len: usize) -> Vec<u8> {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x.trailing_zeros() as u8).min(40) + (x >> 60) as u8 % 3
+            })
+            .collect()
+    }
+
+    #[test]
+    fn round_trips_every_length_around_group_boundaries() {
+        for len in 0..4 * GROUP + 3 {
+            round_trip(&skewed(len));
+        }
+    }
+
+    #[test]
+    fn corrupt_payload_never_panics() {
+        let data = skewed(5000);
+        let enc = encode(&data);
+        let mut out = vec![0u8; data.len()];
+        let mut x = 0x1234_5678_9ABC_DEF1u64;
+        for _ in 0..4000 {
+            let mut bad = enc.clone();
+            for _ in 0..1 + (x % 4) {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let at = (x as usize) % bad.len();
+                bad[at] ^= (x >> 32) as u8 | 1;
+            }
+            let _ = decode(&bad, &mut out);
+            let _ = decode(&bad[..bad.len() / 2], &mut out);
+            let _ = decode(&bad[..(x as usize) % bad.len()], &mut out);
+        }
     }
 
     #[test]
@@ -375,6 +410,6 @@ mod tests {
     #[test]
     fn skewed_text_compresses() {
         let data = b"the quick brown fox jumps over the lazy dog ".repeat(500);
-        assert!(encode4(&data).len() < data.len() * 3 / 4);
+        assert!(encode(&data).len() < data.len() * 3 / 4);
     }
 }

@@ -73,7 +73,7 @@ streams so each is coded on its own:
 
 | Stream | Coding |
 | --- | --- |
-| literals | length-limited (11-bit) canonical Huffman, 4 interleaved streams, 4 symbols per 64-bit load |
+| literals | length-limited (11-bit) canonical Huffman, 6 interleaved streams, 4 symbols per 64-bit load, separate length and symbol tables |
 | tokens (1 byte per match: rep flag, literal run, match length) | same Huffman coder |
 | offsets | 2 or 3 raw bytes |
 | extras (long runs and lengths) | LEB128 |

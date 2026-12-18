@@ -53,8 +53,8 @@ pub fn huffman_decode(data: &[u8]) -> bool {
     };
     let count = u32::from_le_bytes(*head) as usize % (MAX_OUT + 1);
 
-    // filter None, version 3, flags 0, sequences 0, then six sections.
-    let mut block = vec![0u8, 3, 0, 0, 0, 0, 0];
+    // filter None, current format version, flags 0, sequences 0, then six sections.
+    let mut block = vec![0u8, tenfold_store::tfz::VERSION, 0, 0, 0, 0, 0];
     block.push(1); // literals: Huffman
     block.extend_from_slice(&(count as u32).to_le_bytes());
     block.extend_from_slice(&(payload.len() as u32).to_le_bytes());
