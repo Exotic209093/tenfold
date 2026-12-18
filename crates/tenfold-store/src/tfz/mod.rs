@@ -20,7 +20,7 @@
 //! Literals after the last match are the tail of the literal stream. `off_top` is empty
 //! unless the block is larger than 64 KiB.
 //!
-//! Levels 10-12 write version 5, where a section may also be mode 2: adaptive context
+//! Levels 10-12 write version 6, where a section may also be mode 2: adaptive context
 //! mixing with a binary arithmetic coder (`cm.rs`). A mode-2 literal section is decoded
 //! interleaved with the parse, since its contexts come from the output; the offset
 //! planes use the plane before them as a side context. Levels 1-9 still write version 4.
@@ -43,7 +43,8 @@ use crate::dict::Dict;
 /// filter spec).
 pub const VERSION: u8 = 4;
 /// Version written by levels from `CM_LEVEL`: sections may use the context-mixing mode.
-pub const VERSION_CM: u8 = 5;
+/// (Version 5 had a heavier context-mixing model and is no longer read.)
+pub const VERSION_CM: u8 = 6;
 /// Lowest level that writes `VERSION_CM` blocks.
 pub const CM_LEVEL: u8 = 10;
 /// Highest level `compress` accepts.
@@ -53,6 +54,19 @@ const MIN_CM: usize = 32;
 /// A context-mixed section replaces the best other mode only if it is smaller by at
 /// least `1 / CM_MIN_GAIN_DIV`.
 const CM_MIN_GAIN_DIV: usize = 16;
+
+/// Least saving, in bytes per 1000 symbols, for a section to be context-mixed at a
+/// context-mixing level. Decoding a mixed symbol costs about the same whatever it
+/// saves, so the lowest level mixes only the sections where it pays most (on game data,
+/// literals save 0.1-0.2 bytes per symbol, token and extras sections often well under
+/// 0.1) and the highest mixes whatever is smaller.
+fn cm_min_saving(level: u8) -> usize {
+    match level {
+        0..=CM_LEVEL => 60,
+        11 => 30,
+        _ => 0,
+    }
+}
 const FLAG_WIDE_OFFSETS: u8 = 1;
 /// The block was parsed with a shared dictionary in front of it: matches may reach back
 /// into the dictionary, which the decoder must supply (see `decompress_dict`).
@@ -514,12 +528,13 @@ impl Streams {
 }
 
 fn write_section(out: &mut Vec<u8>, data: &[u8]) {
-    write_section_with(out, data, None);
+    write_section_with(out, data, None, 0);
 }
 
 /// Write `data` raw, Huffman-coded or as the given context-mixed payload, whichever is
-/// smallest.
-fn write_section_with(out: &mut Vec<u8>, data: &[u8], mixed: Option<Vec<u8>>) {
+/// smallest. The mixed payload must also save `min_saving` bytes per 1000 symbols (see
+/// `cm_min_saving`).
+fn write_section_with(out: &mut Vec<u8>, data: &[u8], mixed: Option<Vec<u8>>, min_saving: usize) {
     let huff = (data.len() >= MIN_HUFFMAN).then(|| huffman::encode(data));
     let mut best: (u8, &[u8]) = (0, data);
     if let Some(h) = &huff {
@@ -529,7 +544,9 @@ fn write_section_with(out: &mut Vec<u8>, data: &[u8], mixed: Option<Vec<u8>>) {
     }
     if let Some(m) = &mixed {
         // Context mixing decodes far slower than Huffman: it must pay for itself.
-        if m.len() + best.1.len() / CM_MIN_GAIN_DIV < best.1.len() {
+        if m.len() + best.1.len() / CM_MIN_GAIN_DIV < best.1.len()
+            && (best.1.len() - m.len()) * 1000 >= data.len() * min_saving
+        {
             best = (2, m);
         }
     }
@@ -601,17 +618,21 @@ fn mix_literals(src: &[u8], st: &Streams, wide: bool) -> Option<Vec<u8>> {
     Some(enc.finish())
 }
 
-/// Version-5 sections: each is stored raw, Huffman-coded or context-mixed.
-fn write_sections_cm(out: &mut Vec<u8>, src: &[u8], st: &Streams, wide: bool) {
-    write_section_with(out, &st.lits, mix_literals(src, st, wide));
-    write_section_with(out, &st.tokens, mix_section(&st.tokens, None));
-    write_section_with(out, &st.off_lo, mix_section(&st.off_lo, None));
-    write_section_with(out, &st.off_hi, mix_section(&st.off_hi, Some(&st.off_lo)));
-    write_section_with(out, &st.off_top, mix_section(&st.off_top, Some(&st.off_hi)));
+/// `VERSION_CM` sections: each is stored raw, Huffman-coded or context-mixed. A section
+/// is mixed only if that saves `min_saving` bytes per 1000 symbols (see `cm_min_saving`).
+fn write_sections_cm(out: &mut Vec<u8>, src: &[u8], st: &Streams, wide: bool, min_saving: usize) {
+    let s = min_saving;
+    write_section_with(out, &st.lits, mix_literals(src, st, wide), s);
+    write_section_with(out, &st.tokens, mix_section(&st.tokens, None), s);
+    write_section_with(out, &st.off_lo, mix_section(&st.off_lo, None), s);
+    let hi = mix_section(&st.off_hi, Some(&st.off_lo));
+    write_section_with(out, &st.off_hi, hi, s);
+    let top = mix_section(&st.off_top, Some(&st.off_hi));
+    write_section_with(out, &st.off_top, top, s);
     let extras = (st.extras.len() >= MIN_CM)
         .then(|| cm::encode_extras(&st.tokens, &st.extras))
         .flatten();
-    write_section_with(out, &st.extras, extras);
+    write_section_with(out, &st.extras, extras, s);
 }
 
 /// Compress one block. Levels 1 (fastest) to 9 (smallest Huffman-coded), then 10-12
@@ -766,7 +787,7 @@ fn compress_lz_from(src: &[u8], level: u8, start: usize) -> Vec<u8> {
         // Dictionary blocks use the Huffman levels: the context-mixing models assume the
         // block starts at its first byte.
         let (st, sequences) = parse(src, level.min(9), wide, start);
-        return write_block(src, &st, sequences, wide, false, start);
+        return write_block(src, &st, sequences, wide, None, start);
     }
     // Context-mixing levels: the parse prices literals from a first parse, scaled by a
     // data-dependent factor, so try several and keep the smallest block.
@@ -782,13 +803,13 @@ fn compress_lz_from(src: &[u8], level: u8, start: usize) -> Vec<u8> {
                 }
                 None => parse_lazy(src, Params::for_level(level), wide, 0),
             };
-            write_block(src, &st, sequences, wide, true, 0)
+            write_block(src, &st, sequences, wide, Some(cm_min_saving(level)), 0)
         })
         // A plain level-9 block is also a candidate, so a context-mixing level is never
         // larger than level 9 (tiny blocks cannot pay the arithmetic coder's flush bytes).
         .chain(std::iter::once_with(|| {
             let (st, sequences) = parse(src, 9, wide, 0);
-            write_block(src, &st, sequences, wide, false, 0)
+            write_block(src, &st, sequences, wide, None, 0)
         }))
         .min_by_key(Vec::len)
         .expect("at least one candidate")
@@ -800,11 +821,12 @@ fn write_block(
     st: &Streams,
     sequences: u32,
     wide: bool,
-    mixed: bool,
+    // `Some(min_saving)`: a context-mixing block (see `cm_min_saving`).
+    mixed: Option<usize>,
     start: usize,
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(src.len() / 2 + 64);
-    out.push(if mixed { VERSION_CM } else { VERSION });
+    out.push(if mixed.is_some() { VERSION_CM } else { VERSION });
     let mut flags = 0;
     if wide {
         flags |= FLAG_WIDE_OFFSETS;
@@ -814,8 +836,8 @@ fn write_block(
     }
     out.push(flags);
     out.extend_from_slice(&sequences.to_le_bytes());
-    if mixed {
-        write_sections_cm(&mut out, src, st, wide);
+    if let Some(min_saving) = mixed {
+        write_sections_cm(&mut out, src, st, wide, min_saving);
         return out;
     }
     for s in [
@@ -2110,7 +2132,7 @@ mod cm_explore {
             let t = Instant::now();
             let mut v5 = vec![VERSION_CM, wide as u8];
             v5.extend_from_slice(&sequences.to_le_bytes());
-            write_sections_cm(&mut v5, &filtered, &st, wide);
+            write_sections_cm(&mut v5, &filtered, &st, wide, cm_min_saving(level));
             t_enc += t.elapsed().as_secs_f64();
             total_mixed += v5.len();
             let mut c = Cursor { buf: &v5[6..] };

@@ -122,21 +122,31 @@ dictionary.
   better on several sets, especially with 64 KiB dictionaries, so the trainer is the
   weak part. Without dictionaries tfz is behind zstd at 4 KiB blocks (per-block section
   headers cost about 60 bytes).
-#### Cold-archive levels 10-12 (`tfz/cm.rs`, format version 5)
+#### Cold-archive levels 10-12 (`tfz/cm.rs`, format version 6)
 
 Levels 10-12 trade decode speed for the smallest size. A section may use mode 2: bitwise
-binary arithmetic coding (12-bit probabilities) with several adaptive context models mixed
-by an online-trained logistic mixer, then a small APM stage. Counters have an adaptive rate
-(about 1/(n+1.5), capped), one cache line per model per nibble.
+binary arithmetic coding (12-bit probabilities) with four adaptive context models mixed
+by an online-trained logistic mixer. Counters have an adaptive rate (about 1/(n+1.5),
+capped), one cache line per model per nibble.
 
 | Section | Contexts |
 | --- | --- |
-| literals | previous 1, 2, 3 output bytes; the byte one repeat-offset back (the "match byte", which sees record strides) with the position in the literal run. Decoded interleaved with the parse, since the contexts are output bytes |
-| tokens, offset planes | previous 1, 2, 3 bytes of the section; offset hi/top planes also see the plane before them |
+| literals | previous 2 and 3 output bytes; the byte one repeat-offset back (the "match byte", which sees record strides) with the position in the literal run, alone and with the previous byte. Decoded interleaved with the parse, since the contexts are output bytes |
+| tokens, offset planes | order 0, previous 2 and 3 bytes of the section; the plane before (offset hi/top planes) with the previous byte |
 | extras | the owning token (rep kind, literal-run and match-length codes), byte index in the LEB128 field, earlier fields of the same type; decoded by walking the tokens |
 
-A section is only context-mixed if it beats the best of raw/Huffman by 1/16, so
-incompressible planes keep their fast decode. The block parse is priced with order-1
+A section is only context-mixed if it beats the best of raw/Huffman by 1/16 and saves
+enough bytes per symbol (`cm_min_saving`: 0.06 at level 10, 0.03 at 11, none at 12).
+Decoding costs about the same per mixed symbol whatever it saves, so this keeps mixing
+where it pays: on game data literals save 0.1-0.2 bytes each, token and extras sections
+often under 0.1.
+
+Version 6 (2026-12-18) replaced version 5 for speed: the final APM stage, an order-1
+literal input and an order-1 plane input were removed (each cost under 0.4% in size), and
+the coder borrows each table's line once per nibble. Version-5 blocks are not read.
+Two other ideas measured slower and were dropped: predicting both possible next bits
+while the current one is coded (twice the work, the chain was not the limit) and a 32-bit
+mixer dot product (its reduction lengthened the per-bit chain). The block parse is priced with order-1
 literal prices scaled down (`lit_scales`): the mixing coder codes literals so much more
 cheaply than Huffman that a Huffman-priced parse wastes matches on them. The best scale
 depends on the data, so level 10 tries one, 11 two and 12 three (plus deeper matching) and
@@ -144,10 +154,18 @@ keeps the smallest block; a plain level-9 block is always a candidate, so levels
 never larger than level 9. Levels 1-9 still write version 4; the decoder reads both, and
 mode 2 is an error in a version-4 block.
 
-Cost: decoding is a serial chain of about 60 cycles per bit, so it runs at roughly
-10-20 MB/s of literals on one core (Huffman: GB/s). Output speed therefore depends on the
-literal share: 20-60 MB/s on map and terrain data, about 5 MB/s on texture data. Encoding is
-1-3 MB/s. Use it where size matters and reads are rare.
+Cost: about 100 ns per mixed byte on one core (Huffman: under 1 ns), bounded by the work
+per bit more than by the bit-to-bit chain (encoding the same model runs at 85 ns per byte).
+Output speed therefore depends on how many symbols are mixed. Measured at 4 MiB blocks, one
+core, 16 MiB samples (version 5 in brackets):
+
+| Sample | tfz:9 | tfz:10 | tfz:12 |
+| --- | --- | --- | --- |
+| Ragnarok map, start | 11.27x, 2.4 GB/s | 13.98x, 40 MB/s (14.04x, 30) | 14.13x, 37 MB/s (14.17x, 31) |
+| Ragnarok map @512 MiB | 5.49x, 1.9 GB/s | 6.40x, 21 MB/s (6.42x, 18) | 6.46x, 20 MB/s (6.47x, 19) |
+| BASE_ExtraResourcesContainer_2 SM4 | 57.3x, 11.6 GB/s | 63.93x, 360 MB/s (64.66x, 253) | 64.16x, 390 MB/s |
+
+Encoding is 1-5 MB/s. Use it where size matters and reads are rare.
 
 ### Cold read path (`reader.rs`, `ReadMode::Direct`)
 

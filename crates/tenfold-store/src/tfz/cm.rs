@@ -1,4 +1,4 @@
-//! Adaptive context-mixing entropy coding (tfz section mode 2, format version 5).
+//! Adaptive context-mixing entropy coding (tfz section mode 2, format version 6).
 //!
 //! Bitwise binary arithmetic coding: every byte is coded as eight binary decisions. Each
 //! decision is predicted by several adaptive context models (counters indexed by the
@@ -33,8 +33,6 @@ const MAX_INPUTS: usize = 8;
 /// Mixer learning rate numerator (shift `MIX_SHIFT`).
 const MIX_RATE: i32 = 20;
 const MIX_SHIFT: u32 = 14;
-/// Adaptation shift of the final probability map.
-const APM_RATE: u32 = 6;
 /// Mixer weights are clamped (16.16 fixed point) so training can never overflow.
 const WEIGHT_LIMIT: i32 = 1 << 22;
 /// Hashed tables get `ceil_log2(count) - TABLE_SHRINK` bits of lines, within these bounds.
@@ -104,19 +102,22 @@ static STRETCH: [i16; 4096] = build_stretch();
 /// Counter adaptation rate by hit count: about 1 / (n + 1.5).
 static RATE: [u32; 1024] = build_rate();
 
+/// A counter slot after coding `bit`: the probability moves toward the bit by the rate
+/// for its hit count, and the count grows up to `limit`.
 #[inline(always)]
-fn update_slot(slot: &mut u32, bit: u32, limit: u32) {
-    let v = *slot;
+fn next_slot(v: u32, bit: u32, limit: u32) -> u32 {
     let n = v & 1023;
     let p = (v >> 10) as i32;
     let diff = ((bit as i32) << 22) - p;
-    let delta = ((i64::from(diff >> 3) * i64::from(RATE[n as usize])) as u32) & 0xFFFF_FC00;
+    // Only the low 32 bits of the product are kept, so a wrapping 32-bit multiply
+    // gives the same result as a widening one and vectorises.
+    let delta = ((diff >> 3).wrapping_mul(RATE[n as usize] as i32) as u32) & 0xFFFF_FC00;
     let base = if n < limit {
         v + 1
     } else {
         (v & 0xFFFF_FC00) | limit
     };
-    *slot = base.wrapping_add(delta);
+    base.wrapping_add(delta)
 }
 
 #[inline(always)]
@@ -282,10 +283,9 @@ struct Cm<const N: usize> {
     tables: [Vec<Line>; N],
     /// Line-count mask per table.
     masks: [usize; N],
-    weights: Vec<i32>,
-    /// Final adaptive probability map (secondary estimation): 33 buckets over the
-    /// stretch domain per weight set.
-    apm: Vec<u16>,
+    /// Mixer weights per weight set: one lane per input, the bias input at `N`, unused
+    /// lanes idle (their inputs are zero), so the mixer works on fixed-width lanes.
+    weights: Vec<[i32; MAX_INPUTS]>,
     limit: u32,
 }
 
@@ -294,14 +294,10 @@ impl<const N: usize> Cm<N> {
     fn new(bits: [u32; N], selectors: usize, limit: u32) -> Self {
         debug_assert!(N < MAX_INPUTS);
         let init_weight = (65536 * 3 / 2 / N as i32).max(1);
-        let apm_row: Vec<u16> = (0..33)
-            .map(|j| (squash_calc((j - 16) * 128) * 16) as u16)
-            .collect();
         Self {
             tables: bits.map(|b| take_table(1usize << b)),
             masks: bits.map(|b| (1usize << b) - 1),
-            weights: vec![init_weight; selectors * 256 * (N + 1)],
-            apm: apm_row.repeat(selectors * 256),
+            weights: vec![[init_weight; MAX_INPUTS]; selectors * 256],
             limit,
         }
     }
@@ -309,53 +305,59 @@ impl<const N: usize> Cm<N> {
     /// Code one byte. `ctx[i]` is the context value of table `i`, `sel` picks the mixer
     /// weight family. The encoder passes the byte, the decoder any value; both get the
     /// coded byte back.
+    ///
+    /// Each bit costs every model a counter read and update plus the mixer's dot product
+    /// and training, so the work per bit is what bounds decode speed: the lines are
+    /// borrowed once per nibble and the mixer runs on fixed-width lanes.
     #[inline(always)]
     fn code_byte<C: BitIo>(&mut self, io: &mut C, ctx: [u32; N], sel: usize, byte: u8) -> u8 {
-        let mut line = [0usize; N];
+        let Self {
+            tables,
+            masks,
+            weights,
+            limit,
+        } = self;
+        let limit = *limit;
         let mut c0 = 1usize;
-        let mut p = 1usize;
-        for k in (0..8).rev() {
-            if k == 7 || k == 3 {
-                p = 1;
-                for ((l, &c), &mask) in line.iter_mut().zip(&ctx).zip(&self.masks) {
-                    *l = hash2(c, c0 as u32) as usize & mask;
+        for nibble in 0..2 {
+            // Each table's line for this nibble, borrowed once for its four bits.
+            let mut lines = tables.iter_mut().zip(ctx.iter().zip(masks.iter()));
+            let mut rows: [&mut [u32; 16]; N] = std::array::from_fn(|_| {
+                let (table, (&c, &mask)) = lines.next().expect("one context per table");
+                &mut table[hash2(c, c0 as u32) as usize & mask].0
+            });
+            let mut p = 1usize;
+            for j in 0..4 {
+                let k = 7 - 4 * nibble - j;
+                let mut slots = [0u32; N];
+                for (v, row) in slots.iter_mut().zip(&rows) {
+                    *v = row[p & 15];
                 }
+                let mut st = [0i32; MAX_INPUTS];
+                for (s, &v) in st.iter_mut().zip(&slots) {
+                    *s = i32::from(STRETCH[(v >> 20) as usize]);
+                }
+                st[N] = 256;
+                let w = &mut weights[sel * 256 + c0];
+                let dot: i64 = w
+                    .iter()
+                    .zip(&st)
+                    .map(|(&w, &s)| i64::from(w) * i64::from(s))
+                    .sum();
+                let d = (dot >> 16).clamp(-2047, 2047) as i32;
+                let pr = u32::from(SQUASH[(d + 2048) as usize & 4095]);
+                let bit = io.code(u32::from(byte >> k) & 1, pr.clamp(1, 4095));
+                let err = (((bit as i32) << PBITS) - pr as i32) * MIX_RATE;
+                for (w, &s) in w.iter_mut().zip(&st) {
+                    let nw = *w + ((s * err + (1 << (MIX_SHIFT - 1))) >> MIX_SHIFT);
+                    *w = nw.clamp(-WEIGHT_LIMIT, WEIGHT_LIMIT);
+                }
+                for (row, &v) in rows.iter_mut().zip(&slots) {
+                    row[p & 15] = next_slot(v, bit, limit);
+                }
+                c0 = (c0 << 1) | bit as usize;
+                p = (p << 1) | bit as usize;
             }
-            let mut st = [0i32; MAX_INPUTS];
-            for ((s, table), &l) in st.iter_mut().zip(&self.tables).zip(&line) {
-                *s = i32::from(STRETCH[(table[l].0[p] >> 20) as usize]);
-            }
-            st[N] = 256;
-            let wb = (sel * 256 + c0) * (N + 1);
-            let w = &mut self.weights[wb..wb + N + 1];
-            let dot: i64 = w
-                .iter()
-                .zip(&st)
-                .map(|(&w, &s)| i64::from(w) * i64::from(s))
-                .sum();
-            let d = (dot >> 16).clamp(-2047, 2047) as i32;
-            let pr = u32::from(SQUASH[(d + 2048) as usize]);
-            let s = (d + 2048) as usize;
-            let ai = (sel * 256 + c0) * 33 + (s >> 7);
-            let wt = (s & 127) as u32;
-            let pa =
-                (u32::from(self.apm[ai]) * (128 - wt) + u32::from(self.apm[ai + 1]) * wt) >> 11;
-            let pf = ((pr + 3 * pa + 2) >> 2).clamp(1, 4095);
-            let bit = io.code(u32::from(byte >> k) & 1, pf);
-            let target = ((bit as i32) << 16) + ((bit as i32) << APM_RATE) - 2 * bit as i32;
-            for e in &mut self.apm[ai..ai + 2] {
-                *e = (i32::from(*e) + ((target - i32::from(*e)) >> APM_RATE)) as u16;
-            }
-            let err = (((bit as i32) << PBITS) - pr as i32) * MIX_RATE;
-            for (w, &s) in w.iter_mut().zip(&st) {
-                let nw = *w + ((s * err + (1 << (MIX_SHIFT - 1))) >> MIX_SHIFT);
-                *w = nw.clamp(-WEIGHT_LIMIT, WEIGHT_LIMIT);
-            }
-            for (table, &l) in self.tables.iter_mut().zip(&line) {
-                update_slot(&mut table[l].0[p], bit, self.limit);
-            }
-            c0 = (c0 << 1) | bit as usize;
-            p = (p << 1) | bit as usize;
         }
         c0 as u8
     }
@@ -368,7 +370,7 @@ fn hashed_bits(count: usize) -> u32 {
         .clamp(MIN_TABLE_BITS, MAX_TABLE_BITS)
 }
 
-const LIT_INPUTS: usize = 5;
+const LIT_INPUTS: usize = 4;
 /// Counter hit-count limit: higher adapts slower and models stationary data better.
 const LIT_LIMIT: u32 = 255;
 const BYTE_LIMIT: u32 = 255;
@@ -382,7 +384,7 @@ impl LitModel {
     pub(super) fn new(count: usize) -> Self {
         let h = hashed_bits(count);
         Self {
-            cm: Cm::new([12, h, 12, h, h], 4, LIT_LIMIT),
+            cm: Cm::new([h, 12, h, h], 4, LIT_LIMIT),
         }
     }
 
@@ -409,8 +411,8 @@ impl LitModel {
         let (c1, c2, c3) = (at(1), at(2), at(3));
         let mb = at(rep0);
         let rp = run.min(3) as u32;
+        // An order-1 input adds almost nothing next to these and costs a model per bit.
         let ctx = [
-            c1,
             c1 | c2 << 8,
             mb | rp << 8,
             mb | c1 << 8 | rp << 16,
@@ -420,11 +422,11 @@ impl LitModel {
     }
 }
 
-const BYTE_INPUTS: usize = 5;
+const BYTE_INPUTS: usize = 4;
 
 fn byte_model(count: usize) -> Cm<BYTE_INPUTS> {
     let h = hashed_bits(count);
-    Cm::new([6, 12, h, h, h], 1, BYTE_LIMIT)
+    Cm::new([6, h, h, h], 1, BYTE_LIMIT)
 }
 
 #[inline(always)]
@@ -437,7 +439,9 @@ fn byte_ctx(prev: &[u8], i: usize, side: u32) -> [u32; BYTE_INPUTS] {
         }
     };
     let (c1, c2, c3) = (at(1), at(2), at(3));
-    [0, c1, c1 | c2 << 8, c1 | c2 << 8 | c3 << 16, side | c1 << 8]
+    // Order 0, 2 and 3, and the side plane with order 1 (which also stands in for a
+    // plain order-1 input).
+    [0, c1 | c2 << 8, c1 | c2 << 8 | c3 << 16, side | c1 << 8]
 }
 
 /// Compress a token, offset or extras section. `side` (same length) gives each byte one
