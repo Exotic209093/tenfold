@@ -3,14 +3,15 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
+use std::io::Write as _;
 use std::os::windows::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
-use tenfold_store::Store;
+use tenfold_store::{unreal, Store};
 use windows::Win32::Foundation::{
     STATUS_DIRECTORY_NOT_EMPTY, STATUS_END_OF_FILE, STATUS_FILE_IS_A_DIRECTORY,
     STATUS_INVALID_PARAMETER, STATUS_MEDIA_WRITE_PROTECTED, STATUS_NOT_A_DIRECTORY,
@@ -50,9 +51,17 @@ struct Args {
     /// Shared decoded-block cache size in MiB.
     #[arg(long, default_value_t = 2048)]
     cache_mib: usize,
+    /// Cache of whole decoded files stored with the Unreal texture transform, in MiB.
+    /// Only reads past a package's header and exports need them.
+    #[arg(long, default_value_t = 1024)]
+    file_cache_mib: usize,
     /// Print each block decode (debugging).
     #[arg(long)]
     verbose: bool,
+    /// Append each store file's path to this file the first time it is read: a load
+    /// order for `tenfold ingest --order-file` (see docs/trace.md).
+    #[arg(long)]
+    trace: Option<PathBuf>,
 }
 
 enum NodeKind {
@@ -186,6 +195,26 @@ pub struct TenfoldFs {
     /// FILETIME used for every store file and directory.
     time: u64,
     prefetch: Mutex<mpsc::Sender<u32>>,
+    /// Per transformed file: how many leading bytes the transform never changes.
+    prefixes: Mutex<HashMap<usize, u64>>,
+    wholes: Mutex<WholeCache>,
+    /// `--trace`: files already logged, and the log.
+    trace: Option<Mutex<(HashSet<usize>, File)>>,
+}
+
+/// Bytes read from the start of a transformed file to find its untouched prefix (the
+/// package summary is a few KiB).
+const HEAD_BYTES: u64 = 256 * 1024;
+
+/// A whole transformed file, decoded once and shared by every reader of it.
+type WholeCell = Arc<OnceLock<Option<Arc<Vec<u8>>>>>;
+
+/// Whole decoded transformed files with a byte cap and least-recently-used eviction.
+struct WholeCache {
+    /// File index -> (file, last use, bytes counted against `cap`).
+    map: HashMap<usize, (WholeCell, u64, usize)>,
+    bytes: usize,
+    cap: usize,
 }
 
 pub enum Ctx {
@@ -193,9 +222,9 @@ pub enum Ctx {
         id: usize,
         /// Start offset of each chunk of a store file, plus the file size at the end.
         starts: Option<Arc<Vec<u64>>>,
-        /// Whole decoded file, for files stored with a whole-file transform (the
-        /// Unreal texture transform), which byte ranges of blocks cannot serve.
-        whole: Option<Arc<Vec<u8>>>,
+        /// The file is stored with a whole-file transform (the Unreal texture
+        /// transform): reads past its untouched prefix need the whole decoded file.
+        transformed: bool,
         dir: DirBuffer,
     },
     Pass {
@@ -423,6 +452,77 @@ impl TenfoldFs {
         Ok(written as u32)
     }
 
+    /// How many leading bytes of transformed file `file` read the same with or without
+    /// the transform (0 if unknown). Found once per file from its summary.
+    fn untouched_prefix(&self, file: usize, starts: &[u64]) -> u64 {
+        if let Some(&p) = self.prefixes.lock().expect("prefix lock").get(&file) {
+            return p;
+        }
+        let size = self.blocks.store.index().files[file].size;
+        let mut head = vec![0u8; size.min(HEAD_BYTES) as usize];
+        let p = match self.read_store(file, starts, &mut head, 0) {
+            Ok(n) if n as usize == head.len() => {
+                unreal::transform::untouched_prefix(&head, size as usize) as u64
+            }
+            _ => 0,
+        };
+        self.prefixes.lock().expect("prefix lock").insert(file, p);
+        p
+    }
+
+    /// Transformed file `file`, decoded whole and untransformed. Decoded once while it
+    /// stays in the cache, however many handles read it; concurrent first reads wait for
+    /// one decode.
+    fn whole_file(&self, file: usize) -> winfsp::Result<Arc<Vec<u8>>> {
+        let tick = self.blocks.clock.fetch_add(1, Ordering::Relaxed);
+        let cell = {
+            let mut w = self.wholes.lock().expect("whole lock");
+            let e = w
+                .map
+                .entry(file)
+                .or_insert_with(|| (WholeCell::default(), 0, 0));
+            e.1 = tick;
+            e.0.clone()
+        };
+        let data = cell.get_or_init(|| {
+            let mut buf = Vec::new();
+            self.blocks
+                .store
+                .read_file_into(file, &mut buf)
+                .ok()
+                .map(|()| Arc::new(buf))
+        });
+        let mut w = self.wholes.lock().expect("whole lock");
+        let Some(data) = data.clone() else {
+            w.map.remove(&file);
+            return Err(STATUS_INVALID_PARAMETER.into());
+        };
+        let counted = match w.map.get_mut(&file) {
+            Some(e) if e.2 == 0 && Arc::ptr_eq(&e.0, &cell) => {
+                e.2 = data.len();
+                true
+            }
+            _ => false,
+        };
+        if counted {
+            w.bytes += data.len();
+            while w.bytes > w.cap {
+                let Some((&old, _)) = w
+                    .map
+                    .iter()
+                    .filter(|(k, v)| **k != file && v.2 > 0)
+                    .min_by_key(|(_, v)| v.1)
+                else {
+                    break;
+                };
+                if let Some((_, _, n)) = w.map.remove(&old) {
+                    w.bytes -= n;
+                }
+            }
+        }
+        Ok(data)
+    }
+
     fn list_node_dir(&self, id: usize, dir: &DirBuffer, marker: &DirMarker) -> winfsp::Result<()> {
         let guard = dir.acquire(marker.is_none(), None)?;
         let mut info: DirInfo = DirInfo::new();
@@ -534,21 +634,16 @@ impl FileSystemContext for TenfoldFs {
                     NodeKind::File(i) => Some(self.chunk_starts(*i)),
                     _ => None,
                 };
-                let whole = match &self.tree.nodes[id].kind {
-                    NodeKind::File(i) if self.blocks.store.index().files[*i].transform != 0 => {
-                        let mut buf = Vec::new();
-                        self.blocks
-                            .store
-                            .read_file_into(*i, &mut buf)
-                            .map_err(|_| winfsp::FspError::from(STATUS_INVALID_PARAMETER))?;
-                        Some(Arc::new(buf))
-                    }
-                    _ => None,
-                };
+                // Nothing is decoded on open: programs open files just to query them,
+                // and most reads of a transformed package hit its untouched header.
+                let transformed = matches!(
+                    &self.tree.nodes[id].kind,
+                    NodeKind::File(i) if self.blocks.store.index().files[*i].transform != 0
+                );
                 Ok(Ctx::Node {
                     id,
                     starts,
-                    whole,
+                    transformed,
                     dir: DirBuffer::new(),
                 })
             }
@@ -795,17 +890,32 @@ impl FileSystemContext for TenfoldFs {
     fn read(&self, context: &Ctx, buffer: &mut [u8], offset: u64) -> winfsp::Result<u32> {
         match context {
             Ctx::Node {
-                whole: Some(data), ..
-            } => {
-                let Some(rest) = data.get(offset as usize..).filter(|r| !r.is_empty()) else {
-                    return Err(STATUS_END_OF_FILE.into());
-                };
-                let n = rest.len().min(buffer.len());
-                buffer[..n].copy_from_slice(&rest[..n]);
-                Ok(n as u32)
-            }
-            Ctx::Node { id, starts, .. } => match (&self.tree.nodes[*id].kind, starts) {
-                (NodeKind::File(i), Some(s)) => self.read_store(*i, s, buffer, offset),
+                id,
+                starts,
+                transformed,
+                ..
+            } => match (&self.tree.nodes[*id].kind, starts) {
+                (NodeKind::File(i), Some(s)) => {
+                    if let Some(t) = &self.trace {
+                        let mut t = t.lock().expect("trace lock");
+                        if t.0.insert(*i) {
+                            let path = &self.blocks.store.index().files[*i].path;
+                            let _ = writeln!(t.1, "{path}");
+                        }
+                    }
+                    let size = self.blocks.store.index().files[*i].size;
+                    let end = (offset + buffer.len() as u64).min(size);
+                    if !*transformed || end <= self.untouched_prefix(*i, s) {
+                        return self.read_store(*i, s, buffer, offset);
+                    }
+                    let data = self.whole_file(*i)?;
+                    let Some(rest) = data.get(offset as usize..).filter(|r| !r.is_empty()) else {
+                        return Err(STATUS_END_OF_FILE.into());
+                    };
+                    let n = rest.len().min(buffer.len());
+                    buffer[..n].copy_from_slice(&rest[..n]);
+                    Ok(n as u32)
+                }
                 (NodeKind::Extra(data), _) => {
                     let Some(rest) = data.get(offset as usize..).filter(|r| !r.is_empty()) else {
                         return Err(STATUS_END_OF_FILE.into());
@@ -936,6 +1046,23 @@ pub fn run() -> Result<()> {
         blocks: blocks.clone(),
         time: filetime_now(),
         prefetch: Mutex::new(tx_prefetch),
+        prefixes: Mutex::new(HashMap::new()),
+        wholes: Mutex::new(WholeCache {
+            map: HashMap::new(),
+            bytes: 0,
+            cap: args.file_cache_mib << 20,
+        }),
+        trace: match &args.trace {
+            Some(p) => Some(Mutex::new((
+                HashSet::new(),
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(p)
+                    .with_context(|| format!("open trace {}", p.display()))?,
+            ))),
+            None => None,
+        },
     };
 
     let mut params = VolumeParams::new();

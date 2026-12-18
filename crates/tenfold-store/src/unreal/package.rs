@@ -155,6 +155,12 @@ fn count(v: i32, what: &str) -> Result<usize> {
 
 /// Parse `FPackageFileSummary` from the start of a package file.
 pub fn parse_summary(file: &[u8]) -> Result<Summary> {
+    parse_summary_head(file, file.len())
+}
+
+/// Like [`parse_summary`], from the first bytes of a `file_len`-byte package. `file` must
+/// reach the name table (the summary's end); otherwise this is an error.
+pub fn parse_summary_head(file: &[u8], file_len: usize) -> Result<Summary> {
     let mut r = Reader::new(file, 0);
     ensure!(r.u32()? == MAGIC, "unreal: bad package magic");
     let mut s = Summary {
@@ -184,7 +190,7 @@ pub fn parse_summary(file: &[u8]) -> Result<Summary> {
     }
     s.total_header_size = to_usize(i64::from(r.i32()?), "header size")?;
     ensure!(
-        s.total_header_size <= file.len(),
+        s.total_header_size <= file_len,
         "unreal: header larger than file"
     );
     r.fstring()?;
@@ -243,10 +249,7 @@ pub fn parse_summary(file: &[u8]) -> Result<Summary> {
     };
     s.asset_registry_offset = to_usize(i64::from(reg), "asset registry offset")?;
     s.bulk_data_start = to_usize(bulk, "bulk data start")?;
-    ensure!(
-        s.bulk_data_start <= file.len(),
-        "unreal: bulk start past end"
-    );
+    ensure!(s.bulk_data_start <= file_len, "unreal: bulk start past end");
     Ok(s)
 }
 

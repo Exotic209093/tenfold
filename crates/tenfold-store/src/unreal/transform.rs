@@ -84,6 +84,16 @@ fn regions(file: &[u8]) -> Vec<Region> {
     out
 }
 
+/// Length of the start of a package that [`apply`] never changes, so a reader can serve
+/// it from the transformed bytes without undoing anything: every rewritten mip is
+/// end-of-file bulk data, at the summary's `bulk_data_start` or later. `head` is the
+/// first bytes of the (transformed or not) file and `file_len` its full length. Returns
+/// 0 when the summary is not readable from `head`.
+pub fn untouched_prefix(head: &[u8], file_len: usize) -> usize {
+    super::package::parse_summary_head(head, file_len)
+        .map_or(0, |s| s.bulk_data_start.min(file_len))
+}
+
 /// Rewrite the BCn texture mips of a package in place. Returns whether anything changed;
 /// the caller records [`ID`] for the file only then. Non-packages are left untouched.
 pub fn apply(file: &mut [u8]) -> bool {
@@ -164,6 +174,25 @@ mod tests {
             undo(&mut bad).unwrap();
             assert_eq!(bad, before, "flip {i}");
         }
+    }
+
+    #[test]
+    fn untouched_prefix_covers_only_unchanged_bytes() {
+        for kind in [Bcn::Bc1, Bcn::Bc3, Bcn::Bc5] {
+            let orig = texture_package(kind, 256, 128, 5, 11);
+            let mut file = orig.clone();
+            assert!(apply(&mut file));
+            let first_change = orig.iter().zip(&file).position(|(a, b)| a != b).unwrap();
+            for head in [file.len(), 4096.min(file.len())] {
+                let p = untouched_prefix(&file[..head], file.len());
+                assert!(p > 0 && p <= first_change, "{kind:?} head {head}: {p}");
+                assert_eq!(p, untouched_prefix(&orig[..head], orig.len()));
+            }
+        }
+        // Not a package, or too little of it: nothing is known to be untouched.
+        assert_eq!(untouched_prefix(&[0u8; 64], 1 << 20), 0);
+        let pkg = texture_package(Bcn::Bc1, 128, 128, 2, 1);
+        assert_eq!(untouched_prefix(&pkg[..16], pkg.len()), 0);
     }
 
     #[test]
