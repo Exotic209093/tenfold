@@ -43,9 +43,57 @@ crates/tenfold-probe   compressibility survey of a folder
 - **Packs**: append-only `packs/NNNNN.pack` files, rolled at 1 GiB, memory-mapped on read.
 - **Index**: one binary `index.bin` (blocks, chunks, files with whole-file BLAKE3),
   written to a temp file, synced, then renamed, so a crash never leaves a half-index.
+  A store that is only read can use the slim form (format 5, below).
 - **Read path**: per-thread LRU of 16 decoded blocks; every cross-reference validated
   at open, so a corrupt or hostile store errors instead of panicking or escaping the
   restore folder.
+
+### Slim index (format 5, `index.rs`, `slim.rs`)
+
+Only two things use a chunk's BLAKE3: the writer's dedup map (`Writer::with_index`, which
+`update` reaches through `Writer::open_append`) and `gc`, which only carries the hashes
+over. Reads, restore (including `--resume`, which checks whole-file hashes), verify,
+repack (it hashes chunks again from the decoded data), the mount, `stats --dedup` (file
+hashes and chunk ids only) and `manifest`/`fetch`/`serve` never read them. On the ARK
+store they are 331 MB of a 551 MB index. mtimes are only for `update` too.
+
+So the index can drop both for a store that will only be read or shared. Format 5 keeps
+per-file BLAKE3 (what verifies a restore) and codes everything else column by column:
+deltas against what a writer would have produced next (next chunk id, end of the previous
+chunk in its block, end of the previous block in its pack), zigzag LEB128, paths
+front-coded, then one zstd:19 frame. A writer's deltas are almost all zero. In memory the
+chunk hashes now live in `Index::chunk_hashes` (empty when slim), so a slim index also
+opens in less memory.
+
+| ARK store (128,255 files, 10.35 M chunks) | index.bin | `stats` wall time | peak memory |
+| --- | --- | --- | --- |
+| format 3, before this change | 550.7 MB | 0.43-0.46 s | 1,091 MB |
+| format 3, after | 550.7 MB | 0.43-0.46 s | 1,091 MB |
+| format 5 (slim) | 22.1 MB (24.9x smaller) | 0.43-0.50 s | 331 MB |
+
+`stats` without flags is `Store::open` plus a summary; measured on a copy of the index
+with sparse placeholder packs of the real sizes (open maps them and reads none), five
+warm runs each, interleaved, while another program used the machine: times are noisy,
+memory is not.
+Converting takes 13.7 s (zstd:19 over the 77.7 MB body). `stats --dedup --by-ext` prints the
+same report from either form.
+
+- Hostile input: the header's body length must be at most 64x the frame plus 16 MiB and
+  the frame is decoded streaming, so the buffer grows only with real output; every count
+  is bounded by the bytes left in its section (one byte per element at least) before
+  anything is allocated. `tests/hostile_store.rs`, the `index_slim_body` fuzz target
+  (libFuzzer and `fuzz_corrupt.rs`, which also opens slim store images) and property
+  tests cover it.
+- Refusals: `update` (and anything else that appends through `Writer::open_append`)
+  fails with "update needs chunk hashes, which this store's slim index (format 5) leaves
+  out". `gc` works and keeps the store slim. `repack` of a slim store writes a full index
+  unless `--slim-index` is given.
+- Paths: `tenfold slim <store> [--verify]` converts in place through `commit_index`
+  (`index.prev` kept until the reopened index equals the one written, rolled back
+  otherwise) and refreshes the `index.bin` entry of `manifest.json` if there is one (a
+  manifest written before shows the shorter index as incomplete in `manifest --check`).
+  `ingest --slim-index` and `repack --slim-index` write it directly. Versions 1-4 read
+  as before, and stores without `--slim-index` are still written as version 3/4.
 
 ### Hardware gauge (`tenfold gauge <large file>`)
 
@@ -187,7 +235,7 @@ request-size sweep, and the roofline uses its best point as the disk ceiling.
 | --- | --- | --- |
 | M1 | Store engine, CLI, bench (done) | baseline for both |
 | M2 | Format-aware transforms: inflate deflate streams inside zip/jar/docx/xlsx/png/pdf and git packs, store the raw content, rebuild bit-exact on read | SIZE (65% of stored bytes on the dev sample) |
-| M3 | Trained zstd dictionaries per file type; similarity grouping of chunks; long-range matching for cold blocks | SIZE |
+| M3 | Trained zstd dictionaries per file type; similarity grouping of chunks; long-range matching for cold blocks (similarity grouping measured and dropped for game data: under 1% of the ARK store, see `docs/dedup.md`) | SIZE |
 | M4 | Two-tier storage: LZ4 on write, background recompression of cold blocks to zstd high levels | SIZE without write latency |
 | M5 | Mount: WinFsp (Windows) and FUSE (Linux) with read-ahead and a shared decoded-block cache | SPEED as users feel it |
 | M6 | Writes, deletes, garbage collection of unreferenced chunks, crash consistency tests | Safety |

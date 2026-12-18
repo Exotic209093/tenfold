@@ -233,6 +233,41 @@ pub fn write_manifest(dir: &Path, progress: &dyn Reporter) -> Result<Manifest> {
     Ok(m)
 }
 
+/// After `index.bin` was rewritten in place (`tenfold slim`), bring the `index.bin`
+/// entry of `dir/manifest.json` up to date. Only the index is hashed again: the packs
+/// and dictionaries were not touched, and [`check_store`] still checks them. Without
+/// this the old entry stays, and `manifest --check`, `serve` and `fetch` see an
+/// `index.bin` that does not match. Returns false when the folder has no manifest.
+pub fn refresh_index_entry(dir: &Path, progress: &dyn Reporter) -> Result<bool> {
+    if !dir.join(MANIFEST_NAME).exists() {
+        return Ok(false);
+    }
+    let mut m = read_manifest(dir)?;
+    let path = dir.join("index.bin");
+    let size = fs::metadata(&path)
+        .with_context(|| format!("stat {}", path.display()))?
+        .len();
+    let tracker = Tracker::new(progress, "manifest", size, 1);
+    let (hash, read) = hash_file(&path, &tracker, "index.bin")?;
+    ensure!(read == size, "{} changed while hashing", path.display());
+    tracker.report(None);
+    let entry = m
+        .files
+        .iter_mut()
+        .find(|e| e.path == "index.bin")
+        .context("manifest does not list index.bin")?;
+    entry.size = size;
+    entry.blake3 = to_hex(&hash);
+    m.total_bytes = m
+        .files
+        .iter()
+        .try_fold(0u64, |a, e| a.checked_add(e.size))
+        .context("manifest sizes overflow")?;
+    m.validate()?;
+    save_manifest(dir, &m)?;
+    Ok(true)
+}
+
 /// Write `m` to `dir/manifest.json` atomically.
 pub fn save_manifest(dir: &Path, m: &Manifest) -> Result<()> {
     let tmp = dir.join(format!("{MANIFEST_NAME}.tmp"));

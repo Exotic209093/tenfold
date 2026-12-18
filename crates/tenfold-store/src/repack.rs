@@ -81,6 +81,7 @@ pub fn repack_with(
             exclude: exclude.clone(),
             progress,
             unreal: false,
+            slim_index: false,
         },
     )
 }
@@ -101,6 +102,8 @@ pub struct RepackOptions<'a> {
     /// whether or not it used the transform, so without this a repack of a transformed
     /// store writes those files untransformed and gives up the transform's saving.
     pub unreal: bool,
+    /// Write the new store's index in slim form (see [`Writer::with_slim_index`]).
+    pub slim_index: bool,
 }
 
 /// [`repack_with`] with every option, including the Unreal texture transform.
@@ -116,6 +119,7 @@ pub fn repack_opts(
         exclude,
         progress,
         unreal,
+        slim_index,
     } = how;
     let (trace, hot_tier, progress) = (*trace, *hot_tier, progress.clone());
     let files = &src.index().files;
@@ -127,7 +131,9 @@ pub fn repack_opts(
         .iter()
         .filter(|f| exclude.is_excluded(&f.path))
         .fold(0u64, |a, f| a.saturating_add(f.size));
-    let mut w = Writer::create(dst, opts)?.with_unreal_transform(*unreal);
+    let mut w = Writer::create(dst, opts)?
+        .with_unreal_transform(*unreal)
+        .with_slim_index(*slim_index);
     if let Some((codec, block_size)) = hot_tier {
         w = w.with_hot_tier(codec, block_size)?;
     }

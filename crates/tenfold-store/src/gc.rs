@@ -119,6 +119,7 @@ pub fn gc(dir: &Path, opts: GcOptions) -> Result<GcReport> {
     out.finish()?;
     let mut chunk_map = vec![0u32; idx.chunks.len()];
     let mut chunks = Vec::new();
+    let mut chunk_hashes = Vec::new();
     for (i, c) in idx
         .chunks
         .iter()
@@ -130,6 +131,10 @@ pub fn gc(dir: &Path, opts: GcOptions) -> Result<GcReport> {
             block: block_map[c.block as usize],
             ..c.clone()
         });
+        // A slim index has no hashes to carry over, and stays slim.
+        if let Some(h) = idx.chunk_hashes.get(i) {
+            chunk_hashes.push(*h);
+        }
     }
     let mut files = idx.files.clone();
     for id in files.iter_mut().flat_map(|f| &mut f.chunks) {
@@ -142,8 +147,10 @@ pub fn gc(dir: &Path, opts: GcOptions) -> Result<GcReport> {
         packs,
         blocks,
         chunks,
+        chunk_hashes,
         files,
         dicts: Vec::new(),
+        slim: idx.slim,
     };
     // The old maps must be gone before old packs are deleted (Windows refuses otherwise).
     drop(store);
