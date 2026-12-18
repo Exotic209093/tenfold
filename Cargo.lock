@@ -895,6 +895,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tenfold-store",
+ "zstd",
 ]
 
 [[package]]

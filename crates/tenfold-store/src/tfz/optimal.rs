@@ -100,17 +100,25 @@ fn rep_kind(reps: &[usize; 3], off: usize) -> u8 {
     }
 }
 
-/// Parse `src` with price-based decisions. `nice` is the match length that is taken
+/// Parse `src[start..]` with price-based decisions; `src[..start]` is history (a
+/// dictionary) that matches may reach into. `nice` is the match length that is taken
 /// immediately without searching further (it also bounds the window overhang).
-pub(super) fn parse(src: &[u8], p: Params, pr: &Prices, wide: bool) -> (Streams, u32) {
+pub(super) fn parse(
+    src: &[u8],
+    p: Params,
+    pr: &Prices,
+    wide: bool,
+    start: usize,
+) -> (Streams, u32) {
     let nice = p.nice;
     let end = src.len() - MIN_MATCH;
     let mut m = Matcher::new(src, p);
+    m.insert_below(start);
     let mut st = Streams::default();
     let mut seqs = 0u32;
     let mut reps = INITIAL_REPS;
-    let mut anchor = 0;
-    let mut pos = 0;
+    let mut anchor = start;
+    let mut pos = start;
 
     // Token + length price for each repeat kind and match length.
     let stride = nice + 1;

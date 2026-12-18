@@ -10,7 +10,8 @@ use proptest::prelude::*;
 use proptest::sample::select;
 
 use tenfold_store::codec::{self, BlockCodec};
-use tenfold_store::index::{BlockEntry, ChunkEntry, FileEntry, Index};
+use tenfold_store::dict::{Dict, DictSet, MAX_DICT_LEN};
+use tenfold_store::index::{BlockEntry, ChunkEntry, DictEntry, FileEntry, Index};
 use tenfold_store::tfz::{self, filter};
 use tenfold_store::{
     clear_thread_caches, scan, Codec, Order, ReadMode, Store, WriteOptions, Writer,
@@ -108,6 +109,42 @@ proptest! {
 }
 
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// A block compressed with a dictionary decodes with it, whether or not the block
+    /// ends up using the dictionary, and the result is never larger than without one.
+    #[test]
+    fn tfz_dict_round_trips(
+        level in 1u8..=9,
+        mut dict in structured(),
+        data in prop_oneof![structured(), vec(any::<u8>(), 0..300)],
+        overlap in any::<bool>(),
+        cut in any::<prop::sample::Index>(),
+    ) {
+        dict.truncate(64 * 1024);
+        let dict = Dict::new(dict).unwrap();
+        let mut data = data;
+        if overlap {
+            // Make the block resemble the dictionary so matches reach into it.
+            let d = dict.as_bytes();
+            let a = cut.index(d.len());
+            data.splice(0..0, d[a..(a + 2000).min(d.len())].iter().copied());
+            data.truncate(MAX_BLOCK_LEN);
+        }
+        let (enc, used) = tfz::compress_with_dict(&data, level, &dict);
+        let mut out = vec![0u8; data.len()];
+        tfz::decompress_dict(&enc, &mut out, Some(&dict))
+            .unwrap_or_else(|e| panic!("level {level}: {e}"));
+        prop_assert_eq!(&out, &data);
+        prop_assert!(enc.len() <= tfz::compress(&data, level).len());
+        if !used {
+            tfz::decompress(&enc, &mut out).unwrap();
+            prop_assert_eq!(&out, &data);
+        }
+    }
+}
+
+proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 
     /// Small sizes hit the boundaries: empty, shorter than a match, around the 16/32/48
@@ -177,13 +214,16 @@ fn index() -> impl Strategy<Value = Index> {
                 any::<u32>(),
                 any::<u32>(),
                 block_codec(),
+                // Folded into the dictionary count below.
+                any::<u16>(),
             )
-                .prop_map(|(pack, offset, clen, ulen, codec)| BlockEntry {
+                .prop_map(|(pack, offset, clen, ulen, codec, dict)| BlockEntry {
                     pack,
                     offset,
                     clen,
                     ulen,
                     codec,
+                    dict,
                 }),
             0..6,
         ),
@@ -214,12 +254,24 @@ fn index() -> impl Strategy<Value = Index> {
                 }),
             0..4,
         ),
+        vec(
+            ("[a-z]{0,8}", 1..=MAX_DICT_LEN as u32, any::<[u8; 32]>())
+                .prop_map(|(ext, len, hash)| DictEntry { ext, len, hash }),
+            0..3,
+        ),
     )
-        .prop_map(|(packs, blocks, chunks, files)| Index {
-            packs,
-            blocks,
-            chunks,
-            files,
+        .prop_map(|(packs, mut blocks, chunks, files, dicts)| {
+            // A block may only name a dictionary the index lists (0 = none).
+            for b in &mut blocks {
+                b.dict %= dicts.len() as u16 + 1;
+            }
+            Index {
+                packs,
+                blocks,
+                chunks,
+                files,
+                dicts,
+            }
         })
 }
 
@@ -273,6 +325,7 @@ proptest! {
         block_size in select(vec![4096usize, 16 * 1024, 64 * 1024]),
         chunk_avg in select(vec![256u32, 1024, 8192]),
         by_extension in any::<bool>(),
+        use_dict in any::<bool>(),
     ) {
         let tmp = tempfile::tempdir().unwrap();
         let src = tmp.path().join("src");
@@ -298,6 +351,17 @@ proptest! {
             },
         )
         .unwrap();
+        if use_dict {
+            // The start of every file as the dictionary: blocks of these files match it.
+            let dict_bytes: Vec<u8> = files.iter().flat_map(|f| f.iter().take(3000).copied()).collect();
+            if let Ok(dict) = Dict::new(dict_bytes) {
+                let mut set = DictSet::new();
+                for ext in ["0", "1", "2"] {
+                    set.push(ext, dict.clone()).unwrap();
+                }
+                w = w.with_dicts(set);
+            }
+        }
         w.add_files(&src, &list).unwrap();
         let report = w.finish().unwrap();
 
@@ -314,6 +378,11 @@ proptest! {
         let store = Store::open(&store_dir).unwrap();
         prop_assert_eq!(store.index().files.len(), files.len());
         prop_assert_eq!(store.index().logical_bytes(), report.logical_bytes);
+        for b in &store.index().blocks {
+            prop_assert!(usize::from(b.dict) <= store.index().dicts.len());
+            prop_assert!(b.dict == 0 || b.codec == BlockCodec::Tfz);
+        }
+        prop_assert!(use_dict || store.index().dicts.is_empty());
         let mut buf = Vec::new();
         for (i, f) in store.index().files.iter().enumerate() {
             let want = fs::read(src.join(&f.path)).unwrap();

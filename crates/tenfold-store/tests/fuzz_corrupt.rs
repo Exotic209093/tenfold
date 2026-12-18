@@ -26,6 +26,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tenfold_store::codec::{self, Codec};
+use tenfold_store::dict::{Dict, DictSet};
 use tenfold_store::index::Index;
 use tenfold_store::tfz::{self, filter};
 use tenfold_store::{clear_thread_caches, scan, Order, ReadMode, Store, WriteOptions, Writer};
@@ -614,6 +615,92 @@ fn huffman_seeds(blocks: &[Vec<u8>]) -> Vec<Vec<u8>> {
     seeds
 }
 
+/// Random picks from a fixed word list: a dictionary of the list shortens every block.
+fn vocab_text(len: usize, seed: u64) -> Vec<u8> {
+    let words = vocab_words();
+    let mut r = Rng::new(seed);
+    let mut v = Vec::new();
+    while v.len() < len {
+        v.extend_from_slice(words[r.below(words.len())].as_bytes());
+        v.push(b' ');
+    }
+    v.truncate(len);
+    v
+}
+
+fn vocab_words() -> Vec<String> {
+    (0..300)
+        .map(|i| format!("w{i:03}x{}", i * 7 % 13))
+        .collect()
+}
+
+fn vocab_dict() -> Vec<u8> {
+    vocab_words().join(" ").into_bytes()
+}
+
+/// `[dict_len:u16][out_len:u32][dict][block]`, blocks compressed with the dictionary.
+fn dict_decompress_seeds() -> Vec<Vec<u8>> {
+    let dict = Dict::new(vocab_dict()).unwrap();
+    let mut seeds = Vec::new();
+    // 90 000 bytes + the dictionary passes the 64 KiB wide-offset threshold.
+    for len in [100usize, 700, 5000, 40_000, 90_000] {
+        for level in [1, 3, 6, 9] {
+            let data = vocab_text(len, len as u64);
+            let (enc, _) = tfz::compress_with_dict(&data, level, &dict);
+            let mut v = (dict.len() as u16).to_le_bytes().to_vec();
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(dict.as_bytes());
+            v.extend_from_slice(&enc);
+            seeds.push(v);
+        }
+    }
+    seeds
+}
+
+/// `[level:u8][dict_len:u16][dict][input]`.
+fn dict_roundtrip_seeds() -> Vec<Vec<u8>> {
+    let dict = vocab_dict();
+    let mut seeds = Vec::new();
+    let mut inputs = plain_corpus(20_000);
+    inputs.push(vocab_text(6000, 3));
+    for data in inputs {
+        for level in [0u8, 2, 5, 8] {
+            let mut v = vec![level];
+            v.extend_from_slice(&(dict.len() as u16).to_le_bytes());
+            v.extend_from_slice(&dict);
+            v.extend_from_slice(&data);
+            seeds.push(v);
+        }
+    }
+    seeds
+}
+
+/// Mutate a `dict_decompress` seed: the block structurally (as `tfz_mutator` does), the
+/// dictionary bytes, and the claimed output length.
+fn dict_mutator(rng: &mut Rng, seed: &[u8], donors: &[Vec<u8>]) -> Vec<u8> {
+    if seed.len() < 7 || rng.chance(25) {
+        return generic(rng, seed, donors);
+    }
+    let dict_len = u16::from_le_bytes([seed[0], seed[1]]) as usize;
+    let (Some(dict), Some(block)) = (seed.get(6..6 + dict_len), seed.get(6 + dict_len..)) else {
+        return generic(rng, seed, donors);
+    };
+    let mut dict = dict.to_vec();
+    if rng.chance(30) {
+        mutate(rng, &mut dict, &[]);
+        dict.truncate(usize::from(u16::MAX));
+    }
+    let mut out_len = u32::from_le_bytes(seed[2..6].try_into().unwrap());
+    if rng.chance(15) {
+        out_len = rng.next() as u32 % (1 << 20);
+    }
+    let mut out = (dict.len() as u16).to_le_bytes().to_vec();
+    out.extend_from_slice(&out_len.to_le_bytes());
+    out.extend_from_slice(&dict);
+    out.extend_from_slice(&mutate_blk(rng, block));
+    out
+}
+
 fn codec_seeds() -> Vec<Vec<u8>> {
     let mut seeds = Vec::new();
     for data in plain_corpus(70_000) {
@@ -645,6 +732,7 @@ fn sample_index() -> Index {
                     BlockCodec::Zstd,
                     BlockCodec::Tfz,
                 ][i as usize],
+                dict: 0,
             })
             .collect(),
         chunks: (0..8)
@@ -671,12 +759,42 @@ fn sample_index() -> Index {
                 transform: 0,
             },
         ],
+        dicts: Vec::new(),
     }
+}
+
+/// `sample_index` with two dictionaries, used by the last two tfz blocks.
+fn sample_dict_index() -> Index {
+    use tenfold_store::codec::BlockCodec;
+    use tenfold_store::index::DictEntry;
+    let mut idx = sample_index();
+    idx.blocks[3].dict = 2;
+    idx.blocks.push(tenfold_store::index::BlockEntry {
+        pack: 1,
+        offset: 2000,
+        clen: 500,
+        ulen: 4000,
+        codec: BlockCodec::Tfz,
+        dict: 1,
+    });
+    idx.dicts = vec![
+        DictEntry {
+            ext: "uasset".into(),
+            len: 4096,
+            hash: [5; 32],
+        },
+        DictEntry {
+            ext: "txt".into(),
+            len: 100,
+            hash: [6; 32],
+        },
+    ];
+    idx
 }
 
 fn index_seeds() -> Vec<Vec<u8>> {
     let mut seeds = Vec::new();
-    for idx in [Index::default(), sample_index()] {
+    for idx in [Index::default(), sample_index(), sample_dict_index()] {
         let mut buf = Vec::new();
         idx.encode(&mut buf).unwrap();
         seeds.push(buf);
@@ -746,6 +864,18 @@ fn targets() -> Vec<Target> {
             name: "tfz_roundtrip",
             body: bodies::tfz_roundtrip,
             seeds: roundtrip_seeds(),
+            mutator: generic,
+        },
+        Target {
+            name: "tfz_dict_decompress",
+            body: bodies::tfz_dict_decompress,
+            seeds: dict_decompress_seeds(),
+            mutator: dict_mutator,
+        },
+        Target {
+            name: "tfz_dict_roundtrip",
+            body: bodies::tfz_dict_roundtrip,
+            seeds: dict_roundtrip_seeds(),
             mutator: generic,
         },
     ]
@@ -848,14 +978,19 @@ fn run_target(t: &Target, seed: u64, budget: Budget) -> Result<Stats, String> {
 struct StoreImage {
     index: Vec<u8>,
     packs: Vec<Vec<u8>>,
+    /// `dicts/NNNNN.dict` files; empty for a store without dictionaries.
+    dicts: Vec<Vec<u8>>,
 }
 
-/// Build a small multi-pack store and keep its files in memory as pristine images.
-fn build_store_image(codec: Codec, base: &Path) -> StoreImage {
-    let src = base.join("src");
+/// Build a small multi-pack store and keep its files in memory as pristine images. With
+/// `with_dict` the `.txt` files get a vocabulary dictionary, which must end up in use.
+fn build_store_image(codec: Codec, base: &Path, with_dict: bool) -> StoreImage {
+    let src = base.join(if with_dict { "src-dict" } else { "src" });
     fs::create_dir_all(src.join("d")).unwrap();
     fs::write(src.join("d/text.txt"), text(60_000)).unwrap();
     fs::write(src.join("d/copy.txt"), text(60_000)).unwrap();
+    fs::write(src.join("d/words.txt"), vocab_text(60_000, 1)).unwrap();
+    fs::write(src.join("d/more-words.txt"), vocab_text(40_000, 2)).unwrap();
     fs::write(src.join("noise.bin"), noise(30_000, 5)).unwrap();
     fs::write(src.join("heights.raw"), heights(50_000)).unwrap();
     fs::write(src.join("strided.bin"), strided(40_000)).unwrap();
@@ -864,7 +999,11 @@ fn build_store_image(codec: Codec, base: &Path) -> StoreImage {
     let (files, skipped) = scan(&src, Order::Path).unwrap();
     assert_eq!(skipped, 0);
 
-    let dir = base.join(format!("img-{}", codec.to_string().replace(':', "-")));
+    let dir = base.join(format!(
+        "img-{}{}",
+        codec.to_string().replace(':', "-"),
+        if with_dict { "-dict" } else { "" }
+    ));
     let mut w = Writer::create(
         &dir,
         WriteOptions {
@@ -876,29 +1015,56 @@ fn build_store_image(codec: Codec, base: &Path) -> StoreImage {
         },
     )
     .unwrap();
+    if with_dict {
+        let mut set = DictSet::new();
+        set.push("txt", Dict::new(vocab_dict()).unwrap()).unwrap();
+        w = w.with_dicts(set);
+    }
     w.add_files(&src, &files).unwrap();
     w.finish().unwrap();
 
     let index = fs::read(dir.join("index.bin")).unwrap();
-    let n = Index::decode(&index).unwrap().packs;
+    let decoded = Index::decode(&index).unwrap();
+    let n = decoded.packs;
     assert!(n >= 3, "want several packs, got {n}");
     let packs = (0..n)
         .map(|p| fs::read(dir.join("packs").join(format!("{p:05}.pack"))).unwrap())
         .collect();
-    StoreImage { index, packs }
+    let dicts: Vec<Vec<u8>> = (0..decoded.dicts.len())
+        .map(|d| fs::read(dir.join("dicts").join(format!("{d:05}.dict"))).unwrap())
+        .collect();
+    assert_eq!(
+        !dicts.is_empty(),
+        with_dict,
+        "dictionary image must use its dictionary"
+    );
+    if with_dict {
+        assert!(decoded.blocks.iter().any(|b| b.dict != 0));
+    }
+    StoreImage {
+        index,
+        packs,
+        dicts,
+    }
 }
 
 /// Fuzz `Store::open` and every read path against a mutated index and mutated packs.
 fn run_store(seed: u64, budget: Budget) -> Result<Stats, String> {
     spawn_watchdog();
     let base = tempfile::tempdir().unwrap();
-    let images: Vec<StoreImage> = [Codec::Tfz(3), Codec::Zstd(3), Codec::Lz4]
-        .into_iter()
-        .map(|c| build_store_image(c, base.path()))
-        .collect();
+    let images: Vec<StoreImage> = [
+        (Codec::Tfz(3), false),
+        (Codec::Zstd(3), false),
+        (Codec::Lz4, false),
+        (Codec::Tfz(3), true),
+    ]
+    .into_iter()
+    .map(|(c, d)| build_store_image(c, base.path(), d))
+    .collect();
     let work = base.path().join("work");
     fs::create_dir_all(work.join("packs")).unwrap();
     let pack_path = |p: usize| work.join("packs").join(format!("{p:05}.pack"));
+    let dict_dir = work.join("dicts");
 
     let mut rng = Rng::new(seed ^ 0x5702E);
     let t0 = Instant::now();
@@ -924,8 +1090,28 @@ fn run_store(seed: u64, budget: Budget) -> Result<Stats, String> {
         }
 
         let mut index = img.index.clone();
-        if rng.chance(85) {
+        let mut dicts = img.dicts.clone();
+        if !dicts.is_empty() && rng.chance(35) {
+            // Wrong dictionary content that the index vouches for (length and hash
+            // patched to match): `open` accepts it and blocks decode against it.
+            let d = rng.below(dicts.len());
+            mutate(&mut rng, &mut dicts[d], &[]);
+            if dicts[d].is_empty() {
+                dicts[d].push(0);
+            }
+            dicts[d].truncate(tenfold_store::dict::MAX_DICT_LEN);
+            let mut idx = Index::decode(&img.index).unwrap();
+            idx.dicts[d].len = dicts[d].len() as u32;
+            idx.dicts[d].hash = *blake3::hash(&dicts[d]).as_bytes();
+            index.clear();
+            idx.encode(&mut index).unwrap();
+        } else if rng.chance(85) {
             mutate(&mut rng, &mut index, &index_donors);
+        }
+        if !dicts.is_empty() && rng.chance(10) {
+            // A dictionary file the index does not vouch for: must be refused.
+            let d = rng.below(dicts.len());
+            mutate(&mut rng, &mut dicts[d], &[]);
         }
         let mut mutated_pack = None;
         if rng.chance(30) {
@@ -941,6 +1127,14 @@ fn run_store(seed: u64, budget: Budget) -> Result<Stats, String> {
             mutated_pack = Some((p, bytes));
         }
         fs::write(work.join("index.bin"), &index).unwrap();
+        // Dictionary files are tiny: rewrite them every time.
+        let _ = fs::remove_dir_all(&dict_dir);
+        if !dicts.is_empty() {
+            fs::create_dir_all(&dict_dir).unwrap();
+            for (d, bytes) in dicts.iter().enumerate() {
+                fs::write(dict_dir.join(format!("{d:05}.dict")), bytes).unwrap();
+            }
+        }
         set_current("store_open", seed, &index);
 
         let started = Instant::now();

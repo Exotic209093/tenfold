@@ -13,6 +13,7 @@
 
 pub mod codec;
 pub mod dedup;
+pub mod dict;
 pub mod index;
 pub mod io;
 pub mod order;
@@ -83,7 +84,7 @@ pub fn scan(root: &Path, order: Order) -> Result<(Vec<SourceFile>, u64)> {
     Ok((files, skipped))
 }
 
-fn extension(rel: &str) -> &str {
+pub(crate) fn extension(rel: &str) -> &str {
     let name = rel.rsplit('/').next().unwrap_or(rel);
     name.rsplit_once('.').map(|(_, e)| e).unwrap_or("")
 }

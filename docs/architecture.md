@@ -96,6 +96,33 @@ bytes and token-dependent branches mispredict. Next steps: entropy-code offsets,
 repeat offsets, two-phase decode (decode all sequences branch-light, then copy), and a
 wider match-length field.
 
+### Shared dictionaries (`dict.rs`, tfz `compress_with_dict`)
+
+A dictionary is a byte string placed in front of a block as match history: the LZ
+matcher indexes it and offsets may reach into it, but its bytes are never stored in the
+block (flag `FLAG_DICT = 2` in the block header; offsets stay 3 bytes, so
+`dict + block <= 16 MiB`). The encoder also compresses the block without the
+dictionary and keeps the smaller, so a dictionary never costs space. Decoding copies
+the dictionary into a per-thread window once and reuses it for blocks of the same
+dictionary.
+
+- `dict::train` is a basic COVER: 8-byte substrings are counted by how many samples
+  contain them, 256-byte segments are picked greedily (lazy heap) with already-covered
+  substrings discounted, and the best segment ends up last. `train_set` does this per
+  file extension from block-sized pieces of the source files.
+- Store format: `dicts/NNNNN.dict` plus index version 3 (per-block `dict:u16`, a
+  dictionary table with length, BLAKE3 and extension). Only dictionaries some block kept
+  are written. A store without dictionaries is still written as version 2, byte for byte
+  as before, and version 1/2 stores read unchanged. `Store::open` checks each dictionary
+  file's length and hash and that only tfz blocks name one.
+- CLI: `ingest/bench --codec tfz:N --dict-kib 32 [--dict-ext uasset,txt]`, and
+  `dict-bench` for held-out measurement (see `results/dictionaries.md`).
+- Measured (held out, tfz:3): 3-4% on small UE4 `.uasset` blocks (64 KiB; 128 KiB
+  dictionary), 9-26% on Silesia text/XML at 4-16 KiB. zstd's own trainer is as good or
+  better on several sets, especially with 64 KiB dictionaries, so the trainer is the
+  weak part. Without dictionaries tfz is behind zstd at 4 KiB blocks (per-block section
+  headers cost about 60 bytes).
+
 ### Cold read path (`reader.rs`, `ReadMode::Direct`)
 
 A synchronous Windows handle serialises its I/O, so queue depth needs several handles.

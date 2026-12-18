@@ -1,5 +1,6 @@
 //! tenfold CLI.
 
+mod corpus;
 mod gauge;
 mod unreal_probe;
 
@@ -13,6 +14,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use rayon::prelude::*;
 use serde::Serialize;
 use tenfold_store::dedup::{dedup_report, DedupReport};
+use tenfold_store::dict::{train_set, DictSet, TrainConfig, TrainParams};
 use tenfold_store::io::{
     open_unbuffered, read_at, read_file_unbuffered, round_up, AlignedBuf, ALIGN,
 };
@@ -99,6 +101,69 @@ enum Cmd {
         file: PathBuf,
         #[command(flatten)]
         args: CodecArgs,
+    },
+    /// Per-file table of ratio and single-core encode/decode speed for every codec on a
+    /// corpus folder (see tools/corpora.ps1), as whole-file blocks and as small blocks.
+    /// Prints Markdown. One core, long (zstd:19 and tfz:9 are slow).
+    CorpusBench {
+        dir: PathBuf,
+        /// Codecs to compare (comma-separated).
+        #[arg(
+            long,
+            value_delimiter = ',',
+            default_value = "lz4,zstd:3,zstd:9,zstd:19,tfz:3,tfz:5,tfz:7,tfz:9"
+        )]
+        codecs: Vec<Codec>,
+        /// Largest block of the whole-file table, in MiB (a bigger file is cut into blocks).
+        #[arg(long, default_value_t = 16)]
+        big_mib: usize,
+        /// Block size of the second table, in KiB.
+        #[arg(long, default_value_t = 256)]
+        small_kib: usize,
+        /// Decode passes per measurement (the best one is reported).
+        #[arg(long, default_value_t = 3)]
+        reps: usize,
+        /// Only files with these names (comma-separated).
+        #[arg(long, value_delimiter = ',')]
+        only: Vec<String>,
+    },
+    /// Measure trained dictionaries on held-out data: train on half of the files (or the
+    /// even blocks of one file), then compress the other half in small blocks with and
+    /// without the dictionary. `path` is a folder (see --ext) or one file. Prints Markdown.
+    DictBench {
+        path: PathBuf,
+        /// Only files with these extensions (comma-separated, no dot).
+        #[arg(long, value_delimiter = ',')]
+        ext: Vec<String>,
+        /// Block size in KiB.
+        #[arg(long, default_value_t = 64)]
+        block_kib: usize,
+        /// Dictionary sizes to try, in KiB (comma-separated).
+        #[arg(long, value_delimiter = ',', default_value = "16,64")]
+        dict_kib: Vec<usize>,
+        /// Training segment length in bytes.
+        #[arg(long, default_value_t = 256)]
+        segment: usize,
+        /// Codecs to measure: tfz levels use the tfz dictionary, zstd levels zstd's own
+        /// trainer (a reference), lz4 is skipped.
+        #[arg(long, value_delimiter = ',', default_value = "tfz:3,tfz:7,zstd:3")]
+        codecs: Vec<Codec>,
+        /// How to hold data out: `files` or `blocks` (default: files when there are
+        /// at least four, else blocks).
+        #[arg(long, value_enum)]
+        split: Option<SplitArg>,
+        /// Take every Nth matching file.
+        #[arg(long, default_value_t = 1)]
+        every: usize,
+        /// Skip files larger than this many MiB.
+        #[arg(long, default_value_t = 16)]
+        max_file_mib: usize,
+        /// Read at most this many MiB in total.
+        #[arg(long, default_value_t = 256)]
+        max_mib: usize,
+        /// Decode passes per measurement (the best one is reported).
+        #[arg(long, default_value_t = 3)]
+        reps: usize,
     },
     /// Split UE4 packages into header / export / bulk regions and report each
     /// region's share and tfz compressibility over a sample of files. Read-only.
@@ -192,12 +257,71 @@ struct WriteArgs {
     /// Store BCn texture mips of .uasset/.umap files as byte planes (lossless).
     #[arg(long)]
     unreal: bool,
+    /// Train a shared dictionary of this many KiB per file extension from the source
+    /// files and give it to the tfz codec (needs --codec tfz). 0 = no dictionaries.
+    /// The dictionaries are stored in the store; blocks keep one only if it helps.
+    #[arg(long, default_value_t = 0)]
+    dict_kib: usize,
+    /// Training segment length in bytes.
+    #[arg(long, default_value_t = 256)]
+    dict_segment: usize,
+    /// Train only for these extensions (comma-separated, no dot); default: every
+    /// extension with enough data.
+    #[arg(long, value_delimiter = ',')]
+    dict_ext: Vec<String>,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
 enum OrderArg {
     Ext,
     Path,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum SplitArg {
+    Files,
+    Blocks,
+}
+
+impl WriteArgs {
+    /// Train dictionaries from the source files when `--dict-kib` asks for them.
+    fn train_dicts(&self, src: &Path, files: &[SourceFile]) -> Result<Option<DictSet>> {
+        if self.dict_kib == 0 {
+            return Ok(None);
+        }
+        if !matches!(self.codec, Codec::Tfz(_)) {
+            bail!("--dict-kib needs --codec tfz[:level]");
+        }
+        let mut cfg = TrainConfig::new(
+            TrainParams {
+                dict_len: self.dict_kib * 1024,
+                segment: self.dict_segment,
+            },
+            self.block_kib * 1024,
+        );
+        if !self.dict_ext.is_empty() {
+            cfg.only = Some(
+                self.dict_ext
+                    .iter()
+                    .map(|e| e.to_ascii_lowercase())
+                    .collect(),
+            );
+        }
+        let t = Instant::now();
+        let set = train_set(src, files, &cfg)?;
+        let summary: Vec<String> = set
+            .iter()
+            .map(|(ext, d)| format!(".{ext} {} KiB", d.len() >> 10))
+            .collect();
+        eprintln!(
+            "trained {} dictionar{} in {:.1}s: {}",
+            set.len(),
+            if set.len() == 1 { "y" } else { "ies" },
+            t.elapsed().as_secs_f64(),
+            summary.join(", ")
+        );
+        Ok(Some(set))
+    }
 }
 
 impl WriteArgs {
@@ -239,8 +363,12 @@ fn main() -> Result<()> {
                     src.display()
                 );
             }
+            let dicts = opts.train_dicts(&src, &files)?;
             let t = Instant::now();
             let mut w = Writer::create(&store, opts.options())?.with_unreal_transform(opts.unreal);
+            if let Some(dicts) = dicts {
+                w = w.with_dicts(dicts);
+            }
             w.add_files(&src, &files)?;
             let r = w.finish()?;
             println!(
@@ -310,6 +438,15 @@ fn main() -> Result<()> {
             println!("files   {}", idx.files.len());
             println!("chunks  {}", idx.chunks.len());
             println!("blocks  {} ({raw} raw)", idx.blocks.len());
+            if !idx.dicts.is_empty() {
+                let with_dict = idx.blocks.iter().filter(|b| b.dict != 0).count();
+                let bytes: u64 = idx.dicts.iter().map(|d| u64::from(d.len)).sum();
+                println!(
+                    "dicts   {} ({} KiB; {with_dict} blocks use one)",
+                    idx.dicts.len(),
+                    bytes >> 10
+                );
+            }
             println!("packs   {}", idx.packs);
             println!(
                 "size    {} -> {} ({:.2}x)",
@@ -354,6 +491,49 @@ fn main() -> Result<()> {
                 &args.codecs,
             )?;
         }
+        Cmd::CorpusBench {
+            dir,
+            codecs,
+            big_mib,
+            small_kib,
+            reps,
+            only,
+        } => corpus::corpus_bench(&corpus::CorpusOptions {
+            dir,
+            codecs,
+            big_block: big_mib << 20,
+            small_block: small_kib << 10,
+            reps,
+            only,
+        })?,
+        Cmd::DictBench {
+            path,
+            ext,
+            block_kib,
+            dict_kib,
+            segment,
+            codecs,
+            split,
+            every,
+            max_file_mib,
+            max_mib,
+            reps,
+        } => corpus::dict_bench(&corpus::DictBenchOptions {
+            path,
+            ext,
+            block: block_kib << 10,
+            dict_kib,
+            segment,
+            codecs,
+            split: split.map(|s| match s {
+                SplitArg::Files => corpus::Split::Files,
+                SplitArg::Blocks => corpus::Split::Blocks,
+            }),
+            every,
+            max_total: max_mib << 20,
+            max_file: max_file_mib << 20,
+            reps,
+        })?,
         Cmd::UnrealProbe {
             dir,
             ext,
@@ -559,10 +739,14 @@ fn bench(src: &Path, dir: &Path, opts: &WriteArgs) -> Result<BenchResult> {
     let native2 = time(|| native_read(src, &files))?;
     eprintln!("native warm read done");
 
+    let dicts = opts.train_dicts(src, &files)?;
     let t = Instant::now();
     let mut w = Writer::create(dir, opts.options())
         .context("create bench store")?
         .with_unreal_transform(opts.unreal);
+    if let Some(dicts) = dicts {
+        w = w.with_dicts(dicts);
+    }
     w.add_files(src, &files)?;
     let report = w.finish()?;
     let ingest_secs = t.elapsed().as_secs_f64();
