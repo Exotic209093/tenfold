@@ -7,8 +7,16 @@ up to hardware limits. All Rust. Public, MIT. Never commit private measurement d
 ## Map
 
 - `crates/tenfold-store/` – engine lib: `write.rs` (FastCDC + BLAKE3 dedup, 256 KiB blocks,
-  parallel compress, packs), `read.rs` (mmap packs, per-thread block LRU, validation),
+  parallel compress, packs; hot pass `add_hot_files`/`add_hot_from_store` stores the chunks
+  a range trace reads first, in trace order, before `add_files`), `read.rs` (mmap packs, per-thread block LRU, validation),
   `index.rs` (binary index format), `codec.rs` (lz4/zstd, raw fallback).
+- `crates/tenfold-store/src/unreal/` – UE4 packages (`docs/unreal-format.md`): `package.rs`
+  (summary/tables, `parse_head` from a file's first bytes), `texture.rs` (mip locations),
+  `transform.rs` (`--unreal` BCn plane transform; per-mip `Region` table: `region_table`
+  for apply/undo, `region_table_from`/`region_table_head` from header + texture exports
+  only, equal when Ok; `read_extent` = what a range of a transformed file needs, shared by
+  the ingest hot pass and the mount hot list), `synth.rs` (`textures_package`: test
+  packages with several textures).
 - `crates/tenfold-store/src/tfz/` – own codec: `mod.rs` (LZ parse, stream format, decoder),
   `huffman.rs` (11-bit canonical Huffman, 6 interleaved streams, split length/symbol tables), `filter.rs` (reversible pre-filters,
   chosen per block by `choose_filter`; `Spec` = filter id + parameters at the block start),
@@ -33,9 +41,11 @@ up to hardware limits. All Rust. Public, MIT. Never commit private measurement d
 - `crates/tenfold-store/src/io.rs` – unbuffered (FILE_FLAG_NO_BUFFERING) aligned reads.
 - `crates/tenfold-store/src/repack.rs` – `repack(src_store, dst, opts)`: recompress a store
   into another codec/block size without the original files, BLAKE3-verified
-  (`Writer::add_from_store` in `write.rs`). `dedup.rs` – `dedup_report(index)`: whole-file
-  dups, chunk savings, near-duplicates. `order.rs` – order-file parsing/`apply_order` and
-  `procmon_paths` (Process Monitor CSV parser).
+  (`Writer::add_from_store` in `write.rs`; `repack_hot` = repack with a trace). `dedup.rs` – `dedup_report(index)`: whole-file
+  dups, chunk savings, near-duplicates. `order.rs` – traces (`Touch`, `parse_trace`,
+  `trace_line`: `path` or `path<TAB>offset<TAB>length`), `parse_order_file`/`apply_order`,
+  `PathMatcher`/`resolve_touches`, and Process Monitor CSV parsers `procmon_paths` and
+  `procmon_ranges` (64 KiB pages from `ReadFile` Detail). Format and use: `docs/trace.md`.
 - `crates/tenfold-store/src/update.rs` – `update(store, src, opts)`: incremental re-pack after a game patch
   (size+mtime fast path, BLAKE3 confirm, only unseen chunks appended in new packs; index v3 stores
   per-file mtime, v1/v2 still read). `gc.rs` – `gc(store, opts)`: rewrites mostly-garbage packs at
@@ -43,10 +53,25 @@ up to hardware limits. All Rust. Public, MIT. Never commit private measurement d
   `write::commit_index` (fsync packs, then atomic index replace). CLI: `update <store> <src>`, `gc <store>`.
 - `crates/tenfold-store/src/reader.rs` – reader-thread pool (`TENFOLD_READERS`, default 16): deep-queue
   unbuffered reads of up to 8 MiB that overlap with decode; used by `ReadMode::Direct`.
-- `crates/tenfold/` – CLI: `ingest [--order-file list]`, `repack <src> <dst> [--codec
+- `crates/tenfold/` – CLI: `ingest [--order-file list --hot-codec lz4 --hot-block-kib 256]`
+  (hot tier: `Writer::with_hot_tier`, `repack::repack_tiered`), `repack <src> <dst> [--codec
   tfz:6 --block-kib 16384]`, `stats [--dedup]`, `trace <procmon.csv> --root <dir>`
   (see `docs/trace.md`), `restore`, `bench`, `gauge` (`src/gauge.rs`:
-  disk/memory/codec limits + roofline = min(disk*ratio, decode all-core, memcpy)).
+  disk/memory/codec limits + roofline = min(disk*ratio, decode all-core, memcpy)),
+  `replay <trace> --root <dir> [--unbuffered --threads N --json f]` (`src/replay.rs`: same
+  code for native folder and mount) and `drop-cache` (`src/replay/drop_cache.rs`, elevated,
+  Windows). Cold/warm protocol: `docs/measuring.md`.
+- `crates/tenfold-mount/` – WinFsp mount (see `docs/mount.md`). Library, testable without
+  the driver: `blocks.rs` (shared decoded-block cache, background workers, prewarm,
+  load-order read-ahead, unmount counters; lock order `inflight` then `cache`; transformed
+  files read per texture region: cached region tables, byte-capped region LRU of once-cells,
+  whole-file fallback without a table), `hot.rs` (trace to ordered hot block list),
+  `trace.rs` (`--trace`: 64 KiB pages, each logged once),
+  `oscache.rs` (`--kernel-cache` decision: WinFsp caches only with FileInfoTimeout = u32::MAX,
+  off with `--trace`; `--writable` opens set WinFsp `DisableCache` via `uncached_open` in
+  `fs.rs`; `--prewarm-os` read plan and runner).
+  `fs.rs` is the WinFsp glue and has no tests: check it with the smoke test in `docs/mount.md`.
+  Building it needs the MSVC toolchain and `LIBCLANG_PATH` (winfsp-sys runs bindgen).
 - `crates/tenfold-probe/` – read-only compressibility survey; `--every N` samples.
 - Corrupt-input hardening: `fuzz/` (libFuzzer targets; bodies in `fuzz/src/lib.rs`, shared
   with `crates/tenfold-store/tests/fuzz_corrupt.rs`, a deterministic mutator fuzzer with a

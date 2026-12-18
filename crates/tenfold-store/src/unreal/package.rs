@@ -155,6 +155,12 @@ fn count(v: i32, what: &str) -> Result<usize> {
 
 /// Parse `FPackageFileSummary` from the start of a package file.
 pub fn parse_summary(file: &[u8]) -> Result<Summary> {
+    parse_summary_head(file, file.len())
+}
+
+/// Like [`parse_summary`], from the first bytes of a `file_len`-byte package. `file` must
+/// reach the name table (the summary's end); otherwise this is an error.
+pub fn parse_summary_head(file: &[u8], file_len: usize) -> Result<Summary> {
     let mut r = Reader::new(file, 0);
     ensure!(r.u32()? == MAGIC, "unreal: bad package magic");
     let mut s = Summary {
@@ -184,7 +190,7 @@ pub fn parse_summary(file: &[u8]) -> Result<Summary> {
     }
     s.total_header_size = to_usize(i64::from(r.i32()?), "header size")?;
     ensure!(
-        s.total_header_size <= file.len(),
+        s.total_header_size <= file_len,
         "unreal: header larger than file"
     );
     r.fstring()?;
@@ -243,17 +249,30 @@ pub fn parse_summary(file: &[u8]) -> Result<Summary> {
     };
     s.asset_registry_offset = to_usize(i64::from(reg), "asset registry offset")?;
     s.bulk_data_start = to_usize(bulk, "bulk data start")?;
-    ensure!(
-        s.bulk_data_start <= file.len(),
-        "unreal: bulk start past end"
-    );
+    ensure!(s.bulk_data_start <= file_len, "unreal: bulk start past end");
     Ok(s)
+}
+
+/// Capacity to reserve for `count` table entries of at least `min_bytes` each, read
+/// from `buf` starting at `at`: never more than the bytes left could hold, so a hostile
+/// count cannot make a large allocation.
+fn capacity(count: usize, buf: &[u8], at: usize, min_bytes: usize) -> usize {
+    count.min(buf.len().saturating_sub(at) / min_bytes)
 }
 
 impl Package {
     /// Parse the summary and the name, import and export tables.
     pub fn parse(file: &[u8]) -> Result<Package> {
-        let summary = parse_summary(file)?;
+        Self::parse_head(file, file.len())
+    }
+
+    /// Like [`Package::parse`], from the first bytes of a `file_len`-byte package. Every
+    /// check against the file size uses `file_len` and every read stays in `file`, so
+    /// when this succeeds it returns exactly what [`Package::parse`] returns for the
+    /// whole file. A `file` that ends before the tables do is an error (in well-formed
+    /// packages they end inside the header, `total_header_size` bytes).
+    pub fn parse_head(file: &[u8], file_len: usize) -> Result<Package> {
+        let summary = parse_summary_head(file, file_len)?;
         let names = parse_names(file, &summary)?;
         let name_at = |r: &mut Reader| -> Result<String> {
             let (i, n) = (r.i32()?, r.i32()?);
@@ -264,7 +283,12 @@ impl Package {
                 base.to_owned()
             })
         };
-        let mut imports = Vec::with_capacity(summary.import_count);
+        let mut imports = Vec::with_capacity(capacity(
+            summary.import_count,
+            file,
+            summary.import_offset,
+            IMPORT_SIZE,
+        ));
         let mut r = Reader::new(file, summary.import_offset);
         for _ in 0..summary.import_count {
             let _package = name_at(&mut r)?;
@@ -298,7 +322,12 @@ impl Package {
                 "unreal: export stride mismatch for file version {v}"
             );
         }
-        let mut exports = Vec::with_capacity(summary.export_count);
+        let mut exports = Vec::with_capacity(capacity(
+            summary.export_count,
+            file,
+            summary.export_offset,
+            stride,
+        ));
         let mut r = Reader::new(file, summary.export_offset);
         for _ in 0..summary.export_count {
             let (class_index, _super, _outer) = (r.i32()?, r.i32()?, r.i32()?);
@@ -328,7 +357,7 @@ impl Package {
             ensure!(
                 e.serial_offset
                     .checked_add(e.serial_size)
-                    .is_some_and(|end| end <= file.len()),
+                    .is_some_and(|end| end <= file_len),
                 "unreal: export outside file"
             );
         }
@@ -343,7 +372,7 @@ impl Package {
 
 fn parse_names(file: &[u8], s: &Summary) -> Result<Vec<String>> {
     let mut r = Reader::new(file, s.name_offset);
-    let mut names = Vec::with_capacity(s.name_count);
+    let mut names = Vec::with_capacity(capacity(s.name_count, file, s.name_offset, 4));
     for _ in 0..s.name_count {
         names.push(r.fstring()?);
     }

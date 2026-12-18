@@ -1,8 +1,9 @@
 //! Ingest: chunk, dedup, pack into blocks, compress, append to pack files.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
@@ -11,6 +12,7 @@ use rayon::prelude::*;
 use crate::codec::{self, BlockCodec, Codec};
 use crate::dict::DictSet;
 use crate::index::{BlockEntry, ChunkEntry, DictEntry, FileEntry, Index};
+use crate::order::{resolve_touches, Touch};
 use crate::read::MAX_BLOCK_ULEN;
 use crate::{unreal, SourceFile, Store};
 
@@ -55,6 +57,16 @@ pub struct IngestReport {
     pub index_bytes: u64,
     pub blocks: u64,
     pub raw_blocks: u64,
+    /// Hot pass (`add_hot_*`): trace lines that matched a file.
+    pub hot_touches: u64,
+    /// Hot pass: distinct trace paths that matched no file.
+    pub hot_unmatched: u64,
+    /// Hot pass: bytes it placed, after dedup, before compression.
+    pub hot_bytes: u64,
+    /// Hot pass: blocks it wrote. They are contiguous and come before all later data.
+    pub hot_blocks: u64,
+    /// Hot pass: compressed bytes of those blocks.
+    pub hot_pack_bytes: u64,
 }
 
 /// One file read, hashed and cut into chunks, ready for the sequential dedup step.
@@ -90,6 +102,8 @@ pub struct Writer {
     dicts: DictSet,
     /// Bytes each dictionary id (0 = none) contributes to the open block.
     votes: Vec<(u16, u64)>,
+    /// Codec and block size of the hot pass, when they differ from `opts`.
+    hot_tier: Option<(Codec, usize)>,
 }
 
 impl Writer {
@@ -107,6 +121,21 @@ impl Writer {
     pub fn with_dicts(mut self, dicts: DictSet) -> Self {
         self.dicts = dicts;
         self
+    }
+
+    /// Store the hot pass (`add_hot_files`, `add_hot_from_store`) with its own codec and
+    /// block size. The hot set is a small share of a store but it is what a load waits
+    /// on, so a fast codec and small blocks there cost little space and cut decode time
+    /// and the bytes decoded per small read. Every block records its codec, so the
+    /// format does not change. Without this the hot pass uses the writer's options.
+    pub fn with_hot_tier(mut self, codec: Codec, block_size: usize) -> Result<Self> {
+        check_options(&WriteOptions {
+            codec,
+            block_size,
+            ..self.opts
+        })?;
+        self.hot_tier = Some((codec, block_size));
+        Ok(self)
     }
 
     /// Create a new store in `dir`, which must be missing or empty.
@@ -163,6 +192,7 @@ impl Writer {
             unreal: false,
             dicts: DictSet::new(),
             votes: Vec::new(),
+            hot_tier: None,
         }
     }
 
@@ -205,18 +235,253 @@ impl Writer {
         let entries = &src.index().files;
         let sizes: Vec<u64> = files.iter().map(|&f| entries[f].size).collect();
         self.add_batched(&sizes, |k| {
-            let entry = &entries[files[k]];
-            let mut data = Vec::new();
-            src.read_file_into(files[k], &mut data)
-                .with_context(|| format!("read {} from source store", entry.path))?;
-            let p = prepare_data(entry.path.clone(), data, entry.mtime, bounds, unreal);
-            ensure!(
-                p.hash == entry.hash,
-                "{} does not match its hash in the source store",
-                entry.path
-            );
-            Ok(Some(p))
+            prepare_from_store(src, files[k], bounds, unreal).map(Some)
         })
+    }
+
+    /// Run the hot pass with the hot tier's codec and block size, if one is set (see
+    /// [`Writer::with_hot_tier`]). Blocks before and after it keep the normal options.
+    fn hot_pass(&mut self, src: &dyn HotSource, touches: &[Touch]) -> Result<()> {
+        // Data added before the hot pass is sealed and compressed with the normal options.
+        if !self.cur_block.is_empty() {
+            self.seal_block();
+        }
+        self.flush_sealed()?;
+        let normal = self.opts;
+        if let Some((codec, block_size)) = self.hot_tier {
+            self.opts.codec = codec;
+            self.opts.block_size = block_size;
+        }
+        // `add_hot` seals and compresses its last block before it returns.
+        let done = self.add_hot(src, touches);
+        self.opts = normal;
+        done
+    }
+
+    /// Hot pass over files under `root`: store the chunks a trace read, in trace order,
+    /// before anything else. Call it before [`Writer::add_files`] with the same files;
+    /// see [`Writer::add_hot`] for what it does and guarantees.
+    pub fn add_hot_files(
+        &mut self,
+        root: &Path,
+        files: &[SourceFile],
+        touches: &[Touch],
+    ) -> Result<()> {
+        let src = DiskSource {
+            root,
+            files,
+            bounds: self.chunk_bounds(),
+            unreal: self.unreal,
+        };
+        self.hot_pass(&src, touches)
+    }
+
+    /// Hot pass over the files of another store, as [`Writer::add_hot_files`]. Call it
+    /// before [`Writer::add_from_store`].
+    pub fn add_hot_from_store(&mut self, src: &Store, touches: &[Touch]) -> Result<()> {
+        let src = StoreSource {
+            store: src,
+            bounds: self.chunk_bounds(),
+            unreal: self.unreal,
+        };
+        self.hot_pass(&src, touches)
+    }
+
+    /// Hot pass: store the chunks each trace line reads, in trace order, so the data a
+    /// load needs is one contiguous run of blocks at the start of the store.
+    ///
+    /// For each touch (path matched like [`crate::order::apply_order`]; distinct
+    /// unmatched paths are counted in the report), the chunks of the file that overlap
+    /// the range (all chunks for a whole-file touch; a range past the end is clamped)
+    /// are appended unless already stored. No file entries are created: the normal
+    /// pass that follows finds these chunks in `known` and only records them. With the
+    /// Unreal transform, a range of a transformed file is widened by
+    /// [`unreal::transform::read_extent`] to every texture-mip region it overlaps,
+    /// because the mount undoes the transform one whole region at a time (offsets
+    /// outside regions map 1:1); the mount's hot list uses the same function. If the
+    /// region table of such a file cannot be built, a ranged touch makes the whole file
+    /// hot, as the mount then decodes it whole.
+    ///
+    /// Ordering guarantee: hot chunks are stored exactly in first-touch order across
+    /// files (header of A, header of B, body of A), whatever `batch_bytes` is. The open
+    /// block is sealed at the end, so hot blocks are a contiguous run starting at the
+    /// first block this pass writes (block 0 for a new writer).
+    ///
+    /// Memory bound: (1) plan: traced files are read and chunked in parallel batches of
+    /// about `batch_bytes` (as `add_batched`), keeping only their chunk lists (about 48
+    /// bytes per chunk) and, for transformed files, their region tables (about 40
+    /// bytes per texture mip), from which the ordered list of hot chunks is built. (2) fetch:
+    /// that list is walked in windows of about `batch_bytes` of chunk data; each window
+    /// reads only its chunks' byte ranges (adjacent chunks of a file in one read), or
+    /// the whole file where the stored bytes are a transform of it (that file's size
+    /// counts against the window). A file larger than `batch_bytes` is held alone, as in
+    /// `add_batched`. Every fetched chunk is checked against its planned BLAKE3 hash, so
+    /// a file changed between the two reads is an error, not a corrupt store.
+    fn add_hot(&mut self, src: &dyn HotSource, touches: &[Touch]) -> Result<()> {
+        let (touches, unmatched) = resolve_touches((0..src.count()).map(|f| src.path(f)), touches);
+        self.report.hot_touches += touches.len() as u64;
+        self.report.hot_unmatched += unmatched as u64;
+        if !self.cur_block.is_empty() {
+            self.seal_block();
+        }
+        self.flush_sealed()?;
+        let first_block = self.open_block;
+        let pack_before = self.pack_bytes;
+        let unique_before = self.report.unique_bytes;
+
+        // Traced files in first-touch order.
+        let mut order = Vec::new();
+        let mut traced = HashSet::new();
+        for t in &touches {
+            if traced.insert(t.file) {
+                order.push(t.file);
+            }
+        }
+        drop(traced);
+
+        // Plan: chunk lists of the traced files, a batch at a time.
+        let sizes: Vec<u64> = order.iter().map(|&f| src.size(f)).collect();
+        let mut plans: HashMap<usize, HotPlan> = HashMap::new();
+        for batch in batch_ranges(&sizes, self.opts.batch_bytes) {
+            let prepared: Vec<Result<Option<Prepared>>> = order[batch.clone()]
+                .par_iter()
+                .map(|&f| src.prepare(f))
+                .collect();
+            for (&f, p) in order[batch].iter().zip(prepared) {
+                // Unreadable now: the normal pass counts it as skipped.
+                let Some(p) = p? else { continue };
+                // The same table the mount builds from the stored bytes; without one,
+                // every chunk of the file is hot.
+                let regions = (p.transform != 0)
+                    .then(|| unreal::transform::region_table_head(&p.data, p.data.len()).ok());
+                plans.insert(
+                    f,
+                    HotPlan {
+                        chunks: p
+                            .chunks
+                            .iter()
+                            .map(|&(off, len, hash)| (off as u64, len as u32, hash))
+                            .collect(),
+                        full: p.transform != 0 || !src.ranged(f),
+                        regions,
+                    },
+                );
+            }
+        }
+
+        // The hot chunks, in first-touch order, each once.
+        let mut emits: Vec<HotChunk> = Vec::new();
+        let mut seen: HashSet<[u8; 32]> = HashSet::new();
+        let mut done: HashSet<usize> = HashSet::new();
+        for t in &touches {
+            let Some(plan) = plans.get(&t.file) else {
+                continue;
+            };
+            if done.contains(&t.file) {
+                continue;
+            }
+            // A range of a transformed file also needs every region it overlaps whole.
+            let range = match (&t.range, &plan.regions) {
+                (Some(r), None) => Some(r.clone()),
+                (Some(r), Some(Some(table))) => {
+                    Some(unreal::transform::read_extent(table, r.clone()))
+                }
+                (None, _) | (Some(_), Some(None)) => None,
+            };
+            let picked = match &range {
+                Some(r) => {
+                    let lo = plan
+                        .chunks
+                        .partition_point(|c| c.0 + u64::from(c.1) <= r.start);
+                    let hi = plan.chunks.partition_point(|c| c.0 < r.end).max(lo);
+                    &plan.chunks[lo..hi]
+                }
+                None => {
+                    done.insert(t.file);
+                    &plan.chunks[..]
+                }
+            };
+            for &(off, len, hash) in picked {
+                if !self.known.contains_key(&hash) && seen.insert(hash) {
+                    emits.push(HotChunk {
+                        file: t.file,
+                        off,
+                        len,
+                        hash,
+                    });
+                }
+            }
+        }
+        drop(seen);
+        let full: HashMap<usize, bool> = plans.iter().map(|(&f, p)| (f, p.full)).collect();
+        drop(plans);
+
+        // Fetch and store, a window at a time.
+        let mut i = 0;
+        while i < emits.len() {
+            let mut j = i;
+            let mut cost = 0u64;
+            let mut whole_files = HashSet::new();
+            while j < emits.len() {
+                let e = &emits[j];
+                let add = if !full[&e.file] {
+                    u64::from(e.len)
+                } else if whole_files.contains(&e.file) {
+                    0
+                } else {
+                    src.size(e.file).max(u64::from(e.len))
+                };
+                if j > i && cost + add > self.opts.batch_bytes {
+                    break;
+                }
+                if full[&e.file] {
+                    whole_files.insert(e.file);
+                }
+                cost += add;
+                j += 1;
+            }
+            let window = &emits[i..j];
+            let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
+            let mut group_of: HashMap<usize, usize> = HashMap::new();
+            for (k, e) in window.iter().enumerate() {
+                let g = *group_of.entry(e.file).or_insert_with(|| {
+                    groups.push((e.file, Vec::new()));
+                    groups.len() - 1
+                });
+                groups[g].1.push(k);
+            }
+            let fetched: Vec<Result<Fetched>> = groups
+                .par_iter()
+                .map(|(f, ks)| fetch_hot(src, *f, full[f], window, ks))
+                .collect();
+            let mut bytes: Vec<Vec<u8>> = vec![Vec::new(); window.len()];
+            for r in fetched {
+                for (k, b) in r? {
+                    bytes[k] = b;
+                }
+            }
+            for (e, b) in window.iter().zip(bytes) {
+                ensure!(
+                    b.len() == e.len as usize,
+                    "hot chunk of {} not fetched",
+                    src.path(e.file)
+                );
+                if !self.known.contains_key(&e.hash) {
+                    let dict_id = self.dicts.id_for_path(src.path(e.file));
+                    self.append_chunk(e.hash, &b, dict_id);
+                }
+            }
+            self.flush_sealed()?;
+            i = j;
+        }
+        if !self.cur_block.is_empty() {
+            self.seal_block();
+        }
+        self.flush_sealed()?;
+        self.report.hot_blocks += u64::from(self.open_block - first_block);
+        self.report.hot_pack_bytes += self.pack_bytes - pack_before;
+        self.report.hot_bytes += self.report.unique_bytes - unique_before;
+        Ok(())
     }
 
     fn chunk_bounds(&self) -> (u32, u32, u32) {
@@ -233,16 +498,9 @@ impl Writer {
     where
         F: Fn(usize) -> Result<Option<Prepared>> + Sync,
     {
-        let mut i = 0;
-        while i < sizes.len() {
-            let mut j = i;
-            let mut bytes = 0u64;
-            while j < sizes.len() && (j == i || bytes + sizes[j] <= self.opts.batch_bytes) {
-                bytes += sizes[j];
-                j += 1;
-            }
+        for batch in batch_ranges(sizes, self.opts.batch_bytes) {
             let prepared: Vec<Result<Option<Prepared>>> =
-                (i..j).into_par_iter().map(&prep).collect();
+                batch.into_par_iter().map(&prep).collect();
             for p in prepared {
                 match p? {
                     Some(p) => self.add_prepared(p),
@@ -250,7 +508,6 @@ impl Writer {
                 }
             }
             self.flush_sealed()?;
-            i = j;
         }
         Ok(())
     }
@@ -268,30 +525,7 @@ impl Writer {
         for (off, len, hash) in p.chunks {
             let id = match self.known.get(&hash) {
                 Some(&id) => id,
-                None => {
-                    if !self.cur_block.is_empty()
-                        && self.cur_block.len() + len > self.opts.block_size
-                    {
-                        self.seal_block();
-                    }
-                    let id = self.index.chunks.len() as u32;
-                    self.index.chunks.push(ChunkEntry {
-                        hash,
-                        block: self.open_block,
-                        offset: self.cur_block.len() as u32,
-                        len: len as u32,
-                    });
-                    self.cur_block.extend_from_slice(&p.data[off..off + len]);
-                    if !self.dicts.is_empty() {
-                        match self.votes.iter_mut().find(|v| v.0 == dict_id) {
-                            Some(v) => v.1 += len as u64,
-                            None => self.votes.push((dict_id, len as u64)),
-                        }
-                    }
-                    self.known.insert(hash, id);
-                    self.report.unique_bytes += len as u64;
-                    id
-                }
+                None => self.append_chunk(hash, &p.data[off..off + len], dict_id),
             };
             ids.push(id);
         }
@@ -305,6 +539,31 @@ impl Writer {
             mtime: p.mtime,
             chunks: ids,
         });
+    }
+
+    /// Store a chunk not yet in `known` in the open block. Returns its id.
+    fn append_chunk(&mut self, hash: [u8; 32], bytes: &[u8], dict_id: u16) -> u32 {
+        let len = bytes.len();
+        if !self.cur_block.is_empty() && self.cur_block.len() + len > self.opts.block_size {
+            self.seal_block();
+        }
+        let id = self.index.chunks.len() as u32;
+        self.index.chunks.push(ChunkEntry {
+            hash,
+            block: self.open_block,
+            offset: self.cur_block.len() as u32,
+            len: len as u32,
+        });
+        self.cur_block.extend_from_slice(bytes);
+        if !self.dicts.is_empty() {
+            match self.votes.iter_mut().find(|v| v.0 == dict_id) {
+                Some(v) => v.1 += len as u64,
+                None => self.votes.push((dict_id, len as u64)),
+            }
+        }
+        self.known.insert(hash, id);
+        self.report.unique_bytes += len as u64;
+        id
     }
 
     fn seal_block(&mut self) {
@@ -543,6 +802,251 @@ pub(crate) fn pack_name(id: u32) -> String {
 
 pub(crate) fn dict_name(id: u32) -> String {
     format!("{id:05}.dict")
+}
+
+/// Split items with these sizes into consecutive batches of about `limit` bytes (at
+/// least one item each).
+fn batch_ranges(sizes: &[u64], limit: u64) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < sizes.len() {
+        let mut j = i;
+        let mut bytes = 0u64;
+        while j < sizes.len() && (j == i || bytes.saturating_add(sizes[j]) <= limit) {
+            bytes = bytes.saturating_add(sizes[j]);
+            j += 1;
+        }
+        out.push(i..j);
+        i = j;
+    }
+    out
+}
+
+/// Bytes of hot chunks, by position in the fetch window.
+type Fetched = Vec<(usize, Vec<u8>)>;
+
+/// What the hot pass keeps of a traced file between planning and fetching.
+struct HotPlan {
+    /// (offset, length, hash) of every chunk of the stored bytes, by offset.
+    chunks: Vec<(u64, u32, [u8; 32])>,
+    /// The stored bytes must be rebuilt from the whole file (transform, or a source
+    /// that cannot read ranges of it).
+    full: bool,
+    /// Transformed file: its region table, or `Some(None)` when it cannot be built (a
+    /// ranged touch then makes every chunk hot). `None` for an untransformed file.
+    regions: Option<Option<Vec<unreal::transform::Region>>>,
+}
+
+/// One chunk the hot pass stores: where it is in the stored bytes of `file`.
+struct HotChunk {
+    file: usize,
+    off: u64,
+    len: u32,
+    hash: [u8; 32],
+}
+
+/// Where the hot pass reads files from.
+trait HotSource: Sync {
+    fn count(&self) -> usize;
+    fn path(&self, f: usize) -> &str;
+    fn size(&self, f: usize) -> u64;
+    /// Read, hash and chunk a whole file, as the normal pass does. `None` = unreadable.
+    fn prepare(&self, f: usize) -> Result<Option<Prepared>>;
+    /// Whether [`HotSource::read_spans`] can read the original bytes of `f`.
+    fn ranged(&self, f: usize) -> bool;
+    /// The original bytes of each (offset, length) span of `f`.
+    fn read_spans(&self, f: usize, spans: &[(u64, usize)]) -> Result<Vec<Vec<u8>>>;
+}
+
+struct DiskSource<'a> {
+    root: &'a Path,
+    files: &'a [SourceFile],
+    bounds: (u32, u32, u32),
+    unreal: bool,
+}
+
+impl HotSource for DiskSource<'_> {
+    fn count(&self) -> usize {
+        self.files.len()
+    }
+    fn path(&self, f: usize) -> &str {
+        &self.files[f].rel
+    }
+    fn size(&self, f: usize) -> u64 {
+        self.files[f].size
+    }
+    fn prepare(&self, f: usize) -> Result<Option<Prepared>> {
+        Ok(prepare(self.root, &self.files[f], self.bounds, self.unreal))
+    }
+    fn ranged(&self, _: usize) -> bool {
+        true
+    }
+    fn read_spans(&self, f: usize, spans: &[(u64, usize)]) -> Result<Vec<Vec<u8>>> {
+        let rel = &self.files[f].rel;
+        let mut file = File::open(self.root.join(rel))
+            .with_context(|| format!("{rel} became unreadable during ingest"))?;
+        spans
+            .iter()
+            .map(|&(off, len)| {
+                let mut buf = vec![0u8; len];
+                file.seek(SeekFrom::Start(off))?;
+                file.read_exact(&mut buf)
+                    .with_context(|| format!("{rel} changed during ingest"))?;
+                Ok(buf)
+            })
+            .collect()
+    }
+}
+
+struct StoreSource<'a> {
+    store: &'a Store,
+    bounds: (u32, u32, u32),
+    unreal: bool,
+}
+
+impl HotSource for StoreSource<'_> {
+    fn count(&self) -> usize {
+        self.store.index().files.len()
+    }
+    fn path(&self, f: usize) -> &str {
+        &self.store.index().files[f].path
+    }
+    fn size(&self, f: usize) -> u64 {
+        self.store.index().files[f].size
+    }
+    fn prepare(&self, f: usize) -> Result<Option<Prepared>> {
+        prepare_from_store(self.store, f, self.bounds, self.unreal).map(Some)
+    }
+    fn ranged(&self, f: usize) -> bool {
+        // Stored bytes equal the original only without a transform.
+        self.store.index().files[f].transform == 0
+    }
+    fn read_spans(&self, f: usize, spans: &[(u64, usize)]) -> Result<Vec<Vec<u8>>> {
+        let idx = self.store.index();
+        let entry = &idx.files[f];
+        let mut starts = Vec::with_capacity(entry.chunks.len() + 1);
+        let mut at = 0u64;
+        starts.push(0);
+        for &c in &entry.chunks {
+            let c = idx
+                .chunks
+                .get(c as usize)
+                .context("chunk id out of range")?;
+            at += u64::from(c.len);
+            starts.push(at);
+        }
+        ensure!(
+            at == entry.size,
+            "{}: chunks do not add up to its size",
+            entry.path
+        );
+        let mut block = Vec::new();
+        let mut cur = None;
+        spans
+            .iter()
+            .map(|&(off, len)| {
+                let end = off
+                    .checked_add(len as u64)
+                    .filter(|&e| e <= entry.size)
+                    .with_context(|| format!("{}: span past its end", entry.path))?;
+                let mut buf = Vec::with_capacity(len);
+                let mut i = starts.partition_point(|&s| s <= off) - 1;
+                let mut pos = off;
+                while pos < end {
+                    let c = &idx.chunks[entry.chunks[i] as usize];
+                    if cur != Some(c.block) {
+                        self.store.decode_block(c.block, &mut block)?;
+                        cur = Some(c.block);
+                    }
+                    let n = (end.min(starts[i + 1]) - pos) as usize;
+                    let from = c.offset as usize + (pos - starts[i]) as usize;
+                    let part = block
+                        .get(from..from + n)
+                        .context("chunk outside its block")?;
+                    buf.extend_from_slice(part);
+                    pos += n as u64;
+                    i += 1;
+                }
+                Ok(buf)
+            })
+            .collect()
+    }
+}
+
+/// Bytes of the hot chunks `ks` (positions in `window`) of file `f`, each checked
+/// against its planned hash. `full`: rebuild the stored bytes from the whole file.
+fn fetch_hot(
+    src: &dyn HotSource,
+    f: usize,
+    full: bool,
+    window: &[HotChunk],
+    ks: &[usize],
+) -> Result<Fetched> {
+    let changed = || format!("{} changed during ingest", src.path(f));
+    let mut out = Vec::with_capacity(ks.len());
+    if full {
+        let p = src.prepare(f)?.with_context(changed)?;
+        for &k in ks {
+            let e = &window[k];
+            let part = usize::try_from(e.off)
+                .ok()
+                .and_then(|off| p.data.get(off..off + e.len as usize))
+                .with_context(changed)?;
+            out.push((k, part.to_vec()));
+        }
+    } else {
+        let mut sorted = ks.to_vec();
+        sorted.sort_by_key(|&k| window[k].off);
+        // Runs of adjacent chunks, read with one request each.
+        let mut runs: Vec<(u64, usize)> = Vec::new();
+        let mut members: Vec<Vec<usize>> = Vec::new();
+        for k in sorted {
+            let e = &window[k];
+            match runs.last_mut() {
+                Some(r) if r.0 + r.1 as u64 == e.off => {
+                    r.1 += e.len as usize;
+                    members.last_mut().expect("one per run").push(k);
+                }
+                _ => {
+                    runs.push((e.off, e.len as usize));
+                    members.push(vec![k]);
+                }
+            }
+        }
+        for (data, ks) in src.read_spans(f, &runs)?.into_iter().zip(members) {
+            let mut at = 0;
+            for k in ks {
+                let len = window[k].len as usize;
+                let part = data.get(at..at + len).with_context(changed)?;
+                out.push((k, part.to_vec()));
+                at += len;
+            }
+        }
+    }
+    for (k, b) in &out {
+        ensure!(*blake3::hash(b).as_bytes() == window[*k].hash, changed());
+    }
+    Ok(out)
+}
+
+/// Read file `f` of `src`, check it against its recorded hash and chunk it.
+fn prepare_from_store(
+    src: &Store,
+    f: usize,
+    bounds: (u32, u32, u32),
+    unreal: bool,
+) -> Result<Prepared> {
+    let entry = &src.index().files[f];
+    let mut data = Vec::new();
+    src.read_file_into(f, &mut data)
+        .with_context(|| format!("read {} from source store", entry.path))?;
+    let p = prepare_data(entry.path.clone(), data, entry.mtime, bounds, unreal);
+    ensure!(
+        p.hash == entry.hash,
+        "{} does not match its hash in the source store",
+        entry.path
+    );
+    Ok(p)
 }
 
 fn prepare(root: &Path, f: &SourceFile, bounds: (u32, u32, u32), unreal: bool) -> Option<Prepared> {

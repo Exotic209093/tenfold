@@ -2,6 +2,7 @@
 
 mod corpus;
 mod gauge;
+mod replay;
 mod unreal_probe;
 
 use std::fs::{self, File};
@@ -19,8 +20,10 @@ use tenfold_store::gc::{gc, GcOptions};
 use tenfold_store::io::{
     open_unbuffered, read_at, read_file_unbuffered, round_up, AlignedBuf, ALIGN,
 };
-use tenfold_store::order::{apply_order, parse_order_file, procmon_paths};
-use tenfold_store::repack::repack;
+use tenfold_store::order::{
+    apply_order, parse_order_file, parse_trace, procmon_paths, procmon_ranges, trace_line,
+};
+use tenfold_store::repack::repack_tiered;
 use tenfold_store::update::{update, UpdateOptions};
 use tenfold_store::{
     clear_thread_caches, scan, Codec, Order, ReadMode, SourceFile, Store, WriteOptions, Writer,
@@ -42,9 +45,13 @@ enum Cmd {
         #[command(flatten)]
         opts: WriteArgs,
         /// Text file, one relative path per line: pack these first, in this order.
-        /// Unlisted files follow in the --order order. See docs/trace.md.
+        /// Unlisted files follow in the --order order. Lines with byte ranges
+        /// (path<TAB>offset<TAB>length) also put the bytes read first, in read order.
+        /// See docs/trace.md.
         #[arg(long)]
         order_file: Option<PathBuf>,
+        #[command(flatten)]
+        hot: HotArgs,
     },
     /// Bring a store up to date with a changed source folder (for example a patched
     /// game): only new or changed data is read, chunked and stored.
@@ -76,6 +83,13 @@ enum Cmd {
         /// Average chunk size in KiB.
         #[arg(long, default_value_t = 16)]
         chunk_kib: u32,
+        /// Trace or order file: put the data it reads at the start of the new store,
+        /// in trace order. Pass the trace a hot store was built with to keep that
+        /// layout. See docs/trace.md.
+        #[arg(long)]
+        order_file: Option<PathBuf>,
+        #[command(flatten)]
+        hot: HotArgs,
     },
     /// Turn a Process Monitor CSV export into an order file for `ingest --order-file`.
     Trace {
@@ -83,6 +97,10 @@ enum Cmd {
         /// Game folder: only files under it are kept, as paths relative to it.
         #[arg(long)]
         root: String,
+        /// Emit the byte ranges read (ReadFile rows, rounded out to 64 KiB pages)
+        /// instead of whole files. Needs the Detail column.
+        #[arg(long)]
+        ranges: bool,
         /// Write the list here instead of stdout.
         #[arg(long)]
         out: Option<PathBuf>,
@@ -236,6 +254,31 @@ enum Cmd {
         #[arg(long)]
         json: Option<PathBuf>,
     },
+    /// Read a recorded trace (`path` or `path<TAB>offset<TAB>length` lines) in order
+    /// from a folder: a native install or a mounted store, through the same code.
+    /// Reports opens, reads, bytes, wall time and read latency. Read-only.
+    Replay {
+        /// Trace file (from the mount's --trace or `tenfold trace --ranges`).
+        trace: PathBuf,
+        /// Folder the trace paths are relative to.
+        #[arg(long)]
+        root: PathBuf,
+        /// Bypass the OS file cache (FILE_FLAG_NO_BUFFERING, sector-aligned reads).
+        #[arg(long)]
+        unbuffered: bool,
+        /// Worker threads taking touches in trace order (1 = serial, like a game).
+        #[arg(long, default_value_t = 1)]
+        threads: usize,
+        /// Most files kept open at once; the least recently used is closed past it.
+        #[arg(long, default_value_t = replay::DEFAULT_MAX_OPEN)]
+        max_open: usize,
+        /// Write the report as JSON.
+        #[arg(long)]
+        json: Option<PathBuf>,
+    },
+    /// Empty the Windows file cache and standby list so the next reads come from
+    /// disk (needs an elevated terminal). See docs/measuring.md.
+    DropCache,
 }
 
 #[derive(Args, Clone)]
@@ -256,6 +299,31 @@ struct CodecArgs {
         default_value = "lz4,zstd:1,zstd:3,zstd:9,tfz:1,tfz:3,tfz:5,tfz:9"
     )]
     codecs: Vec<Codec>,
+}
+
+/// Options for the hot pass (the data an `--order-file` trace reads).
+#[derive(Args, Clone)]
+struct HotArgs {
+    /// Codec for the hot pass only (lz4, zstd[:level] or tfz[:level]); default: the
+    /// store's codec. A fast one costs little space, because the hot set is small.
+    #[arg(long)]
+    hot_codec: Option<Codec>,
+    /// Block size of the hot pass in KiB; default: the store's block size. Small
+    /// blocks mean a small read decodes less.
+    #[arg(long)]
+    hot_block_kib: Option<usize>,
+}
+
+impl HotArgs {
+    /// The hot tier to give the writer, if either option was set.
+    fn tier(&self, normal: &WriteOptions) -> Option<(Codec, usize)> {
+        (self.hot_codec.is_some() || self.hot_block_kib.is_some()).then(|| {
+            (
+                self.hot_codec.unwrap_or(normal.codec),
+                self.hot_block_kib.map_or(normal.block_size, |k| k * 1024),
+            )
+        })
+    }
 }
 
 #[derive(Args, Clone)]
@@ -367,12 +435,19 @@ fn main() -> Result<()> {
             store,
             opts,
             order_file,
+            hot,
         } => {
             let (mut files, skipped) = scan(&src, opts.order())?;
+            let mut touches = Vec::new();
             if let Some(path) = order_file {
                 let text = fs::read_to_string(&path)
                     .with_context(|| format!("read {}", path.display()))?;
                 let listed = parse_order_file(&text);
+                // A plain path list orders whole files only; ranges add a hot pass.
+                let trace = parse_trace(&text);
+                if trace.iter().any(|t| t.range.is_some()) {
+                    touches = trace;
+                }
                 let (ordered, unmatched) = apply_order(files, &listed);
                 files = ordered;
                 println!(
@@ -387,6 +462,12 @@ fn main() -> Result<()> {
             if let Some(dicts) = dicts {
                 w = w.with_dicts(dicts);
             }
+            if let Some((codec, block_size)) = hot.tier(&opts.options()) {
+                w = w.with_hot_tier(codec, block_size)?;
+            }
+            if !touches.is_empty() {
+                w.add_hot_files(&src, &files, &touches)?;
+            }
             w.add_files(&src, &files)?;
             let r = w.finish()?;
             println!(
@@ -398,6 +479,9 @@ fn main() -> Result<()> {
                 ratio(r.logical_bytes, r.stored_bytes),
                 t.elapsed().as_secs_f64()
             );
+            if !touches.is_empty() {
+                print_hot(&r);
+            }
         }
         Cmd::Update { store, src, opts } => {
             let r = update(
@@ -453,7 +537,16 @@ fn main() -> Result<()> {
             codec,
             block_kib,
             chunk_kib,
+            order_file,
+            hot,
         } => {
+            let trace = match order_file {
+                Some(path) => parse_trace(
+                    &fs::read_to_string(&path)
+                        .with_context(|| format!("read {}", path.display()))?,
+                ),
+                None => Vec::new(),
+            };
             let s = Store::open(&src)?;
             let opts = WriteOptions {
                 codec,
@@ -462,7 +555,7 @@ fn main() -> Result<()> {
                 ..WriteOptions::default()
             };
             let t = Instant::now();
-            let r = repack(&s, &dst, opts)?;
+            let r = repack_tiered(&s, &dst, opts, &trace, hot.tier(&opts))?;
             println!(
                 "{} files verified, {} -> {} ({:.2}x) in {:.1}s; source store was {}",
                 r.files,
@@ -472,17 +565,33 @@ fn main() -> Result<()> {
                 t.elapsed().as_secs_f64(),
                 gb(s.stored_bytes())
             );
+            if !trace.is_empty() {
+                print_hot(&r);
+            }
         }
-        Cmd::Trace { csv, root, out } => {
+        Cmd::Trace {
+            csv,
+            root,
+            ranges,
+            out,
+        } => {
             let text = fs::read_to_string(&csv)
                 .or_else(|_| fs::read(&csv).map(|b| String::from_utf8_lossy(&b).into_owned()))
                 .with_context(|| format!("read {}", csv.display()))?;
-            let paths = procmon_paths(&text, &root)?;
-            let list = paths.iter().map(|p| format!("{p}\n")).collect::<String>();
+            let lines: Vec<String> = if ranges {
+                procmon_ranges(&text, &root)?
+                    .iter()
+                    .map(|t| trace_line(&t.path, t.range.as_ref()))
+                    .collect()
+            } else {
+                procmon_paths(&text, &root)?
+            };
+            let list = lines.iter().map(|p| format!("{p}\n")).collect::<String>();
+            let what = if ranges { "ranges" } else { "paths" };
             match out {
                 Some(path) => {
                     fs::write(&path, list)?;
-                    eprintln!("{} paths -> {}", paths.len(), path.display());
+                    eprintln!("{} {what} -> {}", lines.len(), path.display());
                 }
                 None => print!("{list}"),
             }
@@ -504,6 +613,10 @@ fn main() -> Result<()> {
             println!("files   {}", idx.files.len());
             println!("chunks  {}", idx.chunks.len());
             println!("blocks  {} ({raw} raw)", idx.blocks.len());
+            println!(
+                "codecs  {}",
+                codec_summary(idx.blocks.iter().map(|b| b.codec))
+            );
             if !idx.dicts.is_empty() {
                 let with_dict = idx.blocks.iter().filter(|b| b.dict != 0).count();
                 let bytes: u64 = idx.dicts.iter().map(|d| u64::from(d.len)).sum();
@@ -648,6 +761,28 @@ fn main() -> Result<()> {
                 eprintln!("wrote {}", path.display());
             }
         }
+        Cmd::Replay {
+            trace,
+            root,
+            unbuffered,
+            threads,
+            max_open,
+            json,
+        } => {
+            let r = replay::run(&replay::Options {
+                trace: &trace,
+                root: &root,
+                unbuffered,
+                threads,
+                max_open,
+            })?;
+            r.print();
+            if let Some(path) = json {
+                fs::write(&path, serde_json::to_string_pretty(&r)?)?;
+                eprintln!("wrote {}", path.display());
+            }
+        }
+        Cmd::DropCache => replay::drop_cache::run()?,
     }
     Ok(())
 }
@@ -961,6 +1096,18 @@ fn time(f: impl Fn() -> Result<u64>) -> Result<f64> {
     Ok(t.elapsed().as_secs_f64())
 }
 
+/// Print the hot-pass part of an ingest or repack report.
+fn print_hot(r: &tenfold_store::IngestReport) {
+    println!(
+        "hot: {} trace lines ({} paths not found), {} -> {} in the first {} blocks",
+        r.hot_touches,
+        r.hot_unmatched,
+        gb(r.hot_bytes),
+        gb(r.hot_pack_bytes),
+        r.hot_blocks
+    );
+}
+
 fn ratio(a: u64, b: u64) -> f64 {
     if b == 0 {
         0.0
@@ -974,5 +1121,50 @@ fn gb(b: u64) -> String {
         format!("{:.2} GB", b as f64 / 1e9)
     } else {
         format!("{:.1} MB", b as f64 / 1e6)
+    }
+}
+
+/// Blocks per codec, in block order of first use, each with the index range it spans:
+/// `tfz 2700 (blocks 216..3247), lz4 200 (blocks 0..215), ...`. Shows where a hot tier
+/// (`--hot-codec`) sits in the store.
+fn codec_summary(codecs: impl Iterator<Item = tenfold_store::codec::BlockCodec>) -> String {
+    let mut seen: Vec<(tenfold_store::codec::BlockCodec, usize, usize, usize)> = Vec::new();
+    for (i, c) in codecs.enumerate() {
+        match seen.iter_mut().find(|e| e.0 == c) {
+            Some(e) => {
+                e.1 += 1;
+                e.3 = i;
+            }
+            None => seen.push((c, 1, i, i)),
+        }
+    }
+    let parts: Vec<String> = seen
+        .iter()
+        .map(|(c, n, first, last)| {
+            format!(
+                "{} {n} (blocks {first}..{last})",
+                format!("{c:?}").to_lowercase()
+            )
+        })
+        .collect();
+    if parts.is_empty() {
+        "none".into()
+    } else {
+        parts.join(", ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::codec_summary;
+    use tenfold_store::codec::BlockCodec::{Lz4, Raw, Tfz};
+
+    #[test]
+    fn codec_summary_counts_and_spans() {
+        assert_eq!(
+            codec_summary([Lz4, Raw, Lz4, Tfz, Raw, Tfz].into_iter()),
+            "lz4 2 (blocks 0..2), raw 2 (blocks 1..4), tfz 2 (blocks 3..5)"
+        );
+        assert_eq!(codec_summary(std::iter::empty()), "none");
     }
 }
