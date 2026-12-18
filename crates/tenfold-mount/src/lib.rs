@@ -5,6 +5,7 @@
 
 pub mod blocks;
 pub mod hot;
+pub mod oscache;
 pub mod trace;
 
 #[cfg(test)]
