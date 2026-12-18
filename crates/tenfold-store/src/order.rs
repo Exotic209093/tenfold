@@ -143,6 +143,7 @@ mod tests {
         SourceFile {
             rel: rel.into(),
             size: 1,
+            mtime: 0,
         }
     }
 

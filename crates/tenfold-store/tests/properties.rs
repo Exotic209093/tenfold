@@ -211,6 +211,7 @@ fn index() -> impl Strategy<Value = Index> {
                     hash,
                     chunks,
                     transform: 0,
+                    mtime: 0,
                 }),
             0..4,
         ),

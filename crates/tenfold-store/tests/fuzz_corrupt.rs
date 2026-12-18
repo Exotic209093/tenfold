@@ -662,6 +662,7 @@ fn sample_index() -> Index {
                 hash: [9; 32],
                 chunks: vec![0, 1, 2],
                 transform: 0,
+                mtime: 0,
             },
             FileEntry {
                 path: "c.bin".into(),
@@ -669,6 +670,7 @@ fn sample_index() -> Index {
                 hash: [3; 32],
                 chunks: vec![],
                 transform: 0,
+                mtime: 0,
             },
         ],
     }

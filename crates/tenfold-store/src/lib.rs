@@ -13,6 +13,7 @@
 
 pub mod codec;
 pub mod dedup;
+pub mod gc;
 pub mod index;
 pub mod io;
 pub mod order;
@@ -21,6 +22,7 @@ pub mod reader;
 pub mod repack;
 pub mod tfz;
 pub mod unreal;
+pub mod update;
 pub mod write;
 
 use std::path::Path;
@@ -38,6 +40,8 @@ pub struct SourceFile {
     /// Relative path with `/` separators.
     pub rel: String,
     pub size: u64,
+    /// Modification time in nanoseconds since the Unix epoch (0 if unavailable).
+    pub mtime: u64,
 }
 
 /// Order in which files are packed.
@@ -70,6 +74,7 @@ pub fn scan(root: &Path, order: Order) -> Result<(Vec<SourceFile>, u64)> {
         files.push(SourceFile {
             rel: rel.replace('\\', "/"),
             size: meta.len(),
+            mtime: mtime_nanos(&meta),
         });
     }
     match order {
@@ -81,6 +86,15 @@ pub fn scan(root: &Path, order: Order) -> Result<(Vec<SourceFile>, u64)> {
         }),
     }
     Ok((files, skipped))
+}
+
+/// Modification time of `meta` in nanoseconds since the Unix epoch, 0 if unavailable.
+pub fn mtime_nanos(meta: &std::fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|d| u64::try_from(d.as_nanos()).ok())
+        .unwrap_or(0)
 }
 
 fn extension(rel: &str) -> &str {
