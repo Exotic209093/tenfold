@@ -109,6 +109,30 @@ pub fn drive(path: &Path) -> Option<String> {
     }
 }
 
+/// The paragraphs of a text: runs of non-blank lines, each joined with `\n`. Line ends
+/// may be `\n` or `\r\n` (a text file embedded in the program has whichever the
+/// checkout gave it), and a line of only spaces counts as blank.
+pub fn paragraphs(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        if !cur.is_empty() {
+            cur.push('\n');
+        }
+        cur.push_str(line.trim_end());
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 fn round3(v: f64) -> f64 {
     if v >= 100.0 {
         v.round()
@@ -133,6 +157,23 @@ fn three_digits(v: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paragraphs_are_the_same_with_either_line_ending() {
+        let unix = "# Title\n\n## Font\n\nline one\nline two\n\n \n## Icons\n\nlast\n";
+        let windows = unix.replace('\n', "\r\n");
+        let want = [
+            "# Title",
+            "## Font",
+            "line one\nline two",
+            "## Icons",
+            "last",
+        ];
+        assert_eq!(paragraphs(unix), want);
+        assert_eq!(paragraphs(&windows), want);
+        assert!(paragraphs("").is_empty());
+        assert!(paragraphs("\r\n\r\n").is_empty());
+    }
 
     #[test]
     fn sizes() {

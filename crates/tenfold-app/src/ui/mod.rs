@@ -708,7 +708,7 @@ impl App {
                         .show(ui, |ui| {
                             // The notices file is Markdown: its headings as headings, the
                             // rest as plain paragraphs (the licence texts have no markup).
-                            for para in NOTICES.split("\n\n") {
+                            for para in crate::format::paragraphs(NOTICES) {
                                 let t = para.trim();
                                 if t.is_empty() || t.starts_with("# ") {
                                     continue;
