@@ -8,6 +8,16 @@ command line uses (see [sharing.md](sharing.md)); it adds no storage logic of it
 It is one file with nothing to install. It needs Windows 10 or 11 on x86-64 and runs
 without the Visual C++ runtime. It is built with egui (eframe, wgpu renderer).
 
+Its icon, in Explorer, the title bar, the taskbar and Alt+Tab, is the app's mark: two
+folded sheets. It is drawn by code (`src/mark.rs`), not an image from elsewhere: the
+16-pixel frame is snapped to whole pixels, larger ones are smoothed only on the fold's
+crease. `assets/tenfold.ico` (16 to 256 pixels; 64 and up as PNG) is generated from it
+and checked against it by `tests/icon.rs`; regenerate it after changing the mark with
+`cargo test --release -p tenfold-app --test icon write_icon -- --ignored`. `build.rs`
+embeds it as the executable's icon resource when building for Windows with MSVC (a
+`.res` written with std only, passed to the linker); on other targets it does nothing.
+The window sets the same mark (64 pixels) as its title-bar and taskbar icon.
+
 ## Look and words
 
 The app follows Windows' light or dark mode. Text is Source Sans 3 and the icons are
@@ -26,14 +36,21 @@ transform names appear only under technical details.
 **Home** asks what you want to do: *I have a download link* (**Download a game**) or
 *I want to share a game* (**Prepare a game**), with shortcuts to install a downloaded
 game, share a prepared one or check a copy. Work under way elsewhere is listed at the
-top with a way back to it.
+top with a way back to it. With room (620 points inside a card) each choice is one row,
+icon, words and button; narrower, the button goes under the words.
 
 The sidebar keeps every screen one click away: **Home**; **Get a game** (Download,
 Install); **Share a game** (Prepare, Share); **Tools** (Check files). While a screen's
 work runs, its entry says how far along it is (`34% · 12 min left`, `Paused`,
 `Retrying in 29 s`, `Installing · 60%`, `Link active`, `Checking · 10%`). A window
 narrower than 800 points replaces the sidebar with a **Menu** button at the top that
-names the current screen and its activity.
+names the current screen and its activity; in the menu the current screen is marked as
+in the sidebar (tinted row, blue bar, semibold).
+
+Every sidebar and menu entry is a plain link that screen readers and UI Automation can
+activate (Invoke) without a pointer; the current one is marked as the current page.
+**Licences** under About opens and closes with a click, Enter or Space, or UI
+Automation's expand and collapse.
 
 The friend's screens show where they are in **Link → Download → Install → Done**; the
 owner's in **Prepare a copy → Share a link**. Steps done elsewhere (say a folder
@@ -139,10 +156,14 @@ the default.
 - With **Create an internet link** (when `cloudflared` is installed) the app starts a
   Cloudflare quick tunnel: **Your link is ready**, the public
   `https://….trycloudflare.com/<token>/` link and **Copy link**. Without cloudflared it
-  says **Internet sharing needs cloudflared**, shows the install command with **Copy
-  command**, and offers **Start local sharing**: the link then works on this PC only (you
-  can still share it on your own network or through your own tunnel). If Cloudflare
-  gives no link, it says **Couldn't create an internet link** and shows no link.
+  says **Internet sharing needs cloudflared** and shows how to get it, open: **Copy
+  command** copies the install command (`winget install Cloudflare.cloudflared`) to paste
+  into Windows PowerShell; the app runs nothing itself. Below that, with the internet link
+  unavailable or unticked, **Start sharing on this PC only** (an outlined button, under
+  *Your friend can't use this link on another PC.*) shares a link that works on this PC
+  only (you can still share it on your own network or through your own tunnel). If
+  Cloudflare gives no link, it says **Couldn't create an internet link** and shows no
+  link.
 - Transfers show live: **Waiting for your friend to connect**, **Sending files** or
   **No active transfers**, then bytes sent, speed and connections; **Transfer details**
   has the completed files and the last twelve transfers.
@@ -232,9 +253,15 @@ cargo test --release -p tenfold-app
   and navigation, the friend's Download → Install path (with the delete confirmation),
   reopening mid-download or paused, space verdicts, the retry countdown, the step
   indicator, navigation status lines and the close confirmation, Prepare's suggestions
-  and folded options, local-only and failed public sharing, a failed file-list update,
-  the check results, keyboard access, both colour modes, the narrow layout and About.
+  and folded options, the Share setup in each state (no cloudflared, internet link on
+  and off), local-only and failed public sharing, a failed file-list update, the check
+  results, keyboard access, both colour modes, the narrow layout and its menu, Home at
+  four widths, and About. Navigation and Licences are also driven through AccessKit
+  alone, and the tests ask AccessKit (`accesskit_consumer`, egui's version) whether UI
+  Automation would offer Invoke for each entry.
+- `tests/icon.rs` (Windows): the committed icon file matches `src/mark.rs`.
 - Screenshots of every screen and state, in dark and light mode, at the normal size,
-  narrow (560 points) and large (also the ones in this folder, from `light/`):
+  narrow (560 points), large, the smallest window (560 by 400, with the menu open) and
+  Home at 560, 800, 980 and 1600 points (also the ones in this folder, from `light/`):
   `TENFOLD_SHOTS=<dir> cargo test --release -p tenfold-app --test ui screenshots -- --ignored`.
   The tunnel there is a stand-in script; no test starts a real tunnel.

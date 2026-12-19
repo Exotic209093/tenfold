@@ -2,7 +2,8 @@
 //! Install flows by clicking and typing as a person would, against a store shared on
 //! 127.0.0.1 and a synthetic Steam library; Home, navigation, the step indicator,
 //! advanced options, sharing without a public link, the check results, both colour
-//! modes and the narrow layout.
+//! modes and the narrow layout. Navigation and Licences are also driven through
+//! AccessKit alone, as UI Automation does without a pointer.
 //!
 //! `screenshots` (ignored by default) renders every screen in its states to PNG files,
 //! in dark and light mode, at the normal size, narrow and large:
@@ -17,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
 use common::{assert_installed, make_game, make_steam, wait};
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::Harness;
 use tenfold_app::download::Stage;
 use tenfold_app::errors::{explain, Activity};
@@ -85,6 +86,40 @@ fn nav(h: &Harness<'static, App>, label: &str) {
 /// Click a button (where a navigation entry has the same name).
 fn button(h: &Harness<'static, App>, label: &str) {
     h.get_by_role_and_label(egui::Role::Button, label).click();
+}
+
+/// Whether UI Automation offers Invoke for a control: AccessKit's own rule, which
+/// excludes controls that report a toggled, expanded or selected state.
+fn invocable(h: &Harness<'static, App>, role: egui::Role, label: &str) -> bool {
+    h.get_by_role_and_label(role, label)
+        .accesskit_node()
+        .is_invocable(&accesskit_consumer::common_filter)
+}
+
+/// Whether a navigation entry is marked as the current page.
+fn is_current(h: &Harness<'static, App>, label: &str) -> bool {
+    h.get_by_role_and_label(egui::Role::Link, label)
+        .accesskit_node()
+        .aria_current()
+        == Some(egui::accesskit::AriaCurrent::Page)
+}
+
+/// Send an AccessKit action (as UI Automation's Expand and Collapse do).
+fn accesskit_action(h: &Harness<'static, App>, label: &str, action: egui::accesskit::Action) {
+    let (target_node, target_tree) = h.get_by_label(label).accesskit_node().locate();
+    h.event(egui::Event::AccessKitActionRequest(
+        egui::accesskit::ActionRequest {
+            action,
+            target_node,
+            target_tree,
+            data: None,
+        },
+    ));
+}
+
+/// Whether a disclosure reports itself open.
+fn expanded(h: &Harness<'static, App>, label: &str) -> Option<bool> {
+    h.get_by_label(label).accesskit_node().data().is_expanded()
 }
 
 /// A packed synthetic game, shared on 127.0.0.1.
@@ -705,7 +740,7 @@ fn sharing_without_cloudflared_is_plainly_local() {
     assert!(has(&h, "Step 2 of 2: Share a link"));
     assert!(has(&h, "Internet sharing needs cloudflared"));
     assert!(!has(&h, "Start sharing"));
-    h.get_by_label("Start local sharing").click();
+    h.get_by_label("Start sharing on this PC only").click();
     frames_until(&mut h, 30, "sharing", |a| a.share.active());
     h.run_steps(2);
     assert!(has(&h, "This link works on this PC only"));
@@ -760,7 +795,7 @@ fn a_failed_file_list_update_is_shown() {
     h.state_mut().go(Screen::Share);
     h.state_mut().share.store = broken.display().to_string();
     h.run_steps(2);
-    h.get_by_label("Start local sharing").click();
+    h.get_by_label("Start sharing on this PC only").click();
     frames_until(&mut h, 30, "the start to fail", |a| !a.share.working());
     h.run_steps(2);
     assert!(has(&h, "The file list needs updating"));
@@ -865,21 +900,106 @@ fn both_colour_modes_get_their_own_colours() {
 
 #[test]
 fn a_narrow_window_has_a_menu_instead_of_the_sidebar() {
+    for th in [egui::Theme::Light, egui::Theme::Dark] {
+        let t = tempfile::tempdir().unwrap();
+        let mut h = harness_with(App::new(env(t.path(), None, None)), [560.0, 400.0], th);
+        h.run_steps(2);
+        assert!(has(&h, "Menu · Home"));
+        assert!(!has(&h, "Prepare"));
+        h.get_by_label("Menu · Home").click();
+        h.run_steps(2);
+        // Every destination is a plain link, the current one marked as the page.
+        for s in [
+            Screen::Home,
+            Screen::Download,
+            Screen::Install,
+            Screen::Pack,
+            Screen::Share,
+            Screen::Verify,
+        ] {
+            assert!(invocable(&h, egui::Role::Link, s.label()), "{s:?}");
+            assert_eq!(is_current(&h, s.label()), s == Screen::Home, "{s:?}");
+        }
+        assert!(has(&h, "About tenfold"));
+        // Choosing one goes there and closes the menu.
+        h.get_by_label("Prepare").click();
+        h.run_steps(2);
+        assert_eq!(h.state().screen, Screen::Pack);
+        assert!(has(&h, "Menu · Prepare"));
+        assert!(!has(&h, "Share"), "the menu closes");
+        // Through AccessKit alone.
+        click(&mut h, "Menu · Prepare");
+        click(&mut h, "Check files");
+        assert_eq!(h.state().screen, Screen::Verify);
+        assert!(!h.state().verify.running(), "navigating starts no check");
+        // About is in the menu too.
+        click(&mut h, "Menu · Check files");
+        assert!(invocable(&h, egui::Role::Button, "About tenfold"));
+        click(&mut h, "About tenfold");
+        assert!(has(&h, "Licences"));
+    }
+}
+
+#[test]
+fn navigation_works_through_accesskit_alone() {
     let t = tempfile::tempdir().unwrap();
-    let mut h = harness_with(
-        App::new(env(t.path(), None, None)),
-        [560.0, 720.0],
-        egui::Theme::Light,
-    );
+    let mut h = harness(App::new(env(t.path(), None, None)));
     h.run_steps(2);
-    assert!(has(&h, "Menu · Home"));
-    assert!(!has(&h, "Prepare"));
-    h.get_by_label("Menu · Home").click();
+    let all = [
+        Screen::Download,
+        Screen::Install,
+        Screen::Pack,
+        Screen::Share,
+        Screen::Verify,
+        Screen::Home,
+    ];
+    for s in all {
+        // UI Automation offers Invoke for every entry, the current one included.
+        for other in all {
+            assert!(invocable(&h, egui::Role::Link, other.label()), "{other:?}");
+            assert_eq!(is_current(&h, other.label()), other == h.state().screen);
+        }
+        h.get_by_role_and_label(egui::Role::Link, s.label())
+            .click_accesskit();
+        h.run_steps(2);
+        assert_eq!(h.state().screen, s, "{s:?}");
+        assert!(is_current(&h, s.label()));
+    }
+    // "Check files" is both a link and, on its screen, a button: the link only
+    // navigates.
+    h.get_by_role_and_label(egui::Role::Link, "Check files")
+        .click_accesskit();
     h.run_steps(2);
-    h.get_by_label("Prepare").click();
+    assert_eq!(h.state().screen, Screen::Verify);
+    assert!(!h.state().verify.running());
+    assert!(invocable(&h, egui::Role::Button, "Check files"));
+}
+
+#[test]
+fn navigation_works_from_the_keyboard() {
+    let t = tempfile::tempdir().unwrap();
+    let mut h = harness(App::new(env(t.path(), None, None)));
     h.run_steps(2);
-    assert_eq!(h.state().screen, Screen::Pack);
-    assert!(has(&h, "Menu · Prepare"));
+    for (label, key, screen) in [
+        ("Install", egui::Key::Enter, Screen::Install),
+        ("Share", egui::Key::Space, Screen::Share),
+    ] {
+        let mut reached = false;
+        for _ in 0..40 {
+            h.key_press(egui::Key::Tab);
+            h.run_steps(1);
+            if h.get_by_role_and_label(egui::Role::Link, label)
+                .is_focused()
+            {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "Tab never reached {label}");
+        h.key_press(key);
+        h.run_steps(2);
+        assert_eq!(h.state().screen, screen, "{key:?} on {label}");
+    }
 }
 
 #[test]
@@ -889,20 +1009,190 @@ fn about_shows_the_licences() {
     h.run_steps(2);
     h.get_by_label("About tenfold").click();
     h.run_steps(2);
+    let shown = |h: &Harness<'static, App>| {
+        [
+            "SIL Open Font License",
+            "Copyright (c) 2020-2026 Paweł Kuna",
+        ]
+        .iter()
+        .all(|part| h.query_all_by_label_contains(part).next().is_some())
+    };
+    assert!(!shown(&h));
+    assert_eq!(expanded(&h, "Licences"), Some(false));
     h.get_by_label("Licences").click();
-    h.run_steps(2);
-    for part in [
-        "SIL Open Font License",
-        "Copyright (c) 2020-2026 Paweł Kuna",
-    ] {
-        assert!(
-            h.query_all_by_label_contains(part).next().is_some(),
-            "{part}"
-        );
+    h.run_steps(12);
+    assert!(shown(&h), "a pointer click opens the licences");
+    assert_eq!(expanded(&h, "Licences"), Some(true));
+    h.get_by_label("Licences").click();
+    h.run_steps(12);
+    assert!(!shown(&h), "and a second one closes them");
+
+    // Through AccessKit: Click toggles once per activation.
+    for open in [true, false] {
+        click(&mut h, "Licences");
+        h.run_steps(12);
+        assert_eq!(shown(&h), open);
+        assert_eq!(expanded(&h, "Licences"), Some(open));
     }
+    // UI Automation's Expand and Collapse (its ExpandCollapse pattern) set the state.
+    for (action, open) in [
+        (egui::accesskit::Action::Expand, true),
+        (egui::accesskit::Action::Expand, true),
+        (egui::accesskit::Action::Collapse, false),
+        (egui::accesskit::Action::Collapse, false),
+        (egui::accesskit::Action::Expand, true),
+    ] {
+        accesskit_action(&h, "Licences", action);
+        h.run_steps(12);
+        assert_eq!(shown(&h), open, "{action:?}");
+        assert_eq!(expanded(&h, "Licences"), Some(open), "{action:?}");
+    }
+
     click(&mut h, "Close");
     h.run_steps(2);
     assert!(!has(&h, "Licences"));
+    // Escape closes it too.
+    h.get_by_label("About tenfold").click();
+    h.run_steps(2);
+    assert!(has(&h, "Licences"));
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+    assert!(!has(&h, "Licences"));
+}
+
+/// The Share screen's setup in its states: what it says and offers, top to bottom.
+#[test]
+fn share_makes_internet_setup_the_route() {
+    let t = tempfile::tempdir().unwrap();
+    let shared = shared_game(t.path());
+    drop(shared.sharing);
+    let store = shared.store.display().to_string();
+    let top = |h: &Harness<'static, App>, label: &str| h.get_by_label(label).rect().top();
+
+    // No cloudflared, in the smallest window: the setup comes first, open, with the
+    // command to copy; the local action is secondary and says what it can't do.
+    let mut h = harness_with(
+        App::new(env(t.path(), None, None)),
+        [560.0, 400.0],
+        egui::Theme::Light,
+    );
+    h.state_mut().go(Screen::Share);
+    h.state_mut().share.store = store.clone();
+    h.run_steps(12);
+    let how = "Choose Copy command. Open Windows PowerShell from Start, paste the command \
+               and press Enter. When installation finishes, close and reopen tenfold.";
+    for text in [
+        "Internet sharing needs cloudflared",
+        "To send a link to a friend, install cloudflared on this PC first.",
+        how,
+        "winget install Cloudflare.cloudflared",
+        "Only share links with people you trust.",
+        "Keep tenfold open and this PC on while sharing.",
+        "Your friend can't use this link on another PC.",
+        "Start sharing on this PC only",
+    ] {
+        assert!(has(&h, text), "{text}");
+    }
+    assert!(!has(&h, "Anyone with this link can download the game"));
+    assert!(!has(&h, "Start sharing"));
+    assert_eq!(expanded(&h, "How to get cloudflared"), Some(true));
+    assert!(top(&h, "Copy command") < top(&h, "Start sharing on this PC only"));
+    let gap = top(&h, "Start sharing on this PC only")
+        - h.get_by_label("Your friend can't use this link on another PC.")
+            .rect()
+            .bottom();
+    assert!((gap - 8.0).abs() < 1.0, "warning to button: {gap}");
+    // Copying runs nothing.
+    click(&mut h, "Copy command");
+    assert!(has(&h, "Command copied"));
+    assert!(!h.state().share.working() && !h.state().share.active());
+    // The instructions still fold away.
+    click(&mut h, "How to get cloudflared");
+    h.run_steps(12);
+    assert!(!has(&h, how));
+    click(&mut h, "How to get cloudflared");
+    h.run_steps(12);
+    assert!(has(&h, how));
+
+    // With cloudflared: an internet link by default, with the public warning.
+    let cf = fake_cloudflared(t.path());
+    let mut h = harness(App::new(env(t.path(), None, Some(cf))));
+    h.state_mut().go(Screen::Share);
+    h.state_mut().share.store = store;
+    h.run_steps(2);
+    assert!(has(&h, "Create an internet link"));
+    assert!(has(&h, "Anyone with this link can download the game"));
+    assert!(has(&h, "Only send it to someone you trust."));
+    assert!(has(&h, "Start sharing"));
+    assert!(!has(&h, "Your friend can't use this link on another PC."));
+    assert!(!has(&h, "Internet sharing needs cloudflared"));
+    // Unchecked: the local wording and action.
+    click(&mut h, "Create an internet link");
+    assert!(has(&h, "Without it, the link works on this PC only."));
+    assert!(has(&h, "Only share links with people you trust."));
+    assert!(has(&h, "Your friend can't use this link on another PC."));
+    assert!(has(&h, "Start sharing on this PC only"));
+    assert!(!has(&h, "Start sharing"));
+    assert!(!has(&h, "Anyone with this link can download the game"));
+    click(&mut h, "Create an internet link");
+    assert!(has(&h, "Start sharing"));
+}
+
+#[test]
+fn home_lays_out_its_choices_at_every_width() {
+    for th in [egui::Theme::Light, egui::Theme::Dark] {
+        for busy in [false, true] {
+            for width in [560.0, 800.0, 980.0, 1600.0] {
+                let t = tempfile::tempdir().unwrap();
+                let mut h = harness_with(App::new(env(t.path(), None, None)), [width, 820.0], th);
+                if busy {
+                    h.state_mut().verify.run = Op::Running(fake_job("verify", 1 << 30, 40));
+                }
+                h.run_steps(4);
+                let at = format!("{width} wide, {th:?}, busy {busy}");
+                let get = |label: &str| h.get_by_label(label).rect();
+                let (go, prep) = (get("Download a game"), get("Prepare a game"));
+                let rows = [
+                    (
+                        go,
+                        get("I have a download link"),
+                        get("Paste the link, check the download size, then install the game."),
+                    ),
+                    (
+                        prep,
+                        get("I want to share a game"),
+                        get("Prepare a copy, then keep this PC on while your friend downloads it."),
+                    ),
+                ];
+                // The cards are one row from 620 points inside the card. Beside the
+                // 192-point sidebar that takes a 980-point window; with the menu (the
+                // harness at 800 gives the app a little less than 800) 800 is enough.
+                let menu = has(&h, "Menu · Home");
+                let wide = width >= 980.0 || (menu && width >= 800.0);
+                for (action, title, about) in rows {
+                    assert!(action.width() >= 179.5, "{at}: action {action:?}");
+                    assert!((about.left() - title.left()).abs() < 0.5, "{at}");
+                    if wide {
+                        assert!(action.left() >= about.right() + 15.5, "{at}: overlap");
+                        let text_mid = (title.top() + about.bottom()) / 2.0;
+                        assert!((action.center().y - text_mid).abs() < 1.5, "{at}: centred");
+                    } else {
+                        assert!(action.top() >= about.bottom() + 11.5, "{at}: under");
+                        assert!((action.left() - about.left()).abs() < 0.5, "{at}: aligned");
+                    }
+                }
+                if wide {
+                    assert!((go.right() - prep.right()).abs() < 0.5, "{at}: line up");
+                } else {
+                    assert!((go.left() - prep.left()).abs() < 0.5, "{at}: line up");
+                }
+                if busy {
+                    assert!(get("Under way").top() < get("I have a download link").top());
+                }
+                h.state_mut().verify.cancel();
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------- Screenshots
@@ -1170,6 +1460,9 @@ fn main_set(out: &Path, th: egui::Theme) {
     h.get_by_label("Create sharing link").click();
     h.run_steps(2);
     shot(&mut h, out, "share-1-idle");
+    click(&mut h, "Create an internet link");
+    shot(&mut h, out, "share-6-local-only");
+    click(&mut h, "Create an internet link");
     h.get_by_label("Start sharing").click();
     until_shared(&mut h);
     std::thread::sleep(Duration::from_millis(1500));
@@ -1252,6 +1545,12 @@ fn size_set(out: &Path, size: [f32; 2], th: egui::Theme) {
     );
     h.run_steps(2);
     shot(&mut h, out, "home");
+    if has(&h, "Menu · Home") {
+        h.get_by_label("Menu · Home").click();
+        shot(&mut h, out, "menu-open");
+        h.key_press(egui::Key::Escape);
+        h.run_steps(2);
+    }
     h.state_mut().go(Screen::Download);
     check_link(&mut h, &shared.sharing.local_url);
     let prepared = h.state().download.flow.prepared().unwrap().clone();
@@ -1287,6 +1586,48 @@ fn size_set(out: &Path, size: [f32; 2], th: egui::Theme) {
     h.run_steps(2);
 }
 
+/// The smallest window (560 by 400): Home, the open menu with another screen current,
+/// and the Share screen without cloudflared, from the top and scrolled to its action.
+fn small_set(out: &Path, th: egui::Theme) {
+    std::fs::create_dir_all(out).unwrap();
+    let t = tempfile::tempdir().unwrap();
+    let shared = shared_game(t.path());
+    drop(shared.sharing);
+    let mut h = harness_with(App::new(env(t.path(), None, None)), [560.0, 400.0], th);
+    h.run_steps(2);
+    shot(&mut h, out, "home");
+    h.state_mut().share.store = shared.store.display().to_string();
+    h.state_mut().go(Screen::Share);
+    h.run_steps(2);
+    shot(&mut h, out, "share-3-no-cloudflared");
+    h.get_by_label("Start sharing on this PC only")
+        .scroll_to_me();
+    h.run_steps(4);
+    shot(&mut h, out, "share-3b-no-cloudflared-end");
+    h.get_by_label("Menu · Share").click();
+    shot(&mut h, out, "menu-open");
+    // Keyboard focus on another entry: only it gets the outline, the bar stays.
+    h.get_by_role_and_label(egui::Role::Link, "Install").focus();
+    shot(&mut h, out, "menu-open-focus");
+}
+
+/// Home at four widths, idle and busy.
+fn home_set(out: &Path, th: egui::Theme) {
+    std::fs::create_dir_all(out).unwrap();
+    for width in [560.0, 800.0, 980.0, 1600.0] {
+        let t = tempfile::tempdir().unwrap();
+        let mut h = harness_with(App::new(env(t.path(), None, None)), [width, 820.0], th);
+        h.run_steps(2);
+        shot(&mut h, out, &format!("home-{width}"));
+        h.state_mut().verify.run = Op::Running(fake_job("verify", 1 << 30, 40));
+        h.state_mut().install.run = Op::Running(fake_job("restore", 1 << 30, 40));
+        std::thread::sleep(Duration::from_millis(500));
+        shot(&mut h, out, &format!("home-{width}-busy"));
+        h.state_mut().verify.cancel();
+        h.state_mut().install.cancel();
+    }
+}
+
 #[test]
 #[ignore = "writes PNG files; run with TENFOLD_SHOTS=<dir>"]
 fn screenshots() {
@@ -1296,4 +1637,8 @@ fn screenshots() {
     size_set(&out.join("narrow"), [560.0, 760.0], egui::Theme::Light);
     size_set(&out.join("narrow-dark"), [560.0, 760.0], egui::Theme::Dark);
     size_set(&out.join("large"), [1600.0, 1000.0], egui::Theme::Dark);
+    small_set(&out.join("small"), egui::Theme::Light);
+    small_set(&out.join("small-dark"), egui::Theme::Dark);
+    home_set(&out.join("home-widths"), egui::Theme::Light);
+    home_set(&out.join("home-widths-dark"), egui::Theme::Dark);
 }

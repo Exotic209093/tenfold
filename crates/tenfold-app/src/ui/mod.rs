@@ -461,24 +461,39 @@ impl App {
                 }
                 ui.menu_button(RichText::new(text).size(size::NAV), |ui| {
                     ui.set_min_width(220.0);
-                    for (_, screens) in GROUPS {
-                        for &s in screens {
-                            let mut label = s.label().to_string();
-                            if let Some(st) = self.status(s) {
-                                label.push_str(&format!(" · {st}"));
+                    let max_h = (ui.ctx().content_rect().height() - 96.0).max(160.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(max_h)
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            for (_, screens) in GROUPS {
+                                for &s in screens {
+                                    let status = self.status(s);
+                                    if widgets::menu_item(
+                                        ui,
+                                        s.label(),
+                                        self.screen == s,
+                                        status.as_deref(),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.go(s);
+                                        ui.close();
+                                    }
+                                }
+                                ui.separator();
                             }
-                            let b = egui::Button::selectable(self.screen == s, label);
-                            if ui.add(b).clicked() {
-                                self.go(s);
+                            // A row like the screens above it, but a button: it opens a
+                            // dialog, it is not a place.
+                            let about = widgets::menu_item(ui, "About tenfold", false, None);
+                            about.widget_info(|| {
+                                egui::WidgetInfo::labeled(egui::Role::Button, true, "About tenfold")
+                            });
+                            if about.clicked() {
+                                self.about = true;
                                 ui.close();
                             }
-                        }
-                        ui.separator();
-                    }
-                    if ui.button("About tenfold").clicked() {
-                        self.about = true;
-                        ui.close();
-                    }
+                        });
                 });
             });
         });
@@ -532,40 +547,48 @@ impl App {
             ui.add_space(16.0);
         }
 
-        let choice = |ui: &mut Ui, icon: Icon, title: &str, about: &str| {
-            ui.horizontal_top(|ui| {
-                let (rect, _) = ui.allocate_exact_size(vec2(44.0, 44.0), egui::Sense::hover());
-                ui.painter()
-                    .rect_filled(rect, CornerRadius::same(10), p.inset);
-                widgets::paint_icon(ui.painter(), rect.shrink(11.0), icon, p.primary);
-                ui.add_space(8.0);
-                ui.vertical(|ui| {
-                    widgets::section(ui, title);
-                    widgets::body2(ui, about);
-                });
-            });
-            ui.add_space(12.0);
-        };
         widgets::card(ui, |ui| {
-            choice(
+            let go = choice(
                 ui,
                 Icon::Download,
                 "I have a download link",
-                "Get a game someone shared with you.",
+                "Paste the link, check the download size, then install the game.",
+                |ui| {
+                    widgets::action_wide(
+                        ui,
+                        Look::Primary,
+                        "Download a game",
+                        None,
+                        Some(Icon::ChevronRight),
+                        true,
+                        CHOICE_ACTION,
+                    )
+                },
             );
-            if widgets::primary_next(ui, "Download a game", true) {
+            if go.clicked() {
                 self.go(Screen::Download);
             }
         });
         ui.add_space(12.0);
         widgets::card(ui, |ui| {
-            choice(
+            let go = choice(
                 ui,
                 Icon::Package,
                 "I want to share a game",
-                "Make a smaller copy and send a link.",
+                "Prepare a copy, then keep this PC on while your friend downloads it.",
+                |ui| {
+                    widgets::action_wide(
+                        ui,
+                        Look::Secondary,
+                        "Prepare a game",
+                        None,
+                        None,
+                        true,
+                        CHOICE_ACTION,
+                    )
+                },
             );
-            if widgets::action(ui, Look::Secondary, "Prepare a game", None, None, true).clicked() {
+            if go.clicked() {
                 self.go(Screen::Pack);
             }
         });
@@ -786,7 +809,13 @@ pub fn run() -> ExitCode {
         viewport: egui::ViewportBuilder::default()
             .with_title("tenfold")
             .with_inner_size([980.0, 720.0])
-            .with_min_inner_size([560.0, 400.0]),
+            .with_min_inner_size([560.0, 400.0])
+            // The title bar and taskbar; the executable's own icon is a resource.
+            .with_icon(egui::IconData {
+                rgba: crate::mark::rgba(64),
+                width: 64,
+                height: 64,
+            }),
         ..eframe::NativeOptions::default()
     };
     let env = Env::detect();
@@ -813,4 +842,86 @@ pub fn run() -> ExitCode {
 pub fn path_of(text: &str) -> Option<PathBuf> {
     let t = text.trim().trim_matches('"');
     (!t.is_empty()).then(|| PathBuf::from(t))
+}
+
+/// The width kept for a Home choice's action.
+const CHOICE_ACTION: f32 = 180.0;
+/// The Home choice icon tile.
+const CHOICE_TILE: f32 = 44.0;
+/// Space between a Home choice's columns.
+const CHOICE_GAP: f32 = 16.0;
+
+/// A Home choice: icon tile, title and description, and its action. With room (620
+/// points) they share one vertically centred row with the action on the right; otherwise
+/// the action goes 12 points under the description, in line with its text.
+fn choice(
+    ui: &mut Ui,
+    icon: Icon,
+    title: &str,
+    about: &str,
+    action: impl FnOnce(&mut Ui) -> egui::Response,
+) -> egui::Response {
+    let p = palette(ui);
+    let w = ui.available_width();
+    let wide = w >= 620.0;
+    let text_w = if wide {
+        w - CHOICE_TILE - 2.0 * CHOICE_GAP - CHOICE_ACTION
+    } else {
+        w - CHOICE_TILE - CHOICE_GAP
+    };
+    // Measured the way the labels lay them out, to centre the row before drawing it.
+    let galley = |text: &str, font: egui::FontId| {
+        egui::WidgetText::from(RichText::new(text).font(font))
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Wrap),
+                text_w,
+                egui::FontSelection::Default,
+            )
+            .size()
+            .y
+    };
+    let text_h = galley(title, semibold(size::SECTION))
+        + ui.spacing().item_spacing.y
+        + galley(about, egui::FontId::proportional(size::BODY));
+    let row_h = if wide {
+        text_h.max(CHOICE_TILE).max(44.0)
+    } else {
+        text_h.max(CHOICE_TILE)
+    };
+    let (row, _) = ui.allocate_exact_size(vec2(w, row_h), egui::Sense::hover());
+    let tile = egui::Rect::from_min_size(
+        egui::pos2(row.left(), row.center().y - CHOICE_TILE / 2.0),
+        vec2(CHOICE_TILE, CHOICE_TILE),
+    );
+    ui.painter()
+        .rect_filled(tile, CornerRadius::same(10), p.inset);
+    widgets::paint_icon(ui.painter(), tile.shrink(11.0), icon, p.primary);
+    let text_left = tile.right() + CHOICE_GAP;
+    let text = egui::Rect::from_min_size(
+        egui::pos2(text_left, row.center().y - text_h / 2.0),
+        vec2(text_w, text_h),
+    );
+    ui.scope_builder(egui::UiBuilder::new().max_rect(text), |ui| {
+        widgets::section(ui, title);
+        widgets::body2(ui, about);
+    });
+    if wide {
+        let slot =
+            egui::Rect::from_min_max(egui::pos2(row.right() - CHOICE_ACTION, row.top()), row.max);
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(slot)
+                .layout(Layout::right_to_left(Align::Center)),
+            action,
+        )
+        .inner
+    } else {
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.add_space(text_left - ui.cursor().left());
+            action(ui)
+        })
+        .inner
+    }
 }

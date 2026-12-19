@@ -218,17 +218,21 @@ impl ShareScreen {
                 Tone::Warning,
                 "Internet sharing needs cloudflared",
                 |ui| {
-                    widgets::body2(ui, "You can still create a link for this PC.");
-                    widgets::disclosure(
+                    widgets::body2(
+                        ui,
+                        "To send a link to a friend, install cloudflared on this PC first.",
+                    );
+                    widgets::disclosure_open(
                         ui,
                         "share-cloudflared",
                         "How to get cloudflared",
-                        None,
                         |ui| {
                             widgets::body2(
-                        ui,
-                        "In a terminal, run this command. Then close tenfold and open it again.",
-                    );
+                                ui,
+                                "Choose Copy command. Open Windows PowerShell from Start, paste \
+                                 the command and press Enter. When installation finishes, close \
+                                 and reopen tenfold.",
+                            );
                             ui.label(
                                 RichText::new(INSTALL_CLOUDFLARED)
                                     .monospace()
@@ -261,24 +265,37 @@ impl ShareScreen {
             );
         }
         ui.add_space(widgets::SMALL_GAP);
-        widgets::status(
-            ui,
-            Tone::Info,
-            "Anyone with this link can download the game",
-            |ui| {
-                widgets::body2(ui, "Only send it to someone you trust.");
-            },
-        );
-        ui.add_space(8.0);
+        // A link for this PC only can't reach a friend: it gets a plain warning, not the
+        // public one, and an outlined button, so it never looks like the way to share.
+        let internet = env.cloudflared.is_some() && self.tunnel;
+        if internet {
+            widgets::status(
+                ui,
+                Tone::Info,
+                "Anyone with this link can download the game",
+                |ui| {
+                    widgets::body2(ui, "Only send it to someone you trust.");
+                },
+            );
+            ui.add_space(8.0);
+        } else {
+            widgets::body2(ui, "Only share links with people you trust.");
+        }
         widgets::body2(ui, "Keep tenfold open and this PC on while sharing.");
         ui.add_space(widgets::SMALL_GAP);
-        let internet = env.cloudflared.is_some() && self.tunnel;
         let label = match (internet, self.stopped || self.server_error.is_some()) {
             (true, false) => "Start sharing",
             (true, true) => "Start sharing again",
-            (false, _) => "Start local sharing",
+            (false, _) => "Start sharing on this PC only",
         };
-        if widgets::primary(ui, label, path_of(&self.store).is_some()) {
+        let look = if internet {
+            Look::Primary
+        } else {
+            // Item spacing puts it 8 points above the button.
+            widgets::body2(ui, "Your friend can't use this link on another PC.");
+            Look::Secondary
+        };
+        if widgets::action(ui, look, label, None, None, path_of(&self.store).is_some()).clicked() {
             if let Some(store) = path_of(&self.store) {
                 let exe = env.cloudflared.clone().filter(|_| self.tunnel);
                 self.server_error = None;

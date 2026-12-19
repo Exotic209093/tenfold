@@ -3388,6 +3388,7 @@ dependencies = [
 name = "tenfold-app"
 version = "0.1.0"
 dependencies = [
+ "accesskit_consumer",
  "anyhow",
  "eframe",
  "egui_kittest",

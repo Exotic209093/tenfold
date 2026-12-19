@@ -13,6 +13,7 @@ pub mod format;
 pub mod icons;
 pub mod job;
 pub mod link;
+pub mod mark;
 pub mod ops;
 pub mod presets;
 pub mod settings;
