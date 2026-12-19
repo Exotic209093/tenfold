@@ -821,6 +821,18 @@ pub fn working(ui: &mut Ui, text: &str) {
 /// done of total with the speed, and the file count. `title` replaces the phase name;
 /// `waiting` is said (with a spinner) before the first report or without any total.
 pub fn progress(ui: &mut Ui, title: Option<&str>, p: Option<&Report>, waiting: &str) {
+    progress_quiet(ui, title, p, waiting, false);
+}
+
+/// [`progress`], or, when `quiet` (nothing has arrived for a while), the same figures
+/// without a speed or time left, which would only be the last ones fading out.
+pub fn progress_quiet(
+    ui: &mut Ui,
+    title: Option<&str>,
+    p: Option<&Report>,
+    waiting: &str,
+    quiet: bool,
+) {
     let pal = palette(ui);
     let Some((p, speed, left)) = p else {
         if let Some(t) = title {
@@ -858,6 +870,7 @@ pub fn progress(ui: &mut Ui, title: Option<&str>, p: Option<&Report>, waiting: &
         ui.with_layout(Layout::right_to_left(Align::Max), |ui| {
             let eta = match left {
                 _ if finished || p.bytes_total == 0 => String::new(),
+                _ if quiet => "Waiting for data".to_string(),
                 Some(l) => format::time_left(*l),
                 None => "Estimating time left…".to_string(),
             };
@@ -889,7 +902,7 @@ pub fn progress(ui: &mut Ui, title: Option<&str>, p: Option<&Report>, waiting: &
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let s = speed
-                .filter(|_| !finished)
+                .filter(|_| !finished && !quiet)
                 .map(format::rate)
                 .unwrap_or_default();
             ui.label(RichText::new(s).color(pal.text2));

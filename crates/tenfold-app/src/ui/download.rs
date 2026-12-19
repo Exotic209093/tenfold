@@ -3,6 +3,7 @@
 //! runs, its progress is the screen; once it is done, installing is.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{Key, RichText, Ui};
 use tenfold_share::Manifest;
@@ -41,7 +42,14 @@ pub struct DownloadScreen {
     /// A report shown instead of the running job's (tests and screenshots: a fixed
     /// speed and time left).
     pinned: Option<Report>,
+    /// The downloaded amount and when it was first reported, while downloading: no new
+    /// bytes for [`QUIET`] is said on screen (the fetch is waiting on a read or retrying
+    /// by itself before the app's own retry takes over).
+    quiet: Option<(u64, Instant)>,
 }
+
+/// How long a download may receive nothing before the screen says so.
+const QUIET: Duration = Duration::from_secs(10);
 
 /// The amount a download reported last, and the copy and folder it was for.
 #[derive(Clone, Debug)]
@@ -83,6 +91,7 @@ impl DownloadScreen {
             retry_secs: None,
             handed_off: false,
             pinned: None,
+            quiet: None,
         }
     }
 
@@ -90,6 +99,20 @@ impl DownloadScreen {
     /// cleared with None (tests and screenshots use it for fixed figures).
     pub fn pin_report(&mut self, report: Option<Report>) {
         self.pinned = report;
+    }
+
+    /// Say that nothing has arrived since `since` (tests and screenshots, which cannot
+    /// wait for the real quiet time). The next new amount starts the count again.
+    pub fn quiet_since(&mut self, since: Instant) {
+        if let Some((p, _, _)) = &self.progress {
+            self.quiet = Some((p.bytes_done, since));
+        }
+    }
+
+    /// How long the download has received nothing, once that is [`QUIET`] or longer.
+    fn quiet_for(&self) -> Option<Duration> {
+        let (_, since) = self.quiet?;
+        Some(since.elapsed()).filter(|d| *d >= QUIET)
     }
 
     /// Downloading, checking, or waiting to retry.
@@ -105,6 +128,13 @@ impl DownloadScreen {
             _ => None,
         };
         self.retry_secs = self.flow.retry_in().map(|d| d.as_secs() + 1);
+        self.quiet = match &self.progress {
+            Some((p, _, _)) if p.phase == "fetch" => match self.quiet {
+                Some((done, since)) if done == p.bytes_done => Some((done, since)),
+                _ => Some((p.bytes_done, Instant::now())),
+            },
+            _ => None,
+        };
         // Keep the download's last amount (not the check's: checked is not downloaded)
         // for a retry to show; forget it for another copy or folder, and once done.
         if let (Some((p, _, _)), Some(prep)) = (&self.progress, self.flow.prepared()) {
@@ -190,6 +220,10 @@ impl DownloadScreen {
                 Some((p, _, left)) => match (widgets::short_percent(p), p.phase) {
                     (Some(pct), "check") => format!("Checking · {pct}%"),
                     (None, "check") => "Checking".into(),
+                    (Some(pct), _) if self.quiet_for().is_some() => {
+                        format!("{pct}% · waiting for data")
+                    }
+                    (None, _) if self.quiet_for().is_some() => "Waiting for data".into(),
                     (Some(pct), _) => match left {
                         Some(l) => format!("{pct}% · {} left", format::duration(*l)),
                         None => format!("{pct}%"),
@@ -537,16 +571,30 @@ impl DownloadScreen {
             .progress
             .as_ref()
             .is_some_and(|(p, _, _)| p.phase == "check");
-        widgets::progress(
+        let quiet = self.quiet_for().filter(|_| !checking && !cancelling);
+        widgets::progress_quiet(
             ui,
             None,
             self.progress.as_ref(),
             "Connecting to your friend's computer…",
+            quiet.is_some(),
         );
         if checking {
             widgets::helper(
                 ui,
                 "Download finished. This percentage shows how much has been checked.",
+            );
+        }
+        if let Some(quiet) = quiet {
+            ui.add_space(8.0);
+            widgets::message(
+                ui,
+                Tone::Info,
+                &format!(
+                    "No data received for {} s. tenfold keeps trying to reach your \
+                     friend's computer and continues by itself.",
+                    quiet.as_secs()
+                ),
             );
         }
         ui.add_space(widgets::SMALL_GAP);
