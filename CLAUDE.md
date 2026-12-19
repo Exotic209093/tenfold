@@ -84,7 +84,10 @@ up to hardware limits. All Rust. Public, MIT. Never commit private measurement d
   `FetchOptions::limit`, `ServeOptions::upload_limit`, CLI `--limit-kib`; timing tests in
   `tests/limit.rs` bound rates from above only). `build_manifest_reusing` /
   `write_manifest_reusing`: re-hash only files newer than the previous manifest (after
-  `update`, which never rewrites a pack in use).
+  `update`, which never rewrites a pack in use). `lineage.rs` (`lineage.json` beside the
+  manifest, not in it: copy id = index.bin BLAKE3, predecessors, top-level folders;
+  served when it belongs to the manifest; `fetch_lineage`). `redact_url`: every fetch
+  error hides the token path and query.
   Tests run std-only HTTP servers on 127.0.0.1 (`tests/fetch.rs`, `tests/serve.rs`).
 - `crates/tenfold-app/` – Windows desktop app (`docs/app.md`; eframe/egui 0.38, stub `main` on
   other OSes; window code in `src/ui/` and `src/win.rs` is `cfg(windows)`). Plain tested
@@ -96,7 +99,10 @@ up to hardware limits. All Rust. Public, MIT. Never commit private measurement d
   (`Settings::load_checked` lenient per value, keeps unknown keys, corrupt file renamed
   `app.json.bad-<secs>`; `Preferences` with ranges and validating setters), `library.rs`
   (prepared/download/install records in the settings file, `opening` = first screen,
-  `library` = cheap presence+size listing, `forget` never deletes), `estimate.rs`
+  `library` = cheap presence+size listing, `forget` never deletes, `startup_download`;
+  records keep no links), `reuse.rs` (`reuse_preview`: reuse an earlier download only for
+  a lineage-proven predecessor in a safe folder; `Download::set_reuse` pins, start
+  revalidates), `settings::SettingsFile` (the one guarded writer), `estimate.rs`
   (`estimate_prepare` / `estimate_install`: short on-machine sample, a range with
   caveats), `taskbar.rs` (job state to `TaskbarState`, `should_flash`; Win32 side in
   `win_taskbar.rs`, `windows` 0.62 `ITaskbarList3` + `FlashWindowEx`), `ops.rs` also has

@@ -25,11 +25,14 @@ use crate::format;
 use crate::job::{Job, Outcome};
 use crate::link;
 use crate::ops::{self, DownloadOptions, Downloaded, FolderState};
+use crate::reuse::ReuseOffer;
 use crate::settings::PendingDownload;
 use crate::space::{self, Need};
+use tenfold_share::lineage::manifest_copy_id;
 
-/// A checked link and a folder to download it into.
-#[derive(Clone, Debug)]
+/// A checked link and a folder to download it into. `Debug` leaves the link out (it
+/// is a secret).
+#[derive(Clone)]
 pub struct Prepared {
     pub url: String,
     pub dir: PathBuf,
@@ -38,6 +41,18 @@ pub struct Prepared {
     pub need: Need,
     /// Free space on the folder's drive (None if it could not be read).
     pub free: Option<u64>,
+}
+
+impl std::fmt::Debug for Prepared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Prepared")
+            .field("url", &tenfold_share::redact_url(&self.url))
+            .field("dir", &self.dir)
+            .field("folder", &self.folder)
+            .field("need", &self.need)
+            .field("free", &self.free)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Prepared {
@@ -122,8 +137,12 @@ pub struct Download {
     pub base_dir: PathBuf,
     /// Go on to download once the link is checked (resuming after a restart).
     auto_start: bool,
-    /// Put an updated copy into the folder of an earlier download of the same game.
-    reuse_previous: bool,
+    /// A pinned offer to put the new copy into an earlier download's folder.
+    reuse: Option<ReuseOffer>,
+    /// Resuming after a restart: the copy the download was started for.
+    expected: Option<String>,
+    /// The resumed link now gives another copy than the one recorded.
+    link_changed: bool,
     /// The user asked to pause (so a cancel ends in Paused, not Failed).
     pausing: bool,
     /// Link whose check is under way (normalised).
@@ -143,7 +162,9 @@ impl Download {
             dir: String::new(),
             base_dir,
             auto_start: false,
-            reuse_previous: false,
+            reuse: None,
+            expected: None,
+            link_changed: false,
             pausing: false,
             checking_url: String::new(),
             resuming: None,
@@ -189,6 +210,16 @@ impl Download {
         }
     }
 
+    /// [`Download::resume`], knowing the copy the download was started for
+    /// ([`crate::settings::Settings::expected_copy`]). If the link now gives another copy,
+    /// it does not carry on by itself: it stops at Ready with [`Download::link_changed`]
+    /// set, for the user to review. `None` behaves as [`Download::resume`].
+    pub fn resume_expecting(&mut self, p: &PendingDownload, expected: Option<String>) {
+        self.resume(p);
+        self.expected = expected;
+        self.link_changed = false;
+    }
+
     pub fn busy(&self) -> bool {
         matches!(self.stage, Stage::Checking(_) | Stage::Running { .. })
     }
@@ -226,24 +257,54 @@ impl Download {
     /// store's index, so the same store (even under a new link) goes to the same
     /// folder and resumes there.
     ///
-    /// With [`Download::set_reuse_previous`] on, an updated copy of a game downloaded
-    /// before goes into that earlier folder instead (when its own folder does not exist
-    /// yet), so only the new and changed files are downloaded.
+    /// With a reuse offer pinned ([`Download::set_reuse`]) for this copy, and no folder
+    /// typed, the offer's folder (an earlier download of the same game).
     pub fn folder_for(&self, m: &Manifest) -> PathBuf {
-        let own = folder_for(&self.dir, &self.base_dir, m);
-        if self.reuse_previous && self.dir.trim().is_empty() && !own.exists() {
-            if let Some(prev) = previous_copy(&self.base_dir, m) {
-                return prev;
+        if self.dir.trim().is_empty() {
+            if let Some(o) = &self.reuse {
+                if manifest_copy_id(m).as_deref() == Some(o.new_copy.as_str()) {
+                    return o.dir.clone();
+                }
             }
         }
-        own
+        folder_for(&self.dir, &self.base_dir, m)
     }
 
-    /// Download an updated copy of a game into the folder of its earlier download
-    /// (see [`previous_copy`]). Off by default (as before: every copy gets its own
-    /// folder).
-    pub fn set_reuse_previous(&mut self, on: bool) {
-        self.reuse_previous = on;
+    /// Pin a reuse offer from [`crate::reuse::reuse_preview`] (the user chose **Use
+    /// earlier download**), or drop it (`None`: the new copy gets its own folder, as
+    /// before). The folder shown is recomputed. A typed folder or a resumed download
+    /// still wins. The offer is checked again when the download starts.
+    pub fn set_reuse(&mut self, offer: Option<ReuseOffer>) {
+        let old = self.reuse.take();
+        match &offer {
+            Some(o) => self.dir = o.dir.display().to_string(),
+            None => {
+                // Back to the copy's own folder, unless the user typed another one.
+                if old
+                    .is_some_and(|o| crate::library::same_path(Path::new(self.dir.trim()), &o.dir))
+                {
+                    self.dir.clear();
+                }
+            }
+        }
+        self.reuse = offer;
+        self.refresh();
+        if self.dir.trim().is_empty() {
+            if let Some(p) = self.prepared() {
+                self.dir = p.dir.display().to_string();
+            }
+        }
+    }
+
+    /// The pinned reuse offer, if any.
+    pub fn reuse(&self) -> Option<&ReuseOffer> {
+        self.reuse.as_ref()
+    }
+
+    /// After [`Download::resume_expecting`]: the link now gives another copy than the
+    /// download was started for, so it waits (Ready) for the user to review it.
+    pub fn link_changed(&self) -> bool {
+        self.link_changed
     }
 
     /// Recompute the folder checks (after the folder changed, or space was freed).
@@ -304,6 +365,16 @@ impl Download {
         };
         // Folder and space may have changed since the check.
         let p = Prepared::new(p.url, p.dir, p.manifest);
+        if let Some(o) = &self.reuse {
+            if crate::library::same_path(&o.dir, &p.dir) {
+                if let Err(why) = o.revalidate(&p.manifest) {
+                    // Back to the copy's own folder (see `set_reuse`).
+                    self.stage = Stage::Ready(p);
+                    self.set_reuse(None);
+                    return Err(why.to_string());
+                }
+            }
+        }
         if let Some(why) = p.blocker() {
             self.stage = Stage::Ready(p);
             return Err(why);
@@ -365,6 +436,7 @@ impl Download {
                 match outcome {
                     Outcome::Done(m) => {
                         let m = Arc::new(m);
+                        let p_manifest = m.clone();
                         let dir = self.folder_for(&m);
                         // Show the folder that will be used, so it can be seen and changed.
                         if self.dir.trim().is_empty() {
@@ -372,6 +444,12 @@ impl Download {
                         }
                         let p = Prepared::new(url, dir, m);
                         self.stage = Stage::Ready(p);
+                        if let Some(exp) = self.expected.take() {
+                            if manifest_copy_id(&p_manifest).as_deref() != Some(exp.as_str()) {
+                                self.link_changed = true;
+                                self.auto_start = false;
+                            }
+                        }
                         if self.auto_start {
                             self.auto_start = false;
                             // A blocker leaves it Ready with the reason shown.
@@ -488,43 +566,6 @@ pub fn folder_for(typed: &str, base: &Path, m: &Manifest) -> PathBuf {
         .find(|e| e.path == "index.bin")
         .map_or("store", |e| &e.blake3[..e.blake3.len().min(8)]);
     base.join(format!("game-{id}"))
-}
-
-/// Folders looked at by [`previous_copy`] (the first ones in directory order).
-const MAX_PREVIOUS_SCAN: usize = 1000;
-
-/// An earlier download of the same game under `base`: the folder directly under it
-/// whose saved manifest shares the most bytes of pack files (same path and BLAKE3)
-/// with `m`, or `None` if none shares any. An updated copy (see
-/// [`crate::ops::update_copy`]) keeps every pack of the copy before it, so its
-/// earlier download shares nearly all of them, while another game shares none. Only
-/// the manifests are read.
-pub fn previous_copy(base: &Path, m: &Manifest) -> Option<PathBuf> {
-    let rd = std::fs::read_dir(base).ok()?;
-    let mut best: Option<(u64, PathBuf)> = None;
-    for e in rd.flatten().take(MAX_PREVIOUS_SCAN) {
-        let dir = e.path();
-        if !dir.is_dir() {
-            continue;
-        }
-        let Ok(have) = tenfold_share::read_manifest(&dir) else {
-            continue;
-        };
-        let shared: u64 = m
-            .files
-            .iter()
-            .filter(|f| f.path != "index.bin")
-            .filter(|f| {
-                have.files
-                    .iter()
-                    .any(|h| h.path == f.path && h.blake3 == f.blake3)
-            })
-            .fold(0u64, |a, f| a.saturating_add(f.size));
-        if shared > 0 && best.as_ref().is_none_or(|(b, _)| shared > *b) {
-            best = Some((shared, dir));
-        }
-    }
-    best.map(|(_, d)| d)
 }
 
 /// `%USERPROFILE%\Downloads\tenfold` (or `~/Downloads/tenfold`).

@@ -441,6 +441,9 @@ fn corrupt_part_files_are_replaced() {
     fs::write(dst.join("packs/00001.pack.part"), vec![7u8; 10 << 20]).unwrap();
     // A wrong file already at its final name is replaced too.
     fs::write(dst.join("index.bin"), b"not an index").unwrap();
+    // So is one of the right size with other content.
+    let p1 = fs::metadata(store.join("packs/00002.pack")).unwrap().len() as usize;
+    fs::write(dst.join("packs/00002.pack"), vec![9u8; p1]).unwrap();
     let r = fetch(
         &format!("{}manifest.json", srv.base),
         &dst,

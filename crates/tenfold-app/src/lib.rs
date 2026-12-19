@@ -18,6 +18,7 @@ pub mod link;
 pub mod mark;
 pub mod ops;
 pub mod presets;
+pub mod reuse;
 pub mod settings;
 pub mod space;
 pub mod steam;
