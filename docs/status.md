@@ -11,7 +11,8 @@ space saving with reads close to native speed.
 | Measure | Now | Target |
 | --- | --- | --- |
 | Ratio, whole install, store that is played from | 6.99x (61.19 GB, 4 MiB blocks, plane transform) | 10x |
-| Ratio, whole install, share-only settings | being measured by two full repacks; projected 7.6-7.8x | 10x |
+| Ratio, whole install, share-only settings | 8.79x (48.64 GB; `tfz:10`, texture model, slim index, saves folder left out), every file verified | 10x |
+| Ratio, whole install, share settings that can still be updated | 8.08x (52.91 GB; `tfz:10`, plane transform, full index, saves folder left out), every file verified | 10x |
 | Launch to main menu through the mount | 2:01, measured before the hot-set layout, prewarm and kernel cache existed; not re-timed | native, 9.9 s (warm cache) |
 | Replay of the game's load order (3,441 files, 20.7 GB, whole files) | 44.8 s, 473 MB/s, same caveat | native, 13.1 s (warm cache) |
 
@@ -37,9 +38,9 @@ Levers, each measured on real data:
 
 | Lever | Result | State |
 | --- | --- | --- |
-| Context-mixing levels (`tfz:10`) on the whole store | 10-19% on samples; full-store figure pending | built; share-only |
-| BCn texture model (transform 2) | BCn mips 15.4% smaller than planes at `tfz:10`; undo at about 3.4 MB/s per core. Projected 4.8-6.0 GB on the store | built; share-only (`unreal-format.md`) |
-| Slim index | `index.bin` 550.7 MB to 22.1 MB; open time unchanged, peak memory 1,091 MB to 331 MB | built; `update` refuses a slim store |
+| Context-mixing levels (`tfz:10`) on the whole store | 61.19 GB to 52.91 GB (13.5%, with 0.29 GB of saves left out); samples had shown 10-19% | built; share-only |
+| BCn texture model (transform 2) | pack files 52.36 GB to 48.62 GB (3.74 GB) on the whole store, below the 4.8-6.0 GB projected from samples (BCn mips 15.4% smaller than planes at `tfz:10`); undo at about 3.4 MB/s per core | built; share-only (`unreal-format.md`) |
+| Slim index | `index.bin` 550.3 MB to 19.2 MB on the whole store; open time unchanged, peak memory 1,091 MB to 331 MB | built; `update` refuses a slim store |
 | Smaller chunks, similarity grouping | under 1% of the store | measured, not built (`dedup.md`) |
 | Reflection captures in maps (zlib inside the file, reproducible bit-exactly) | 0.36-0.39 GB, about 0.6% | measured, not built (`unreal-format.md`) |
 | Landscape textures in maps | 0.2-0.4 GB | measured, not built (`unreal-format.md`) |
@@ -50,10 +51,23 @@ Against other tools on one 5.24 GB sample of the install
 DwarFS packed faster at its strongest setting and found more cross-file redundancy.
 Mounted read speed was not compared.
 
+The two full repacks of the 61.19 GB store, both with 4 MiB blocks and the saves
+folder left out (307 files, 0.29 GB), both verified file by file against BLAKE3:
+
+| Settings | Stored | Ratio | Time |
+| --- | --- | --- | --- |
+| `tfz:10`, plane transform, full index | 52.91 GB | 8.08x | 18.0 h on a laptop, 12 threads at low priority |
+| `tfz:10`, texture model, slim index | 48.64 GB | 8.79x | 5.6 h on a desktop, all threads |
+
+The two runs used builds of tenfold a day apart, so the 3.74 GB between their pack
+files is the texture model plus any codec change between those builds. In the
+smaller store `.uasset` holds 36.25 GB (74.6%, was 46.39 GB) and `.umap` 9.75 GB
+(20.1%, was 12.06 GB); video is unchanged at 2.02 GB.
+
 What this means: 10x on this install is not reachable losslessly with any lever
-found so far. A share-only copy should land near 7.6-7.8x; a copy that is played
-from stays near 7x, because the two strongest levers are too slow to undo on a
-load path.
+found so far. A share-only copy reaches 8.79x; a copy that is played from stays
+near 7x, because the two strongest levers are too slow to undo on a load path. The
+smaller share copy cannot be updated after a patch (slim index); the 8.08x copy can.
 
 ## Speed: built, checked on synthetic data only
 
@@ -92,12 +106,15 @@ Desktop app (`app.md`, `crates/tenfold-app`): one Windows .exe.
   in the real window: round 1 (app icon, navigation operable without a pointer,
   local-only sharing no longer looks like success, Home layout) and round 2 (the
   exact install folder shown before installing, what the friend will receive shown
-  before preparing, the time cost of the compression choice) are merged; round 3 (a
-  download told consistently through interruption, pause and reopen) is in progress.
-- Expansion, from `design/app-expansion-plan.md`: Settings, live download and upload
-  speed limits, taskbar progress, the Library, and remembered installs are merged.
-  The patch workflow (update a prepared copy; a friend downloads only what changed)
-  and time estimates have their engine side merged and no screens yet.
+  before preparing, the time cost of the compression choice) and round 3 (a download
+  told consistently through interruption, pause and reopen, on the screen, on Home
+  and in the taskbar).
+- Expansion, from `design/app-expansion-plan.md`, all six sessions: Settings, live
+  download and upload speed limits, taskbar progress, the Library, remembered
+  installs, time estimates on Prepare and Install, the owner updating a prepared
+  copy after a patch, and a friend reusing an earlier download so only what changed
+  is fetched. The patch screens were checked in the real window with synthetic
+  games; they have had no design review.
 - One real `cloudflared` quick tunnel run worked end to end with a small synthetic
   store. The app has not been used for a real game transfer.
 
@@ -109,20 +126,23 @@ Desktop app (`app.md`, `crates/tenfold-app`): one Windows .exe.
 - A full restore of a share-only copy (context mixing plus the texture model) timed
   on an ordinary PC. Restore of such a copy is slow by design; how slow at full size
   is unmeasured.
-- The app's real taskbar progress and flash, folder pickers at other display
-  scalings, a screen reader.
+- The app's taskbar flash and its error state (taskbar progress was seen in the real
+  window), folder pickers at other display scalings, a screen reader.
 
 ## Next steps, in order
 
-1. **Read the two full repacks** when they finish: stored size, ratio and time for
-   `tfz:10` with planes, and for `tfz:10` with the texture model and slim index.
-2. **Fix the speed baseline** and record the two traces (`measuring.md`). This needs
+1. **Fix the speed baseline** and record the two traces (`measuring.md`). This needs
    the game to be played.
-3. **Re-ingest with the launch trace** and time the launch. Decide the hot tier from
+2. **Re-ingest with the launch trace** and time the launch. Decide the hot tier from
    that run.
-4. **Screens for the patch workflow and time estimates** (sessions 4 to 6 of the
-   expansion plan), then a design review of the new screens.
-5. **Gaps.** A store does not record its hot layout, so `repack` needs the trace
+3. **Time a full restore** of each share copy on an ordinary PC, then choose which
+   one to send: 4.27 GB smaller, or updatable and quicker to install.
+4. **A design review of the patch screens** (owner update, reuse of an earlier
+   download, time estimates).
+5. **Gaps.** In the app: a process killed within a moment of an update's commit can
+   still miss the record; repairing a file list through Share writes no lineage, so
+   a friend cannot reuse an earlier download in that case; a stopped update leaves
+   unlisted pack files on disk until the next update. A store does not record its hot layout, so `repack` needs the trace
    again. Prewarmed blocks are not pinned in the cache. With the kernel cache on,
    traced data is held twice. A freshly built or updated program gets no benefit
    from open-ahead for its first minutes. A slim copy cannot be updated after a
