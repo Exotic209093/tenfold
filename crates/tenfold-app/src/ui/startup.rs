@@ -209,6 +209,7 @@ impl App {
             Download,
             Continue(PathBuf, PathBuf),
             Install(PathBuf),
+            Library(crate::library::EntryKey),
         }
         let p = palette(ui);
         let live_download = self.status(Screen::Download).is_some();
@@ -243,8 +244,11 @@ impl App {
                 Icon::CircleCheck,
                 format!("Installed · {}", name_of(&r.dest)),
                 Some(r.dest.display().to_string()),
-                "Install again",
-                Go::Install(r.store),
+                "View in Library",
+                Go::Library(crate::library::EntryKey::Installed {
+                    store: r.store,
+                    dest: r.dest,
+                }),
             )),
             _ => None,
         };
@@ -306,6 +310,10 @@ impl App {
                         self.install.set_store(&store);
                     }
                     self.go(Screen::Install);
+                }
+                Go::Library(key) => {
+                    self.go(Screen::Library);
+                    self.library.open_entry(key);
                 }
             }
         }

@@ -11,6 +11,7 @@
 
 mod download;
 mod install;
+mod library;
 mod limit;
 mod pack;
 mod prefs;
@@ -35,6 +36,7 @@ use crate::settings::{SaveWarning, Settings, SettingsFile};
 
 pub use download::DownloadScreen;
 pub use install::InstallScreen;
+pub use library::LibraryScreen;
 pub use pack::PackScreen;
 pub use settings::SettingsScreen;
 pub use share::ShareScreen;
@@ -89,6 +91,7 @@ impl Env {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Screen {
     Home,
+    Library,
     Download,
     Install,
     /// Prepare (pack) a game.
@@ -104,6 +107,7 @@ impl Screen {
     pub fn label(self) -> &'static str {
         match self {
             Screen::Home => "Home",
+            Screen::Library => "Library",
             Screen::Download => "Download",
             Screen::Install => "Install",
             Screen::Pack => "Prepare",
@@ -116,6 +120,7 @@ impl Screen {
     fn icon(self) -> Icon {
         match self {
             Screen::Home => Icon::Home,
+            Screen::Library => Icon::Books,
             Screen::Download => Icon::Download,
             Screen::Install => Icon::FolderDown,
             Screen::Pack => Icon::Package,
@@ -128,7 +133,7 @@ impl Screen {
 
 /// The navigation, in groups.
 const GROUPS: [(Option<&str>, &[Screen]); 4] = [
-    (None, &[Screen::Home]),
+    (None, &[Screen::Home, Screen::Library]),
     (Some("Get a game"), &[Screen::Download, Screen::Install]),
     (Some("Share a game"), &[Screen::Pack, Screen::Share]),
     (Some("Tools"), &[Screen::Verify, Screen::Settings]),
@@ -149,6 +154,9 @@ pub struct App {
     pub share: ShareScreen,
     pub verify: VerifyScreen,
     pub settings_screen: SettingsScreen,
+    pub library: LibraryScreen,
+    /// The folder the Library last asked Explorer to show.
+    opened_folder: Option<PathBuf>,
     /// Settings as last saved, to save only on change.
     saved: Settings,
     /// The preferences last put to work (see `apply_prefs`).
@@ -213,6 +221,8 @@ impl App {
         Self {
             screen,
             settings_screen: SettingsScreen::new(&settings.prefs),
+            library: LibraryScreen::new(),
+            opened_folder: None,
             saved: settings.clone(),
             applied: crate::settings::Preferences::default(),
             found_helper,
@@ -384,6 +394,7 @@ impl App {
             || self.working()
             || self.picker.busy()
             || self.settings_screen.busy()
+            || self.library.refreshing()
         {
             ui.ctx().request_repaint_after(Duration::from_millis(150));
         }
@@ -392,6 +403,7 @@ impl App {
     fn screen_ui(&mut self, ui: &mut Ui) {
         match self.screen {
             Screen::Home => self.home_ui(ui),
+            Screen::Library => self.library_ui(ui),
             Screen::Download => self.download_ui(ui),
             Screen::Install => self.install_ui(ui),
             Screen::Pack => self.pack_ui(ui),
@@ -417,7 +429,7 @@ impl App {
             Screen::Pack => self.pack.state(),
             Screen::Share => self.share.state(),
             Screen::Verify => self.verify.state(),
-            Screen::Settings => 0,
+            Screen::Settings | Screen::Library => 0,
         }
     }
 
@@ -426,6 +438,10 @@ impl App {
         self.screen = s;
         if s == Screen::Download {
             self.download.focus_link = true;
+        }
+        if s == Screen::Library {
+            // A fresh look at the folders on every visit.
+            self.library.refresh(&self.settings);
         }
     }
 
@@ -442,7 +458,7 @@ impl App {
     /// there is nothing to say.
     pub fn status(&self, s: Screen) -> Option<String> {
         match s {
-            Screen::Home | Screen::Settings => None,
+            Screen::Home | Screen::Settings | Screen::Library => None,
             Screen::Download => self.download.status(),
             Screen::Install => self.install.status(),
             Screen::Pack => self.pack.status(),

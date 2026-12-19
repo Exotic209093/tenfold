@@ -902,3 +902,348 @@ fn an_upload_limit_applies_to_the_running_share() {
     assert_eq!(field_value(&h, "Upload limit in KiB/s"), "512");
     h.state_mut().share.stop();
 }
+
+// ----------------------------------------------------------------------------- Library
+
+/// Open the Library and wait for its list.
+fn open_library(h: &mut Harness<'static, App>) {
+    nav(h, "Library");
+    frames_until(h, 30, "the library list", |a| !a.library.refreshing());
+    h.run_steps(2);
+}
+
+/// The accessible name of a repeated row's control.
+fn row(words: &str, kind: &str, path: &Path) -> String {
+    format!("{words} — {kind} — {}", path.display())
+}
+
+/// Records for a library with one of each: a downloaded copy, an unfinished download,
+/// an installed game and a prepared copy.
+struct Shelf {
+    downloaded: PathBuf,
+    partial: PathBuf,
+    installed: PathBuf,
+    prepared: PathBuf,
+    settings: Settings,
+}
+
+fn shelf(base: &Path) -> Shelf {
+    let (_, downloaded) = packed(base, "game-1111aaaa");
+    let (_, prepared) = packed(base, "Example Copy");
+    let partial = base.join("Downloads").join("game-2222bbbb");
+    fs::create_dir_all(&partial).unwrap();
+    fs::write(partial.join("data.0.part"), b"some bytes").unwrap();
+    let installed = base.join("Games").join("Example");
+    fs::create_dir_all(&installed).unwrap();
+    fs::write(installed.join("ExampleGame.exe"), b"x").unwrap();
+    let mut settings = Settings::default();
+    settings.record_download_finished(&downloaded);
+    settings.record_download_started(&partial, None);
+    settings.record_install_started(&downloaded, &installed);
+    settings.record_install_finished(
+        &downloaded,
+        &installed,
+        &tenfold_store::RestoreReport::default(),
+    );
+    settings.packed_store = Some(prepared.clone());
+    Shelf {
+        downloaded,
+        partial,
+        installed,
+        prepared,
+        settings,
+    }
+}
+
+#[test]
+fn an_empty_library_says_what_will_appear() {
+    let t = tempfile::tempdir().unwrap();
+    let mut h = open_with(t.path(), &Settings::default());
+    open_library(&mut h);
+    assert!(has(&h, "Games and copies tenfold remembers on this PC."));
+    assert!(has(
+        &h,
+        "Games and copies you work on in tenfold will appear here."
+    ));
+    click(&mut h, "Prepare a game");
+    assert_eq!(h.state().screen, Screen::Pack);
+    open_library(&mut h);
+    h.get_by_role_and_label(egui::Role::Button, "Download a game")
+        .click_accesskit();
+    h.run_steps(2);
+    assert_eq!(h.state().screen, Screen::Download);
+}
+
+#[test]
+fn the_library_groups_entries_and_routes_each_main_action() {
+    let t = tempfile::tempdir().unwrap();
+    let s = shelf(t.path());
+    let mut h = open_with(t.path(), &s.settings);
+    open_library(&mut h);
+    assert!(has(&h, "Downloads · 2"));
+    assert!(has(&h, "Installed games · 1"));
+    assert!(has(&h, "Prepared copies · 1"));
+    // Closed entries show no actions but Show details; one opens at a time.
+    assert!(!has_text(&h, "Choose install folder"));
+    show_row(&mut h, "Downloaded copy", &s.downloaded);
+    assert!(has(&h, "File sizes match"));
+    assert!(has(&h, "Check files reads the whole copy."));
+    show_row(&mut h, "Prepared copy", &s.prepared);
+    assert!(!has(
+        &h,
+        &row("Choose install folder", "Downloaded copy", &s.downloaded)
+    ));
+    assert!(has(
+        &h,
+        &row("Share this copy", "Prepared copy", &s.prepared)
+    ));
+
+    // Prepared: Share this copy opens Share's setup with it.
+    click(
+        &mut h,
+        &row("Share this copy", "Prepared copy", &s.prepared),
+    );
+    assert_eq!(h.state().screen, Screen::Share);
+    assert_eq!(PathBuf::from(&h.state().share.store), s.prepared);
+    assert!(!h.state().share.active());
+
+    // Downloaded: Choose install folder opens Install with it, nothing written.
+    open_library(&mut h);
+    show_row(&mut h, "Downloaded copy", &s.downloaded);
+    click(
+        &mut h,
+        &row("Choose install folder", "Downloaded copy", &s.downloaded),
+    );
+    assert_eq!(h.state().screen, Screen::Install);
+    assert_eq!(PathBuf::from(&h.state().install.store), s.downloaded);
+    assert!(!h.state().install.running());
+
+    // More options: Check this copy opens Check files with it.
+    open_library(&mut h);
+    show_row(&mut h, "Downloaded copy", &s.downloaded);
+    click(
+        &mut h,
+        &row("More options", "Downloaded copy", &s.downloaded),
+    );
+    assert!(has(&h, "Forgetting never deletes files."));
+    click(
+        &mut h,
+        &row("Check this copy", "Downloaded copy", &s.downloaded),
+    );
+    assert_eq!(h.state().screen, Screen::Verify);
+    assert_eq!(PathBuf::from(&h.state().verify.store), s.downloaded);
+    assert!(!h.state().verify.running());
+
+    // Installed: Open game folder (Explorer; not opened in tests).
+    open_library(&mut h);
+    show_row(&mut h, "Installed game", &s.installed);
+    click(
+        &mut h,
+        &row("Open game folder", "Installed game", &s.installed),
+    );
+    assert_eq!(h.state().opened_folder(), Some(s.installed.as_path()));
+
+    // An unfinished download without a saved link: Resume download keeps its folder
+    // and asks for the link again.
+    show_row(&mut h, "Unfinished download", &s.partial);
+    click(
+        &mut h,
+        &row("Resume download", "Unfinished download", &s.partial),
+    );
+    assert_eq!(h.state().screen, Screen::Download);
+    assert_eq!(PathBuf::from(&h.state().download.flow.dir), s.partial);
+    assert!(h.state().download.flow.link.is_empty());
+    // No review of the update yet: the entry stays hidden until it is safe.
+    open_library(&mut h);
+    show_row(&mut h, "Prepared copy", &s.prepared);
+    click(&mut h, &row("More options", "Prepared copy", &s.prepared));
+    assert!(!has_text(&h, "Review game update"));
+}
+
+#[test]
+fn health_is_said_plainly_and_never_called_verified() {
+    let t = tempfile::tempdir().unwrap();
+    let s = shelf(t.path());
+    // A copy with a file gone, a folder gone, a copy that can't be read.
+    let index = fs::read_dir(s.prepared.join("packs"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|x| x == "pack"))
+        .unwrap();
+    fs::remove_file(index).unwrap();
+    let mut settings = s.settings.clone();
+    let gone = t.path().join("Unplugged").join("game-3333cccc");
+    settings.record_download_finished(&gone);
+    let (_, broken) = packed(t.path(), "broken");
+    fs::write(broken.join("manifest.json"), b"{ not a manifest").unwrap();
+    settings.record_download_finished(&broken);
+    let mut h = open_with(t.path(), &settings);
+    open_library(&mut h);
+    show_row(&mut h, "Prepared copy", &s.prepared);
+    assert!(has(&h, "1 missing · 0 different sizes"));
+    assert!(has(
+        &h,
+        "Some files may be damaged or were removed. Check this copy to find out."
+    ));
+    show_row(&mut h, "Downloaded copy", &gone);
+    assert!(has(&h, "Folder not found"));
+    assert!(has_text(&h, "choose Refresh Library"));
+    assert!(h
+        .get_by_label(&row("Choose install folder", "Downloaded copy", &gone))
+        .accesskit_node()
+        .is_disabled());
+    show_row(&mut h, "Downloaded copy", &broken);
+    assert!(has(&h, "Couldn't read this folder"));
+    // The unfinished download shows progress, not damage.
+    show_row(&mut h, "Unfinished download", &s.partial);
+    assert!(!has_text(&h, "missing ·"));
+    assert!(has(&h, "Resume the download to finish it.") || has(&h, "Folder found"));
+    // The installed game, its copy since replaced: found, not compared.
+    fs::write(s.downloaded.join("index.bin"), b"another copy").unwrap();
+    click(&mut h, "Refresh Library");
+    frames_until(&mut h, 30, "the refresh", |a| !a.library.refreshing());
+    h.run_steps(2);
+    show_row(&mut h, "Installed game", &s.installed);
+    assert!(has(&h, "Folder found"));
+    assert!(h.query_by_label_contains("erified").is_none());
+}
+
+#[test]
+fn forgetting_one_of_two_same_name_copies_keeps_everything_else() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("game");
+    make_game(&src);
+    let a = t.path().join("D1").join("Example");
+    let b = t.path().join("D2").join("Example");
+    pack_into(&src, &a);
+    pack_into(&src, &b);
+    let mut settings = Settings::default();
+    for store in [&a, &b] {
+        settings.record_download_finished(store);
+    }
+    let mut h = open_with(t.path(), &settings);
+    open_library(&mut h);
+    assert!(has(&h, "Downloads · 2"));
+    // Two rows named Example, told apart by their accessible names.
+    assert!(has(&h, &row("Show details", "Downloaded copy", &a)));
+    assert!(has(&h, &row("Show details", "Downloaded copy", &b)));
+    show_row(&mut h, "Downloaded copy", &a);
+    click(&mut h, &row("More options", "Downloaded copy", &a));
+    click(&mut h, &row("Forget entry", "Downloaded copy", &a));
+    assert!(has(&h, "Forget this entry?"));
+    assert!(has(
+        &h,
+        "Files stay on this PC. tenfold will no longer remember this entry."
+    ));
+    // Keep entry is the default, and Escape keeps it too.
+    assert!(h.get_by_label("Keep entry").is_focused());
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+    assert!(!has(&h, "Forget this entry?"));
+    assert_eq!(h.state().settings.downloads.len(), 2);
+    click(&mut h, &row("Forget entry", "Downloaded copy", &a));
+    click(&mut h, "Keep entry");
+    assert_eq!(h.state().settings.downloads.len(), 2);
+    click(&mut h, &row("Forget entry", "Downloaded copy", &a));
+    click(&mut h, "Forget from Library");
+    frames_until(&mut h, 30, "the refresh", |a| !a.library.refreshing());
+    h.run_steps(2);
+    let left: Vec<_> = h
+        .state()
+        .settings
+        .downloads
+        .iter()
+        .map(|d| d.dir.clone())
+        .collect();
+    assert_eq!(left, vec![b.clone()]);
+    assert!(a.join("index.bin").is_file() && b.join("index.bin").is_file());
+    assert!(has(&h, "Downloads · 1"));
+    assert!(has(&h, &row("Show details", "Downloaded copy", &b)));
+    assert!(has(&h, "Entry forgotten"));
+    let saved = Settings::load(&settings_path(t.path()));
+    assert_eq!(saved.downloads.len(), 1);
+}
+
+#[test]
+fn a_running_or_resumable_download_cannot_be_forgotten() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("Downloads").join("game-4444dddd");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("x.part"), b"x").unwrap();
+    let url = "http://127.0.0.1:9/0f1e2d3c4b5a69788796a5b4c3d2e1f0/manifest.json";
+    let settings = Settings {
+        download: Some(PendingDownload {
+            url: url.into(),
+            dir: dir.clone(),
+            paused: true,
+        }),
+        ..Settings::default()
+    };
+    let mut h = open_with(t.path(), &settings);
+    frames_until(&mut h, 30, "the link check", |a| !a.download.flow.busy());
+    open_library(&mut h);
+    show_row(&mut h, "Unfinished download", &dir);
+    click(&mut h, &row("More options", "Unfinished download", &dir));
+    assert!(h
+        .get_by_label(&row("Forget entry", "Unfinished download", &dir))
+        .accesskit_node()
+        .is_disabled());
+    assert!(has(
+        &h,
+        "This download can still be resumed. Finish it first."
+    ));
+    // The saved link is a secret: nowhere in the Library, its labels or names.
+    for part in [
+        "127.0.0.1:9",
+        "0f1e2d3c4b5a6978",
+        "manifest.json",
+        "http://",
+    ] {
+        assert!(h.query_by_label_contains(part).is_none(), "{part}");
+    }
+    // Resume goes to the Download screen, which holds the saved download.
+    click(&mut h, &row("Resume download", "Unfinished download", &dir));
+    assert_eq!(h.state().screen, Screen::Download);
+}
+
+#[test]
+fn a_late_refresh_answer_is_dropped() {
+    let t = tempfile::tempdir().unwrap();
+    let s = shelf(t.path());
+    let mut lib = tenfold_app::ui::LibraryScreen::new();
+    lib.refresh(&s.settings);
+    let empty = Settings::default();
+    lib.refresh(&empty);
+    wait(30, "the refresh", || {
+        lib.tick(&empty);
+        (!lib.refreshing()).then_some(())
+    });
+    assert!(lib.entries().is_empty());
+}
+
+#[test]
+fn home_links_an_installed_game_to_its_library_entry() {
+    let t = tempfile::tempdir().unwrap();
+    let s = shelf(t.path());
+    let mut h = open_with(t.path(), &s.settings);
+    // The last downloaded copy is the installed one.
+    assert!(matches!(h.state().opening(), Opening::Installed(_)));
+    assert!(has(&h, "Installed · Example"));
+    click(&mut h, "View in Library");
+    frames_until(&mut h, 30, "the library list", |a| !a.library.refreshing());
+    h.run_steps(2);
+    assert_eq!(h.state().screen, Screen::Library);
+    assert!(has(
+        &h,
+        &row("Open game folder", "Installed game", &s.installed)
+    ));
+}
+
+/// Open a Library entry (it may be open already from an earlier visit).
+fn show_row(h: &mut Harness<'static, App>, kind: &str, path: &Path) {
+    h.run_steps(12);
+    if has(h, &row("Show details", kind, path)) {
+        click(h, &row("Show details", kind, path));
+    }
+}
