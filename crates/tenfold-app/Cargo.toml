@@ -42,5 +42,7 @@ libc = "0.2"
 tempfile = "3"
 
 [target.'cfg(windows)'.dev-dependencies]
+# The tests ask AccessKit which UI Automation patterns a control gets (egui's version).
+accesskit_consumer = "0.39"
 egui_kittest = { version = "0.38.1", features = ["wgpu"] }
 image = { version = "0.25", default-features = false, features = ["png"] }

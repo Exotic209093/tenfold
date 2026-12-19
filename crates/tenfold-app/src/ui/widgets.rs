@@ -128,8 +128,22 @@ pub fn action(
     trailing: Option<Icon>,
     enabled: bool,
 ) -> Response {
+    action_wide(ui, look, label, leading, trailing, enabled, 0.0)
+}
+
+/// An action button at least `width` wide, its words centred, so actions in a column line
+/// up.
+pub fn action_wide(
+    ui: &mut Ui,
+    look: Look,
+    label: &str,
+    leading: Option<Icon>,
+    trailing: Option<Icon>,
+    enabled: bool,
+    width: f32,
+) -> Response {
     let p = palette(ui);
-    let (font, color, fill, stroke, min) = match look {
+    let (font, color, fill, stroke, mut min) = match look {
         Look::Primary => (
             semibold(size::BODY),
             if enabled { p.on_primary } else { p.muted },
@@ -159,9 +173,10 @@ pub fn action(
             vec2(0.0, 32.0),
         ),
     };
+    min.x = min.x.max(width);
     let mut atoms = egui::Atoms::default();
     // Centred in a button wider than its words.
-    let centre = look == Look::Primary;
+    let centre = look == Look::Primary || width > 0.0;
     if centre {
         atoms.push_right(Atom::grow());
     }
@@ -863,6 +878,27 @@ pub fn disclosure<R>(
     open: Option<bool>,
     add: impl FnOnce(&mut Ui) -> R,
 ) -> Option<R> {
+    disclosure_with(ui, id, title, false, open, add)
+}
+
+/// A section that opens and closes, open until the user closes it.
+pub fn disclosure_open<R>(
+    ui: &mut Ui,
+    id: &str,
+    title: &str,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
+    disclosure_with(ui, id, title, true, None, add)
+}
+
+fn disclosure_with<R>(
+    ui: &mut Ui,
+    id: &str,
+    title: &str,
+    default_open: bool,
+    open: Option<bool>,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
     let p = palette(ui);
     let mut h = egui::CollapsingHeader::new(
         RichText::new(title)
@@ -870,11 +906,39 @@ pub fn disclosure<R>(
             .color(p.primary),
     )
     .id_salt(id)
-    .default_open(false);
+    .default_open(default_open);
     if open.is_some() {
         h = h.open(open);
     }
-    h.show(ui, add).body_returned
+    let r = h.show(ui, add);
+    // egui marks the header expanded or collapsed for assistive technology, which then
+    // offers Expand and Collapse (Windows UI Automation offers nothing else for a
+    // disclosure), but egui itself only acts on Click. Act on the other two here.
+    if open.is_none() {
+        let id = r.header_response.id;
+        let want = ui.input(|i| {
+            if i.has_accesskit_action_request(id, egui::accesskit::Action::Expand) {
+                Some(true)
+            } else if i.has_accesskit_action_request(id, egui::accesskit::Action::Collapse) {
+                Some(false)
+            } else {
+                None
+            }
+        });
+        if let Some(want) = want {
+            let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+                ui.ctx(),
+                id,
+                default_open,
+            );
+            if state.is_open() != want {
+                state.set_open(want);
+                state.store(ui.ctx());
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+    r.body_returned
 }
 
 // ------------------------------------------------------------------------- Folders
@@ -1048,9 +1112,81 @@ pub fn folder_summary(ui: &mut Ui, label: &str, path: &str, enabled: bool) -> bo
 
 // ------------------------------------------------------------------------ Navigation
 
+/// The accessibility of a navigation entry: a link named after its screen alone (so the
+/// name stays the same while a status changes), marked as the current page when it is
+/// the screen shown.
+///
+/// Not `WidgetInfo::selected`: egui turns that into a toggled state, and AccessKit
+/// offers no Invoke action for anything toggled, so Windows UI Automation (and with
+/// it screen readers) could not follow the link.
+pub fn nav_access(r: &Response, label: &str, current: bool) {
+    r.widget_info(|| WidgetInfo::labeled(Role::Link, true, label));
+    if current {
+        r.ctx.accesskit_node_builder(r.id, |node| {
+            node.set_aria_current(egui::accesskit::AriaCurrent::Page);
+        });
+    }
+}
+
+/// An entry of the narrow window's menu, marked like the sidebar: the current screen
+/// has the inset fill, a blue bar and semibold words; hover only tints; only keyboard
+/// focus gets the violet outline. A status wraps under the name.
+pub fn menu_item(ui: &mut Ui, label: &str, selected: bool, status: Option<&str>) -> Response {
+    let p = palette(ui);
+    let w = ui.available_width();
+    let font = if selected {
+        semibold(size::NAV)
+    } else {
+        FontId::proportional(size::NAV)
+    };
+    let color = if selected { p.text } else { p.text2 };
+    let name = ui.painter().layout_no_wrap(label.to_string(), font, color);
+    let status = status.map(|s| {
+        ui.painter().layout(
+            s.to_string(),
+            FontId::proportional(size::HELPER),
+            p.primary,
+            (w - 24.0).max(40.0),
+        )
+    });
+    let text_h = name.size().y + status.as_ref().map_or(0.0, |g| 2.0 + g.size().y);
+    let h = (text_h + 12.0).max(32.0);
+    let (rect, r) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    nav_access(&r, label, selected);
+    let painter = ui.painter();
+    if selected {
+        painter.rect_filled(rect, CornerRadius::same(8), p.inset);
+        painter.rect_filled(
+            Rect::from_min_size(rect.min + vec2(0.0, 6.0), vec2(3.0, h - 12.0)),
+            CornerRadius::same(2),
+            p.primary,
+        );
+    } else if r.hovered() {
+        painter.rect_filled(rect, CornerRadius::same(8), p.inset.gamma_multiply(0.6));
+    }
+    let top = rect.top() + (h - text_h) / 2.0;
+    let name_h = name.size().y;
+    painter.galley(Pos2::new(rect.left() + 12.0, top), name, color);
+    if let Some(g) = status {
+        painter.galley(
+            Pos2::new(rect.left() + 12.0, top + name_h + 2.0),
+            g,
+            p.primary,
+        );
+    }
+    if r.has_focus() {
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(8),
+            Stroke::new(2.0, p.focus),
+            StrokeKind::Inside,
+        );
+    }
+    r
+}
+
 /// A navigation entry: icon, name and, while its work runs, a second line saying how
-/// far along it is. The accessible name is the screen's name alone, so it stays the
-/// same while the status changes.
+/// far along it is.
 pub fn nav_item(
     ui: &mut Ui,
     ic: Icon,
@@ -1061,7 +1197,7 @@ pub fn nav_item(
     let p = palette(ui);
     let h = if status.is_some() { 56.0 } else { 44.0 };
     let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
-    r.widget_info(|| WidgetInfo::selected(Role::Link, true, selected, label));
+    nav_access(&r, label, selected);
     let painter = ui.painter();
     if selected || r.hovered() {
         painter.rect_filled(rect, CornerRadius::same(8), p.inset);
