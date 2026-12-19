@@ -27,6 +27,17 @@ pub fn bytes(n: u64) -> String {
     format!("{} {}", three_digits(v), UNITS[unit])
 }
 
+/// `18.0 of 48.0 GB`, or `800 MB of 48.0 GB` when the units differ.
+pub fn bytes_of(done: u64, total: u64) -> String {
+    let (d, t) = (bytes(done), bytes(total));
+    match (d.split_once(' '), t.split_once(' ')) {
+        (Some((dn, du)), Some((_, tu))) if du == tu && du != "bytes" && du != "byte" => {
+            format!("{dn} of {t}")
+        }
+        _ => format!("{d} of {t}"),
+    }
+}
+
 /// `12.3 MB/s`; `0 bytes/s` for no data.
 pub fn rate(bytes_per_sec: f64) -> String {
     if !bytes_per_sec.is_finite() || bytes_per_sec <= 0.0 {
@@ -173,6 +184,15 @@ mod tests {
         assert_eq!(paragraphs(&windows), want);
         assert!(paragraphs("").is_empty());
         assert!(paragraphs("\r\n\r\n").is_empty());
+    }
+
+    #[test]
+    fn amounts_of_a_total() {
+        assert_eq!(bytes_of(18 << 30, 48 << 30), "18.0 of 48.0 GB");
+        assert_eq!(bytes_of(800 << 20, 48 << 30), "800 MB of 48.0 GB");
+        assert_eq!(bytes_of(0, 48 << 30), "0 bytes of 48.0 GB");
+        assert_eq!(bytes_of(5, 9), "5 bytes of 9 bytes");
+        assert_eq!(bytes_of(48 << 30, 48 << 30), "48.0 of 48.0 GB");
     }
 
     #[test]

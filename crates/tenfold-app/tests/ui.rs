@@ -20,12 +20,14 @@ use anyhow::anyhow;
 use common::{assert_installed, make_game, make_steam, wait};
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::Harness;
-use tenfold_app::download::Stage;
+use tenfold_app::download::{Prepared, Stage};
 use tenfold_app::errors::{explain, Activity};
 use tenfold_app::job::{Job, Op};
 use tenfold_app::ops::{self, PackPlan, Sharing, Verified};
+use tenfold_app::ops::{Downloaded, FolderState};
 use tenfold_app::presets::Preset;
 use tenfold_app::settings::{PendingDownload, Settings};
+use tenfold_app::space::Need;
 use tenfold_app::ui::{theme, App, Env, Screen};
 use tenfold_store::{NoProgress, Progress, Reporter};
 
@@ -361,7 +363,17 @@ fn reopening_a_paused_download_waits_for_the_user() {
     }
     assert!(matches!(h.state().download.flow.stage, Stage::Ready(_)));
     assert!(has(&h, "Download paused"));
-    assert!(has(&h, "Start download"));
+    // Reopened paused: resumed, not started; one heading, not "Ready to download" too.
+    assert!(has(&h, "Resume download"));
+    assert!(!has(&h, "Start download"));
+    assert!(!has(&h, "Ready to download"));
+    // The folder and space controls stay.
+    assert!(has(&h, "Change save download to"));
+    // Home, the menu and the sidebar call it paused.
+    assert_eq!(
+        h.state().status(Screen::Download).as_deref(),
+        Some("Paused")
+    );
     // Still saved as paused.
     let saved = Settings::load(&settings);
     assert!(saved.download.is_some_and(|d| d.paused));
@@ -597,14 +609,16 @@ fn a_pause_counts_what_arrived_since_the_start() {
     h.run_steps(2);
     let now = h.state().download.flow.prepared().unwrap().clone();
     assert_eq!(now.need.present, now.need.total);
-    assert!(has_text(
+    assert!(has(
         &h,
         &format!(
-            "{} of {} downloaded",
-            tenfold_app::format::bytes(now.need.total),
-            tenfold_app::format::bytes(now.need.total)
+            "{} downloaded",
+            tenfold_app::format::bytes_of(now.need.total, now.need.total)
         )
     ));
+    // Nothing left: the action checks the files rather than downloading.
+    assert!(has(&h, "All files are downloaded. Check them to finish."));
+    assert!(has(&h, "Check downloaded files"));
 }
 
 #[test]
@@ -1206,8 +1220,41 @@ fn home_lays_out_its_choices_at_every_width() {
                     assert!((go.left() - prep.left()).abs() < 0.5, "{at}: line up");
                 }
                 if busy {
-                    assert!(get("Under way").top() < get("I have a download link").top());
+                    assert!(get("Current tasks").top() < get("I have a download link").top());
+                    // The way back sits in the row's right-hand slot, inside the window.
+                    let view = get("View check");
+                    assert!(view.right() <= width + 0.5 && view.height() >= 39.5, "{at}");
                 }
+                // The three shortcuts: one per line, left-aligned, 36 high, 4 apart, 8
+                // under their heading, which is 20 under the choices.
+                let heading = get("Already have the files?");
+                assert!(
+                    heading.top() - prep.bottom() >= 19.5 || !wide,
+                    "{at}: 20 above"
+                );
+                let links = [
+                    get("Install a downloaded game"),
+                    get("Share a prepared game"),
+                    get("Check a downloaded or prepared copy"),
+                ];
+                assert!(
+                    (links[0].top() - heading.bottom() - 8.0).abs() < 1.0,
+                    "{at}: 8"
+                );
+                for l in &links {
+                    assert!(l.height() >= 35.5, "{at}: {l:?}");
+                    assert!(
+                        (l.left() - links[0].left()).abs() < 0.5,
+                        "{at}: left-aligned"
+                    );
+                }
+                for pair in links.windows(2) {
+                    assert!(
+                        (pair[1].top() - pair[0].bottom() - 4.0).abs() < 1.0,
+                        "{at}: 4"
+                    );
+                }
+                assert!(!has(&h, "·"), "{at}: no dot between the shortcuts");
                 h.state_mut().verify.cancel();
             }
         }
@@ -2230,4 +2277,1041 @@ fn screenshots() {
         forms_set(&out.join(dir), [800.0, 720.0], "800", th);
         forms_set(&out.join(dir), [980.0, 720.0], "980", th);
     }
+    journey_set(&out.join("journey"), egui::Theme::Light);
+    journey_set(&out.join("journey-dark"), egui::Theme::Dark);
+    two_jobs_set(&out.join("small"), egui::Theme::Light);
+    two_jobs_set(&out.join("small-dark"), egui::Theme::Dark);
+}
+
+/// The 48 GB download from start to finish, in order: each step on the Download screen
+/// (with the sidebar) and on Home.
+fn journey_set(out: &Path, th: egui::Theme) {
+    std::fs::create_dir_all(out).unwrap();
+    let t = tempfile::tempdir().unwrap();
+    let dir = PathBuf::from(DOC_DOWNLOAD);
+    let url = format!("{DOC_LINK}manifest.json");
+    let mut h = harness_with(App::new(env(t.path(), None, None)), SIZE, th);
+    h.state_mut().download.flow.link = DOC_LINK.into();
+    let p18 = copy_48(&url, &dir, 18 << 30);
+    let both = |h: &mut Harness<'static, App>, name: &str| {
+        h.state_mut().go(Screen::Download);
+        shot(h, out, name);
+        h.state_mut().go(Screen::Home);
+        shot(h, out, &format!("{name}-home"));
+        h.state_mut().go(Screen::Download);
+        h.run_steps(2);
+    };
+    h.state_mut().go(Screen::Download);
+    running_48(&mut h, &p18, report_48("fetch", 18 << 30));
+    both(&mut h, "01-downloading");
+    h.state_mut()
+        .download
+        .quiet_since(Instant::now() - Duration::from_secs(42));
+    both(&mut h, "01b-no-data-42s");
+    waiting_48(&mut h, Some(&p18), 28.6);
+    both(&mut h, "02-retrying-29s");
+    waiting_48(&mut h, Some(&p18), 299.4);
+    both(&mut h, "02b-retrying-300s");
+    paused_48(&mut h, &p18);
+    both(&mut h, "03-paused");
+    h.state_mut().download.flow.stage = Stage::Idle;
+    h.state_mut().download.flow.resume(&PendingDownload {
+        url: url.clone(),
+        dir: dir.clone(),
+        paused: true,
+    });
+    h.state_mut().download.flow.stage = Stage::Checking(quiet_job());
+    both(&mut h, "04-reopened-checking-link");
+    h.state_mut().download.flow.stage = Stage::Ready(p18.clone());
+    both(&mut h, "05-reopened-paused");
+    running_48(&mut h, &p18, report_48("check", 12 << 30));
+    both(&mut h, "06-checking-files");
+    h.state_mut().download.pin_report(None);
+    h.state_mut().download.flow.stage = Stage::Done {
+        prepared: copy_48(&url, &dir, COPY_BYTES),
+        result: Downloaded {
+            fetch: tenfold_share::FetchReport {
+                received_bytes: 30 << 30,
+                ..Default::default()
+            },
+            check: tenfold_share::CheckReport {
+                files: COPY_FILES,
+                bytes: COPY_BYTES,
+                ok: COPY_FILES,
+                ..Default::default()
+            },
+        },
+    };
+    both(&mut h, "07-complete");
+    let gone = anyhow!("GET {url}: status 404");
+    h.state_mut().download.flow.stage = Stage::Failed {
+        error: explain(&gone, Activity::Download),
+        prepared: Some(p18.clone()),
+    };
+    both(&mut h, "08-failed-link-gone");
+}
+
+/// The narrow menu and the short sidebar with two jobs at once.
+fn two_jobs_set(out: &Path, th: egui::Theme) {
+    std::fs::create_dir_all(out).unwrap();
+    for (w, tag) in [(560.0, "560x400"), (700.0, "700x400"), (820.0, "820x400")] {
+        for second in [false, true] {
+            let t = tempfile::tempdir().unwrap();
+            let mut h = harness_with(App::new(env(t.path(), None, None)), [w, 400.0], th);
+            two_jobs(&mut h, second);
+            let which = if second {
+                "checking-and-install"
+            } else {
+                "retrying-and-share"
+            };
+            if w < 800.0 {
+                h.get_by_label("Menu · Home").click();
+                h.run_steps(3);
+                shot(&mut h, out, &format!("menu-{tag}-{which}"));
+                h.key_press(egui::Key::Escape);
+            } else {
+                shot(&mut h, out, &format!("sidebar-{tag}-{which}"));
+            }
+            h.state_mut().share.update = Op::Idle;
+            h.state_mut().install.run = Op::Idle;
+            h.run_steps(2);
+        }
+    }
+}
+
+// ------------------------------------------------------------- One download's story
+
+/// The test copy of the round 3 plan: 48.0 GB in 96 equal files, at 2.00 MB/s.
+const COPY_BYTES: u64 = 48 << 30;
+const COPY_FILES: u64 = 96;
+const COPY_RATE: f64 = 2.0 * 1024.0 * 1024.0;
+
+/// The 48 GB copy, checked from `url` and saved in `dir`, with `present` bytes there.
+fn copy_48(url: &str, dir: &Path, present: u64) -> Prepared {
+    let per = COPY_BYTES / COPY_FILES;
+    let files = (0..COPY_FILES)
+        .map(|i| tenfold_share::ManifestEntry {
+            path: format!("packs/{i:05}.pack"),
+            size: per,
+            blake3: "0".repeat(64),
+        })
+        .collect();
+    let manifest = tenfold_share::Manifest {
+        format: "tenfold-manifest".into(),
+        version: 1,
+        total_files: COPY_FILES,
+        total_bytes: COPY_BYTES,
+        files,
+    };
+    let to_write = COPY_BYTES - present;
+    Prepared {
+        url: url.into(),
+        dir: dir.to_path_buf(),
+        manifest: Arc::new(manifest),
+        folder: if present > 0 {
+            FolderState::SameDownload
+        } else {
+            FolderState::Empty
+        },
+        need: Need {
+            total: COPY_BYTES,
+            present,
+            to_write,
+            required: to_write + (1 << 30),
+        },
+        free: Some(500 << 30),
+    }
+}
+
+/// A report of the 48 GB copy: `done` bytes of `phase`, with the files in proportion,
+/// at 2.00 MB/s and the time that leaves.
+fn report_48(phase: &'static str, done: u64) -> tenfold_app::ui::widgets::Report {
+    // Checking reads the disk, far faster than the 2.00 MB/s download.
+    let rate = if phase == "check" {
+        200.0 * COPY_RATE
+    } else {
+        COPY_RATE
+    };
+    let left = Duration::from_secs_f64((COPY_BYTES - done) as f64 / rate);
+    (
+        Progress {
+            phase,
+            bytes_done: done,
+            bytes_total: COPY_BYTES,
+            files_done: COPY_FILES * done / COPY_BYTES,
+            files_total: COPY_FILES,
+            current: Some("packs/00036.pack".into()),
+        },
+        Some(rate),
+        Some(left),
+    )
+}
+
+/// The copy running, with `report` shown.
+fn running_48(
+    h: &mut Harness<'static, App>,
+    p: &Prepared,
+    report: tenfold_app::ui::widgets::Report,
+) {
+    h.state_mut().download.pin_report(Some(report));
+    h.state_mut().download.flow.stage = Stage::Running {
+        job: quiet_job(),
+        prepared: p.clone(),
+        attempt: 0,
+    };
+    h.run_steps(3);
+}
+
+/// Waiting `secs` seconds to retry the copy after a dropped connection.
+fn waiting_48(h: &mut Harness<'static, App>, p: Option<&Prepared>, secs: f64) {
+    if let Stage::Running { job, .. } = &h.state().download.flow.stage {
+        job.cancel();
+    }
+    let net = anyhow!("connection reset by peer")
+        .context(tenfold_share::GaveUp("packs/00036.pack".into()));
+    h.state_mut().download.pin_report(None);
+    h.state_mut().download.flow.stage = Stage::Waiting {
+        until: Instant::now() + Duration::from_secs_f64(secs),
+        attempt: 1,
+        error: explain(&net, Activity::Download),
+        prepared: p.cloned(),
+    };
+    h.run_steps(2);
+}
+
+/// Paused with `p`'s figures (the screen measures the folder once on pausing; the
+/// fixture's 48 GB are not on disk, so its figures are put back after that).
+fn paused_48(h: &mut Harness<'static, App>, p: &Prepared) {
+    h.state_mut().download.flow.stage = Stage::Paused(p.clone());
+    h.run_steps(1);
+    h.state_mut().download.flow.stage = Stage::Paused(p.clone());
+    h.run_steps(2);
+}
+
+/// The status Home, the menu and the sidebar show for the download.
+fn dl_status(h: &Harness<'static, App>) -> Option<String> {
+    h.state().status(Screen::Download)
+}
+
+/// Home's row for the download, or None when Home has no row for it.
+fn home_row(h: &mut Harness<'static, App>) -> Option<String> {
+    let back = h.state().screen;
+    h.state_mut().go(Screen::Home);
+    h.run_steps(2);
+    let row = dl_status(h).map(|s| format!("Download · {s}"));
+    let shown = row.as_ref().filter(|r| has(h, r)).cloned();
+    if row.is_some() {
+        assert!(has(h, "Current tasks"));
+        assert!(has(h, "View download"));
+    }
+    h.state_mut().go(back);
+    h.run_steps(2);
+    shown
+}
+
+#[test]
+fn the_48_gb_download_tells_one_story() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("Downloads").join("game-48");
+    let url = "http://127.0.0.1:9/abc/manifest.json";
+    let mut h = harness(App::new(env(t.path(), None, None)));
+    h.state_mut().go(Screen::Download);
+
+    // Downloading: 18.0 of 48.0 GB, 36 of 96 files, 37 %, about 4 h 16 min left.
+    let p18 = copy_48(url, &dir, 18 << 30);
+    running_48(&mut h, &p18, report_48("fetch", 18 << 30));
+    for s in [
+        "37%",
+        "About 4 h 16 min left",
+        "18.0 of 48.0 GB",
+        "36 of 96 files",
+        "2.00 MB/s",
+    ] {
+        assert!(has(&h, s), "running: {s}");
+    }
+    assert_eq!(dl_status(&h).as_deref(), Some("37% · 4 h 16 min left"));
+    assert_eq!(
+        home_row(&mut h).as_deref(),
+        Some("Download · 37% · 4 h 16 min left")
+    );
+    // View download goes back to it without starting anything again.
+    h.state_mut().go(Screen::Home);
+    h.run_steps(2);
+    h.get_by_label("View download").click();
+    h.run_steps(2);
+    assert_eq!(h.state().screen, Screen::Download);
+    assert!(matches!(
+        h.state().download.flow.stage,
+        Stage::Running { attempt: 0, .. }
+    ));
+
+    // Nothing arrives for 42 s (the fetch waits on a read or retries by itself before
+    // the app's own retry): the panel, the navigation and Home say so, and a new amount
+    // clears it.
+    h.state_mut()
+        .download
+        .quiet_since(Instant::now() - Duration::from_secs(42));
+    h.run_steps(2);
+    assert!(h
+        .query_by_label_contains("No data received for 42 s")
+        .is_some());
+    assert!(has(&h, "Pause download"));
+    // The last speed and time left would be stale: neither is shown.
+    assert!(has(&h, "Waiting for data"));
+    assert!(!has(&h, "About 4 h 16 min left"));
+    assert!(!has(&h, "2.00 MB/s"));
+    assert!(has(&h, "18.0 of 48.0 GB"));
+    assert_eq!(dl_status(&h).as_deref(), Some("37% · waiting for data"));
+    assert_eq!(
+        home_row(&mut h).as_deref(),
+        Some("Download · 37% · waiting for data")
+    );
+    running_48(&mut h, &p18, report_48("fetch", (18 << 30) + (1 << 20)));
+    assert!(h.query_by_label_contains("No data received").is_none());
+    assert_eq!(dl_status(&h).as_deref(), Some("37% · 4 h 16 min left"));
+
+    // The connection drops: the last amount stays, no speed and no time left.
+    waiting_48(&mut h, Some(&p18), 29.0);
+    for s in [
+        "Connection interrupted",
+        "Trying again in 29 seconds",
+        "Last progress · 18.0 of 48.0 GB",
+        "Leave tenfold open. It will try again automatically.",
+        "Try now",
+        "Pause download",
+    ] {
+        assert!(has(&h, s), "waiting: {s}");
+    }
+    assert!(!has_text(&h, "left"), "no time left while stopped");
+    assert!(!has_text(&h, "/s"), "no speed while stopped");
+    assert_eq!(dl_status(&h).as_deref(), Some("Retrying in 29 s"));
+    assert_eq!(
+        home_row(&mut h).as_deref(),
+        Some("Download · Retrying in 29 s")
+    );
+    // 1 second and 300 seconds read the same way.
+    waiting_48(&mut h, Some(&p18), 0.8);
+    assert!(has(&h, "Trying again in 1 second"));
+    assert_eq!(dl_status(&h).as_deref(), Some("Retrying in 1 s"));
+    waiting_48(&mut h, Some(&p18), 299.5);
+    assert!(has(&h, "Trying again in 300 seconds"));
+    assert_eq!(dl_status(&h).as_deref(), Some("Retrying in 300 s"));
+    assert!(has(&h, "Last progress · 18.0 of 48.0 GB"));
+
+    // Paused: what the folder holds, measured, and what is left.
+    paused_48(&mut h, &p18);
+    for s in [
+        "Download paused",
+        "18.0 of 48.0 GB downloaded",
+        "30.0 GB left",
+        "Resume download",
+    ] {
+        assert!(has(&h, s), "paused: {s}");
+    }
+    assert!(!has_text(&h, "Last progress"));
+    assert_eq!(dl_status(&h).as_deref(), Some("Paused"));
+    assert_eq!(home_row(&mut h).as_deref(), Some("Download · Paused"));
+    // A recount that finds less than the last report shows what it found.
+    let p17 = copy_48(url, &dir, (35 << 30) / 2);
+    paused_48(&mut h, &p17);
+    assert!(has(&h, "17.5 of 48.0 GB downloaded"));
+    assert!(!has(&h, "18.0 of 48.0 GB downloaded"));
+
+    // Checking the files after the download: checked, not downloaded.
+    running_48(&mut h, &p18, report_48("check", 12 << 30));
+    for s in [
+        "Checking downloaded files",
+        "25%",
+        "12.0 of 48.0 GB checked",
+        "24 of 96 files",
+        "Download finished. This percentage shows how much has been checked.",
+        "Pause check",
+        "When you resume, tenfold checks the files again.",
+    ] {
+        assert!(has(&h, s), "checking: {s}");
+    }
+    assert!(!has(&h, "Pause download"));
+    assert!(!has(&h, "Download complete"), "no early success");
+    assert_eq!(dl_status(&h).as_deref(), Some("Checking · 25%"));
+    assert_eq!(
+        home_row(&mut h).as_deref(),
+        Some("Download · Checking · 25%")
+    );
+    // The check's figures are not kept as downloaded bytes for a retry.
+    waiting_48(&mut h, Some(&p18), 29.0);
+    assert!(has(&h, "Last progress · 18.0 of 48.0 GB"));
+
+    // Complete: the checked total, then the way on; Home keeps the row until then.
+    h.state_mut().download.flow.stage = Stage::Done {
+        prepared: copy_48(url, &dir, COPY_BYTES),
+        result: Downloaded {
+            fetch: tenfold_share::FetchReport {
+                received_bytes: 30 << 30,
+                ..Default::default()
+            },
+            check: tenfold_share::CheckReport {
+                files: COPY_FILES,
+                bytes: COPY_BYTES,
+                ok: COPY_FILES,
+                ..Default::default()
+            },
+        },
+    };
+    h.run_steps(2);
+    for s in [
+        "Download complete",
+        "48.0 GB downloaded.",
+        "All downloaded files passed the check.",
+        "Choose install folder",
+    ] {
+        assert!(has(&h, s), "done: {s}");
+    }
+    assert!(!has(&h, "You can now choose where to install the game."));
+    assert_eq!(dl_status(&h).as_deref(), Some("Ready to install"));
+    assert_eq!(
+        home_row(&mut h).as_deref(),
+        Some("Download · Ready to install")
+    );
+    click(&mut h, "Download details");
+    assert!(has(&h, "Received on the last attempt"));
+    h.get_by_label("Choose install folder").click_accesskit();
+    h.run_steps(2);
+    assert_eq!(h.state().screen, Screen::Install);
+    assert_eq!(dl_status(&h), None, "handed to Install");
+    assert_eq!(home_row(&mut h), None);
+    assert!(!has(&h, "Current tasks"));
+
+    // A failure stays on Home, and points at the button that is there.
+    let gone = anyhow!("GET {url}: status 404");
+    h.state_mut().go(Screen::Download);
+    h.state_mut().download.flow.stage = Stage::Failed {
+        error: explain(&gone, Activity::Download),
+        prepared: Some(p18.clone()),
+    };
+    h.run_steps(2);
+    assert!(has(
+        &h,
+        "Ask your friend for a new link. Choose Use another link and keep the same download folder."
+    ));
+    assert!(has(&h, "Use another link"));
+    assert!(!has_text(&h, "Paste it here"));
+    assert_eq!(dl_status(&h).as_deref(), Some("Needs attention"));
+    assert_eq!(
+        home_row(&mut h).as_deref(),
+        Some("Download · Needs attention")
+    );
+    // On the link form, where there is a field, the paste instruction stays.
+    h.state_mut().download.flow.stage = Stage::Failed {
+        error: explain(&gone, Activity::CheckLink),
+        prepared: None,
+    };
+    h.run_steps(2);
+    assert!(has_text(&h, "Paste it here"));
+}
+
+#[test]
+fn the_last_progress_belongs_to_its_copy_and_folder() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("Downloads").join("game-48");
+    let url = "http://127.0.0.1:9/abc/manifest.json";
+    let mut h = harness(App::new(env(t.path(), None, None)));
+    h.state_mut().go(Screen::Download);
+    let p18 = copy_48(url, &dir, 18 << 30);
+
+    // No report yet (the attempt never reported): no amount, never a zero.
+    waiting_48(&mut h, Some(&p18), 29.0);
+    assert!(has(&h, "Connection interrupted"));
+    assert!(!has_text(&h, "Last progress"));
+
+    // A replacement link for the same copy and folder keeps it.
+    running_48(&mut h, &p18, report_48("fetch", 18 << 30));
+    let new_link = copy_48("http://127.0.0.1:9/new/manifest.json", &dir, 18 << 30);
+    waiting_48(&mut h, Some(&new_link), 29.0);
+    assert!(has(&h, "Last progress · 18.0 of 48.0 GB"));
+
+    // Another folder drops it.
+    running_48(&mut h, &p18, report_48("fetch", 18 << 30));
+    let moved = copy_48(url, &t.path().join("elsewhere"), 0);
+    waiting_48(&mut h, Some(&moved), 29.0);
+    assert!(!has_text(&h, "Last progress"));
+
+    // A new attempt that recounts from the folder reports less at first: shown as is,
+    // not held at the earlier, larger amount.
+    running_48(&mut h, &p18, report_48("fetch", 18 << 30));
+    running_48(&mut h, &p18, report_48("fetch", 6 << 30));
+    waiting_48(&mut h, Some(&p18), 29.0);
+    assert!(has(&h, "Last progress · 6.00 of 48.0 GB"));
+
+    // Waiting to check the link (no copy yet): the link is checked again, and the way
+    // out cancels the check.
+    waiting_48(&mut h, None, 29.0);
+    assert!(has(&h, "The link will be checked again automatically."));
+    assert!(has(&h, "Cancel check"));
+    assert!(!has(&h, "Pause download"));
+    assert!(!has_text(&h, "Last progress"));
+}
+
+#[test]
+fn a_reopened_download_reads_as_paused_or_carries_on() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("Downloads").join("game-48");
+    // Nothing listens on this port: the link check fails as a network error.
+    let url = "http://127.0.0.1:9/abc/manifest.json";
+    let mut h = harness(App::new(env(t.path(), None, None)));
+    h.state_mut().go(Screen::Download);
+
+    // Reopened paused: the saved link is checked, and the screen says why.
+    h.state_mut().download.flow.resume(&PendingDownload {
+        url: url.into(),
+        dir: dir.clone(),
+        paused: true,
+    });
+    h.state_mut().download.flow.stage = Stage::Checking(quiet_job());
+    h.run_steps(2);
+    assert!(has(&h, "Checking the link for your saved download."));
+    assert!(!has(&h, "Paste the link your friend sent you."));
+    assert!(has(&h, "Checking your saved download…"));
+    assert!(has(&h, "It stays paused until you resume it."));
+    assert_eq!(dl_status(&h).as_deref(), Some("Checking link…"));
+    assert_eq!(
+        h.state().busy(),
+        vec!["The link check will stop. Your download will stay paused."]
+    );
+    // Checked: paused, with the measured figures and the folder and space controls.
+    h.state_mut().download.flow.stage = Stage::Ready(copy_48(url, &dir, 18 << 30));
+    h.run_steps(2);
+    for s in [
+        "Download paused",
+        "18.0 of 48.0 GB downloaded",
+        "30.0 GB left",
+        "Resume download",
+        "Change save download to",
+    ] {
+        assert!(has(&h, s), "reopened paused: {s}");
+    }
+    assert!(!has(&h, "Ready to download"));
+    assert!(!has(&h, "Start download"));
+    assert!(!has(&h, "Continue download"));
+    assert_eq!(dl_status(&h).as_deref(), Some("Paused"));
+    assert_eq!(home_row(&mut h).as_deref(), Some("Download · Paused"));
+    assert!(h.state().busy().is_empty());
+
+    // Reopened to carry on, offline: it waits to check the link, with no amount.
+    h.state_mut().download.flow.stage = Stage::Idle;
+    h.state_mut().download.flow.resume(&PendingDownload {
+        url: url.into(),
+        dir: dir.clone(),
+        paused: false,
+    });
+    frames_until(&mut h, 30, "the failed link check", |a| {
+        matches!(a.download.flow.stage, Stage::Waiting { prepared: None, .. })
+    });
+    h.run_steps(2);
+    assert!(has(&h, "Connection interrupted"));
+    assert!(has(&h, "The link will be checked again automatically."));
+    assert!(has(&h, "Cancel check"));
+    assert!(!has_text(&h, "Last progress"));
+    assert!(dl_status(&h).is_some_and(|s| s.starts_with("Retrying in ")));
+    assert_eq!(
+        h.state().busy(),
+        vec!["Your download will pause and continue when you reopen tenfold."]
+    );
+    // Carrying on but blocked (no room on the drive): it needs attention.
+    let mut blocked = copy_48(url, &dir, 18 << 30);
+    blocked.free = Some(1 << 30);
+    h.state_mut().download.flow.stage = Stage::Ready(blocked);
+    h.run_steps(2);
+    assert!(has(&h, "Not enough space to download"));
+    assert_eq!(dl_status(&h).as_deref(), Some("Needs attention"));
+    assert_eq!(
+        home_row(&mut h).as_deref(),
+        Some("Download · Needs attention")
+    );
+
+    // A first link check, closed: it will not continue by itself.
+    h.state_mut().download.flow.stage = Stage::Idle;
+    h.state_mut().download.flow.link = url.into();
+    h.state_mut().download.flow.check().unwrap();
+    h.run_steps(1);
+    if matches!(h.state().download.flow.stage, Stage::Checking(_)) {
+        assert_eq!(
+            h.state().busy(),
+            vec!["The link check will stop. Check the link again next time."]
+        );
+    }
+}
+
+// ------------------------------------------------------ Steam's claim: exact path only
+
+#[test]
+fn steams_claim_needs_the_exact_folder() {
+    let t = tempfile::tempdir().unwrap();
+    let shared = shared_game(t.path());
+    drop(shared.sharing);
+    let steam = make_steam(t.path());
+    let mut h = harness(App::new(env(t.path(), Some(steam.root.clone()), None)));
+    h.state_mut().go(Screen::Install);
+    h.state_mut().install.set_store(&shared.store);
+    frames_until(&mut h, 60, "the inspection", |a| !a.install.working());
+    h.run_steps(2);
+    assert!(has(&h, "Steam found a matching game"));
+    let exact = steam.game_dir.clone();
+    // Only the case changed: no claim (a conservative miss), and the spelling is kept.
+    let case = exact.with_file_name("example game");
+    h.state_mut().install.set_dest(&case);
+    h.run_steps(3);
+    assert!(!has(&h, "Steam found a matching game"), "case-only edit");
+    assert_eq!(h.state().install.dest, case.display().to_string());
+    // Back to the exact folder: the claim returns.
+    h.state_mut().install.set_dest(&exact);
+    h.run_steps(3);
+    assert!(has(&h, "Steam found a matching game"), "exact return");
+    // A different folder beside it: no claim.
+    let sibling = exact.with_file_name("Other");
+    h.state_mut().install.set_dest(&sibling);
+    h.run_steps(3);
+    assert!(!has(&h, "Steam found a matching game"), "sibling");
+}
+
+// --------------------------------------------------- The open compression comparison
+
+#[test]
+fn the_open_comparison_wraps_inside_the_card() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("game");
+    make_game(&src);
+    // An Unreal package, so the texture option and its explanation show too.
+    std::fs::write(
+        src.join("ExampleGame/Content/Map.umap"),
+        b"not really a map",
+    )
+    .unwrap();
+    // The window widths, and the right edge of the card's inside at each: 560 (12
+    // padding, 16 in the card) and just wider than the sidebar's breakpoint (beside the
+    // 192-point sidebar: 20 padding, 24 in the card).
+    for (w, inner_right) in [(560.0, 560.0 - 12.0 - 16.0), (820.0, 820.0 - 20.0 - 24.0)] {
+        for th in [egui::Theme::Light, egui::Theme::Dark] {
+            let mut h = harness_with(App::new(env(t.path(), None, None)), [w, 400.0], th);
+            h.state_mut().go(Screen::Pack);
+            h.state_mut().pack.src = src.display().to_string();
+            h.state_mut().pack.store = t.path().join("copy").display().to_string();
+            frames_until(&mut h, 60, "the scan", |a| !a.pack.working());
+            h.run_steps(2);
+            click(&mut h, "Compression · Balanced (recommended)");
+            assert!(h.state().pack.unreal, "{w}: the Unreal option is on");
+            let line = h.get_by_label("Fast").rect().height();
+            let texts = [
+                Preset::Fast.cost(),
+                Preset::Balanced.cost(),
+                Preset::Smallest.cost(),
+                "This game uses Unreal Engine. The optimisation makes the copy smaller.",
+            ];
+            for text in texts {
+                // Scrolled to, as a person would: inside the window and inside the card.
+                h.get_by_label(text).scroll_to_me();
+                h.run_steps(4);
+                let r = h.get_by_label(text).rect();
+                assert!(
+                    r.right() <= inner_right + 0.5,
+                    "{w} {th:?}: {text:?} runs to {} (card inside ends at {inner_right})",
+                    r.right()
+                );
+                assert!(
+                    r.top() >= 0.0 && r.bottom() <= 400.0,
+                    "{w}: {text:?} in view"
+                );
+            }
+            // The sentences that ran past the card now wrap onto a second line.
+            if w < 600.0 {
+                for text in [Preset::Balanced.cost(), Preset::Smallest.cost()] {
+                    assert!(
+                        h.get_by_label(text).rect().height() > line,
+                        "{text:?} wraps"
+                    );
+                }
+            }
+            assert!(Preset::Balanced.cost().ends_with("as quickly."));
+            assert!(Preset::Smallest.cost().ends_with("to install."));
+            // In line with the choices' words, 26 points in.
+            let fast = h.get_by_label("Fast").rect();
+            let cost = h.get_by_label(Preset::Fast.cost()).rect();
+            assert!(cost.left() > fast.left(), "{w}: indented");
+            tab_into_view(&mut h, "Prepare game", 400.0);
+        }
+    }
+}
+
+// ------------------------------------------------------------------ Home and the menu
+
+/// Download waiting 300 s to retry beside Share updating its file list, then a download
+/// being checked beside an installation.
+fn two_jobs(h: &mut Harness<'static, App>, second: bool) {
+    let t = std::env::temp_dir();
+    let p = copy_48(
+        "http://127.0.0.1:9/abc/manifest.json",
+        &t.join("tf-none"),
+        18 << 30,
+    );
+    if second {
+        running_48(h, &p, report_48("check", 12 << 30));
+        h.state_mut().share.update = Op::Idle;
+        h.state_mut().install.run = Op::Running(fake_job("restore", 1 << 30, 10));
+    } else {
+        waiting_48(h, Some(&p), 299.5);
+        h.state_mut().share.update = Op::Running(quiet_job());
+    }
+    h.run_steps(3);
+}
+
+#[test]
+fn the_menu_holds_two_jobs_beside_its_button() {
+    for (w, h_) in [(560.0, 400.0), (700.0, 400.0)] {
+        for second in [false, true] {
+            let t = tempfile::tempdir().unwrap();
+            let mut h = harness_with(
+                App::new(env(t.path(), None, None)),
+                [w, h_],
+                egui::Theme::Light,
+            );
+            two_jobs(&mut h, second);
+            let trigger = h.get_by_label("Menu · Home").rect();
+            h.get_by_label("Menu · Home").click();
+            h.run_steps(3);
+            let (download, other, other_status) = if second {
+                ("Download", "Install", "Installing")
+            } else {
+                ("Download", "Share", "Updating file list…")
+            };
+            let row = h.get_by_role_and_label(egui::Role::Link, download).rect();
+            // 280 wide, right edge under the button's, inside the window.
+            assert!((row.width() - 280.0).abs() < 1.0, "{w}: row {row:?}");
+            assert!(
+                row.right() <= trigger.right() + 0.5,
+                "{w}: right of the button"
+            );
+            assert!(
+                row.right() >= trigger.right() - 16.0,
+                "{w}: anchored to the button"
+            );
+            assert!(row.left() >= 0.0 && row.right() <= w, "{w}: in the window");
+            // The full status is the row's description, and shown under its name.
+            let want = if second {
+                "Checking · 25%"
+            } else {
+                "Retrying in 300 s"
+            };
+            let node = h.get_by_role_and_label(egui::Role::Link, download);
+            assert_eq!(node.accesskit_node().description().as_deref(), Some(want));
+            assert!(has_text(&h, want), "{w}: {want}");
+            let o = h.get_by_role_and_label(egui::Role::Link, other);
+            assert!(
+                o.accesskit_node()
+                    .description()
+                    .is_some_and(|d| d.starts_with(other_status)),
+                "{w}: {other}"
+            );
+            // Escape closes it.
+            h.key_press(egui::Key::Escape);
+            h.run_steps(3);
+            assert!(
+                h.query_by_role_and_label(egui::Role::Link, "Check files")
+                    .is_none(),
+                "{w}: Escape closes the menu"
+            );
+            h.state_mut().share.update = Op::Idle;
+            h.state_mut().install.run = Op::Idle;
+        }
+    }
+}
+
+#[test]
+fn a_long_status_wraps_onto_a_second_line_in_the_menu() {
+    let long = "Checking downloaded files · 25% · about 4 h 16 min left before installing";
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(320.0, 200.0))
+        .build_ui(move |ui| {
+            ui.set_width(280.0);
+            tenfold_app::ui::widgets::menu_item(ui, "Download", false, Some(long));
+            tenfold_app::ui::widgets::menu_item(ui, "Install", false, Some("Installing · 10%"));
+        });
+    harness.run();
+    let two = harness.get_by_label("Download").rect();
+    let one = harness.get_by_label("Install").rect();
+    assert!(two.height() > one.height() + 10.0, "{two:?} vs {one:?}");
+    assert!(two.width() <= 280.5);
+    assert!(two.bottom() <= one.top() + 0.5, "no overlap");
+}
+
+#[test]
+fn the_narrow_menu_and_the_short_sidebar_work_from_the_keyboard() {
+    // The menu: each route once, Tab down to About and Shift+Tab back.
+    for w in [560.0, 700.0] {
+        let t = tempfile::tempdir().unwrap();
+        let mut h = harness_with(
+            App::new(env(t.path(), None, None)),
+            [w, 400.0],
+            egui::Theme::Light,
+        );
+        two_jobs(&mut h, false);
+        for s in [
+            Screen::Library,
+            Screen::Download,
+            Screen::Install,
+            Screen::Pack,
+            Screen::Share,
+            Screen::Verify,
+            Screen::Settings,
+            Screen::Home,
+        ] {
+            h.query_by_label_contains("Menu · ")
+                .expect("the menu button")
+                .click();
+            h.run_steps(3);
+            // Eight entries and About: at 400 high the menu scrolls to the lower ones.
+            h.get_by_role_and_label(egui::Role::Link, s.label())
+                .scroll_to_me();
+            h.run_steps(3);
+            h.get_by_role_and_label(egui::Role::Link, s.label()).click();
+            h.run_steps(3);
+            assert_eq!(h.state().screen, s, "{w}: {}", s.label());
+            assert!(h
+                .query_by_role_and_label(egui::Role::Link, "Install")
+                .is_none());
+        }
+        h.get_by_label("Menu · Home").click();
+        h.run_steps(3);
+        let mut reached = false;
+        for _ in 0..20 {
+            h.key_press(egui::Key::Tab);
+            h.run_steps(2);
+            if h.get_by_role_and_label(egui::Role::Button, "About tenfold")
+                .is_focused()
+            {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "{w}: Tab reaches About in the menu");
+        let about = h
+            .get_by_role_and_label(egui::Role::Button, "About tenfold")
+            .rect();
+        assert!(about.bottom() <= 400.0, "{w}: About in view {about:?}");
+        h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Tab);
+        h.run_steps(2);
+        assert!(
+            h.get_by_role_and_label(egui::Role::Link, "Settings")
+                .is_focused(),
+            "{w}: Shift+Tab goes back to the last entry, Settings"
+        );
+        h.key_press(egui::Key::Escape);
+        h.run_steps(3);
+        assert!(h
+            .query_by_role_and_label(egui::Role::Link, "Settings")
+            .is_none());
+    }
+
+    // The sidebar at 820 by 400: it scrolls, About included, and every route works.
+    let t = tempfile::tempdir().unwrap();
+    let mut h = harness_with(
+        App::new(env(t.path(), None, None)),
+        [820.0, 400.0],
+        egui::Theme::Light,
+    );
+    two_jobs(&mut h, false);
+    for s in [
+        Screen::Library,
+        Screen::Download,
+        Screen::Install,
+        Screen::Pack,
+        Screen::Share,
+        Screen::Verify,
+        Screen::Settings,
+        Screen::Home,
+    ] {
+        let link = h.get_by_role_and_label(egui::Role::Link, s.label());
+        link.scroll_to_me();
+        h.run_steps(3);
+        h.get_by_role_and_label(egui::Role::Link, s.label()).click();
+        h.run_steps(2);
+        assert_eq!(h.state().screen, s);
+    }
+    let mut reached = false;
+    for _ in 0..30 {
+        h.key_press(egui::Key::Tab);
+        h.run_steps(2);
+        if h.get_by_label("About tenfold").is_focused() {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "Tab reaches About in the sidebar");
+    h.run_steps(3);
+    let about = h.get_by_label("About tenfold").rect();
+    assert!(
+        about.top() >= 0.0 && about.bottom() <= 400.0,
+        "About in view {about:?}"
+    );
+    // The sidebar's statuses: the full one for assistive technology.
+    // (The countdown is live: compare with the status of the same frame, not a fixed
+    // number of seconds that a slow run would have ticked past.)
+    let node = h.get_by_role_and_label(egui::Role::Link, "Download");
+    let status = h.state().status(Screen::Download);
+    assert!(status
+        .as_deref()
+        .is_some_and(|s| s.starts_with("Retrying in ") && s.ends_with(" s")));
+    assert_eq!(node.accesskit_node().description(), status);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(has(&h, "Licences"), "Enter opens About");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(!has(&h, "Licences"), "Escape closes About");
+}
+
+#[test]
+fn the_sidebar_shortens_a_status_that_does_not_fit() {
+    use tenfold_app::ui::widgets::compact_status;
+    let fits = |room: usize| move |s: &str| s.chars().count() <= room;
+    let s = "37% · 4 h 16 min left";
+    assert_eq!(compact_status(s, fits(30)), s);
+    assert_eq!(compact_status(s, fits(18)), "37% · 4 h 16 min");
+    assert_eq!(compact_status(s, fits(8)), "37%");
+    assert_eq!(compact_status(s, fits(1)), "37%");
+    assert_eq!(
+        compact_status("Retrying in 300 s", fits(30)),
+        "Retrying in 300 s"
+    );
+    assert_eq!(compact_status("Checking · 25%", fits(9)), "Checking");
+}
+
+/// Tab from the top of the window to the button `label`; it must end inside the window.
+fn tab_to_in_view(h: &mut Harness<'static, App>, label: &str, height: f32) {
+    for _ in 0..40 {
+        h.key_press(egui::Key::Tab);
+        h.run_steps(2);
+        if h.get_by_label(label).is_focused() {
+            h.run_steps(3);
+            let r = h.get_by_label(label).rect();
+            assert!(
+                r.top() >= 0.0 && r.bottom() <= height,
+                "{label} in view {r:?}"
+            );
+            return;
+        }
+    }
+    panic!("Tab never reached {label}");
+}
+
+#[test]
+fn the_save_warning_leaves_the_download_actions_in_reach() {
+    let t = tempfile::tempdir().unwrap();
+    // The settings folder's name is taken by a file: every save fails.
+    let blocker = t.path().join("blocked");
+    std::fs::write(&blocker, b"not a folder").unwrap();
+    let mut e = env(t.path(), None, None);
+    e.settings_path = Some(blocker.join("app.json"));
+    let mut h = harness_with(App::new(e), [560.0, 400.0], egui::Theme::Light);
+    h.run_steps(2);
+    h.state_mut().pack.preset = Preset::Fast;
+    h.run_steps(2);
+    assert!(has(&h, "Retry saving"), "the save warning is up");
+    assert!(!h.state().remembers());
+
+    // Downloading at 560 by 400 under the warning: Pause is reached by Tab and in view,
+    // and nothing promises to carry on after closing.
+    let dir = t.path().join("Downloads").join("game-48");
+    let p18 = copy_48("http://127.0.0.1:9/abc/manifest.json", &dir, 18 << 30);
+    h.state_mut().go(Screen::Download);
+    running_48(&mut h, &p18, report_48("fetch", 18 << 30));
+    assert!(has(&h, "Retry saving"));
+    tab_to_in_view(&mut h, "Pause download", 400.0);
+    assert!(has(
+        &h,
+        "Keep tenfold open until the download finishes. It can't remember your place."
+    ));
+    assert!(!has(
+        &h,
+        "You can close tenfold and continue when you reopen it."
+    ));
+    assert!(h.state().busy().contains(
+        &"Your download will stop. tenfold can't remember it, so paste the link again next time."
+    ));
+
+    // Paused: Resume is reached the same way.
+    paused_48(&mut h, &p18);
+    h.state_mut().go(Screen::Home);
+    h.run_steps(2);
+    h.state_mut().go(Screen::Download);
+    h.run_steps(2);
+    tab_to_in_view(&mut h, "Resume download", 400.0);
+}
+
+#[test]
+fn the_speed_limit_sits_in_each_transfer_state_and_not_in_the_check() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("Downloads").join("game-48");
+    let p18 = copy_48("http://127.0.0.1:9/abc/manifest.json", &dir, 18 << 30);
+    let mut h = harness(App::new(env(t.path(), None, None)));
+    h.state_mut().go(Screen::Download);
+    // Downloading: below Pause, above the closing sentence.
+    running_48(&mut h, &p18, report_48("fetch", 18 << 30));
+    let limit = h.get_by_label("Download speed limit").rect();
+    assert!(limit.top() > h.get_by_label("Pause download").rect().bottom());
+    assert!(
+        limit.bottom()
+            < h.get_by_label("You can close tenfold and continue when you reopen it.")
+                .rect()
+                .top()
+    );
+    // Nothing arrives: the limit stays, under the note.
+    h.state_mut()
+        .download
+        .quiet_since(Instant::now() - Duration::from_secs(42));
+    h.run_steps(2);
+    assert!(has(&h, "Download speed limit"));
+    // Retrying: inside the panel, under Try now and Pause download.
+    waiting_48(&mut h, Some(&p18), 29.0);
+    let limit = h.get_by_label("Download speed limit").rect();
+    assert!(limit.top() > h.get_by_label("Try now").rect().bottom());
+    // Paused: under Resume download.
+    paused_48(&mut h, &p18);
+    let limit = h.get_by_label("Download speed limit").rect();
+    assert!(limit.top() > h.get_by_label("Resume download").rect().bottom());
+    // Checking the downloaded files: nothing is transferred, so no limit.
+    running_48(&mut h, &p18, report_48("check", 12 << 30));
+    assert!(has(&h, "Pause check"));
+    assert!(!has(&h, "Download speed limit"));
+}
+
+#[test]
+fn the_taskbar_waits_at_the_last_progress_the_panel_shows() {
+    use tenfold_app::taskbar::TaskbarState;
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("Downloads").join("game-48");
+    // 6.00 GB were on disk when this attempt started; it reached 18.0 GB.
+    let p6 = copy_48("http://127.0.0.1:9/abc/manifest.json", &dir, 6 << 30);
+    let mut h = harness(App::new(env(t.path(), None, None)));
+    h.state_mut().go(Screen::Download);
+    running_48(&mut h, &p6, report_48("fetch", 18 << 30));
+    assert_eq!(
+        h.state().taskbar_state(),
+        TaskbarState::Normal(18 << 30, COPY_BYTES)
+    );
+    waiting_48(&mut h, Some(&p6), 29.0);
+    assert!(has(&h, "Last progress · 18.0 of 48.0 GB"));
+    assert_eq!(
+        h.state().taskbar_state(),
+        TaskbarState::Paused(18 << 30, COPY_BYTES)
+    );
+    // Without a last amount for this copy (another folder), the copy's own figures.
+    let moved = copy_48(
+        "http://127.0.0.1:9/abc/manifest.json",
+        &t.path().join("Elsewhere"),
+        6 << 30,
+    );
+    waiting_48(&mut h, Some(&moved), 29.0);
+    assert_eq!(
+        h.state().taskbar_state(),
+        TaskbarState::Paused(6 << 30, COPY_BYTES)
+    );
 }

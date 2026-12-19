@@ -141,6 +141,8 @@ const GROUPS: [(Option<&str>, &[Screen]); 4] = [
 
 /// Below this width the sidebar becomes a menu at the top.
 const NARROW: f32 = 800.0;
+/// The inside width of that menu.
+const MENU_WIDTH: f32 = 280.0;
 
 /// The whole app.
 pub struct App {
@@ -254,9 +256,9 @@ impl App {
     /// What closing now would interrupt: one sentence per operation (empty if nothing).
     pub fn busy(&self) -> Vec<&'static str> {
         let mut why = Vec::new();
-        if self.download.active() {
+        if let Some(note) = self.download.close_note() {
             why.push(if self.remembers() {
-                "Your download will pause and continue when you reopen tenfold."
+                note
             } else {
                 "Your download will stop. tenfold can't remember it, so paste the link again next time."
             });
@@ -328,6 +330,7 @@ impl App {
                 )
                 .show(ui, |ui| self.top_nav(ui));
         }
+        let tall = ui.available_height() >= 800.0;
         let pad = if width >= 960.0 {
             32.0
         } else if width >= 600.0 {
@@ -351,7 +354,13 @@ impl App {
                     let avail = ui.available_width();
                     let col = (avail - 2.0 * pad).clamp(0.0, 760.0);
                     let left = ((avail - col) / 2.0).max(0.0);
-                    ui.add_space(pad.min(28.0));
+                    // A large window gives Home more room above.
+                    let top = if self.screen == Screen::Home && width >= 1200.0 && tall {
+                        48.0
+                    } else {
+                        pad.min(28.0)
+                    };
+                    ui.add_space(top);
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
                         ui.add_space(left);
@@ -492,30 +501,50 @@ impl App {
 
     fn nav(&mut self, ui: &mut Ui) {
         let p = palette(ui);
-        ui.add_space(4.0);
-        Self::wordmark(ui);
-        ui.add_space(20.0);
-        ui.spacing_mut().item_spacing.y = 2.0;
-        for (title, screens) in GROUPS {
-            if let Some(t) = title {
-                ui.add_space(14.0);
-                ui.label(RichText::new(t).font(semibold(size::HELPER)).color(p.muted));
+        // A short window scrolls the sidebar (About included) instead of overlapping it.
+        let full = ui.available_height();
+        egui::ScrollArea::vertical()
+            .id_salt("nav-scroll")
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                let top = ui.cursor().top();
                 ui.add_space(4.0);
-            }
-            for &s in screens {
-                let status = self.status(s);
-                if widgets::nav_item(ui, s.icon(), s.label(), self.screen == s, status.as_deref())
-                    .clicked()
-                {
-                    self.go(s);
+                Self::wordmark(ui);
+                ui.add_space(20.0);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for (title, screens) in GROUPS {
+                    if let Some(t) = title {
+                        ui.add_space(14.0);
+                        ui.label(RichText::new(t).font(semibold(size::HELPER)).color(p.muted));
+                        ui.add_space(4.0);
+                    }
+                    for &s in screens {
+                        let status = self.status(s);
+                        if widgets::nav_item(
+                            ui,
+                            s.icon(),
+                            s.label(),
+                            self.screen == s,
+                            status.as_deref(),
+                        )
+                        .clicked()
+                        {
+                            self.go(s);
+                        }
+                    }
                 }
-            }
-        }
-        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            if widgets::text_button(ui, "About tenfold") {
-                self.about = true;
-            }
-        });
+                // About at the bottom when there is room, else right after the list.
+                const ABOUT_H: f32 = 32.0;
+                let room = full - (ui.cursor().top() - top) - ABOUT_H - 4.0;
+                ui.add_space(room.max(16.0));
+                let about = widgets::action(ui, Look::Text, "About tenfold", None, None, true);
+                if about.gained_focus() {
+                    about.scroll_to_me(None);
+                }
+                if about.clicked() {
+                    self.about = true;
+                }
+            });
     }
 
     /// The navigation when the window is narrow: the wordmark and a menu of screens
@@ -528,8 +557,14 @@ impl App {
                 if let Some(s) = self.status(self.screen) {
                     text.push_str(&format!(" · {s}"));
                 }
-                ui.menu_button(RichText::new(text).size(size::NAV), |ui| {
-                    ui.set_min_width(220.0);
+                let button = ui.add(egui::Button::new(RichText::new(text).size(size::NAV)));
+                // 280 wide, its right edge under the button's, kept inside the window.
+                let popup = egui::Popup::menu(&button)
+                    .align(egui::RectAlign::BOTTOM_END)
+                    .align_alternatives(&[egui::RectAlign::BOTTOM_START])
+                    .gap(4.0);
+                popup.show(|ui| {
+                    ui.set_width(MENU_WIDTH);
                     let max_h = (ui.ctx().content_rect().height() - 96.0).max(160.0);
                     egui::ScrollArea::vertical()
                         .max_height(max_h)
@@ -578,9 +613,9 @@ impl App {
         );
         ui.add_space(16.0);
 
-        // Work under way elsewhere, with a way back to it.
+        // Work under way, paused or needing a look elsewhere, with a way back to it.
         let rows: Vec<(Screen, String, &str)> = [
-            (Screen::Download, "Download in progress", "View download"),
+            (Screen::Download, "Download", "View download"),
             (Screen::Install, "", "View installation"),
             (Screen::Pack, "", "View preparation"),
             (Screen::Share, "Sharing", "View link"),
@@ -599,18 +634,11 @@ impl App {
         .collect();
         if !rows.is_empty() {
             widgets::card(ui, |ui| {
-                widgets::field_label(ui, "Under way");
+                widgets::field_label(ui, "Current tasks");
                 for (s, text, view) in rows {
-                    ui.horizontal(|ui| {
-                        ui.set_min_height(40.0);
-                        widgets::icon(ui, s.icon(), 20.0, p.primary);
-                        ui.label(RichText::new(text).color(p.text));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if widgets::secondary(ui, view, true) {
-                                self.go(s);
-                            }
-                        });
-                    });
+                    if activity_row(ui, s.icon(), &text, view) {
+                        self.go(s);
+                    }
                 }
             });
             ui.add_space(16.0);
@@ -662,24 +690,26 @@ impl App {
                 self.go(Screen::Pack);
             }
         });
-        ui.add_space(widgets::GAP);
+        ui.add_space(20.0 - ui.spacing().item_spacing.y);
         ui.label(
             RichText::new("Already have the files?")
                 .font(semibold(size::BODY))
                 .color(p.text2),
         );
-        ui.horizontal_wrapped(|ui| {
-            if widgets::text_button(ui, "Install a downloaded game") {
-                self.go(Screen::Install);
-            }
-            ui.label(RichText::new("·").color(p.muted));
-            if widgets::text_button(ui, "Share a prepared game") {
-                self.go(Screen::Share);
+        ui.add_space(8.0 - ui.spacing().item_spacing.y);
+        // One per line, left-aligned, 4 apart.
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            for (label, to) in [
+                ("Install a downloaded game", Screen::Install),
+                ("Share a prepared game", Screen::Share),
+                ("Check a downloaded or prepared copy", Screen::Verify),
+            ] {
+                if widgets::shortcut(ui, label) {
+                    self.go(to);
+                }
             }
         });
-        if widgets::text_button(ui, "Check a downloaded or prepared copy") {
-            self.go(Screen::Verify);
-        }
     }
 
     fn download_ui(&mut self, ui: &mut Ui) {
@@ -1010,4 +1040,41 @@ fn choice(
         })
         .inner
     }
+}
+
+/// The width kept on the right of a Home activity row for its button.
+const ACTIVITY_ACTION: f32 = 156.0;
+
+/// A row of Home's current tasks: icon, what it is doing (wrapping), and the way to
+/// it in a 156-point slot on the right, 12 apart, at least 44 high. Returns true when
+/// the button was clicked.
+fn activity_row(ui: &mut Ui, icon: Icon, text: &str, view: &str) -> bool {
+    let p = palette(ui);
+    let w = ui.available_width();
+    ui.allocate_ui_with_layout(vec2(w, 44.0), Layout::left_to_right(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
+        ui.set_min_height(44.0);
+        widgets::icon(ui, icon, 20.0, p.primary);
+        let text_w = (ui.available_width() - 12.0 - ACTIVITY_ACTION).max(80.0);
+        // Lay the text out first so its block has a known height and the row
+        // centres it beside the icon, on one line or several.
+        let galley = egui::WidgetText::from(RichText::new(text).color(p.text)).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Wrap),
+            text_w,
+            egui::TextStyle::Body,
+        );
+        let text_h = galley.size().y;
+        ui.allocate_ui_with_layout(vec2(text_w, text_h), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(text_w);
+            ui.add(egui::Label::new(galley));
+        });
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), 44.0),
+            Layout::right_to_left(Align::Center),
+            |ui| widgets::secondary(ui, view, true),
+        )
+        .inner
+    })
+    .inner
 }

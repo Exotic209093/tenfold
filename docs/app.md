@@ -35,9 +35,13 @@ transform names appear only under technical details.
 
 **Home** asks what you want to do: *I have a download link* (**Download a game**) or
 *I want to share a game* (**Prepare a game**), with shortcuts to install a downloaded
-game, share a prepared one or check a copy. Work under way elsewhere is listed at the
-top with a way back to it. With room (620 points inside a card) each choice is one row,
-icon, words and button; narrower, the button goes under the words.
+game, share a prepared one or check a copy (three links, one per line). **Current
+tasks** at the top lists work under way elsewhere, one row each with its status (the
+same words as the sidebar, wrapping onto more lines when narrow) and a **View** button
+back to it. A finished download stays there as *Ready to install* until you go on to
+Install, and a failed one as *Needs attention*. With room (620 points inside a card)
+each choice is one row, icon, words and button; narrower, the button goes under the
+words.
 
 ### What the app remembers
 
@@ -45,7 +49,7 @@ The first screen comes from `library::opening` and the saved records:
 
 | Saved state | First screen | Home's line |
 | --- | --- | --- |
-| A download running or paused | Download (it checks the link again; it continues by itself only if it was running) | **Download paused** · **View download** (none while the download screen shows it live) |
+| A download running or paused | Download (it checks the link again; it continues by itself only if it was running) | Under **Current tasks**: **Download · Paused** (or its live status) · **View download**; the history line **Download paused** shows only when the download has no live status |
 | An install started and not finished, same copy at the same folder | Install, with both folders, a fresh space check, **Installation unfinished** and **Continue installing**; nothing is written until then | **Installation unfinished · {game}** · **Continue installing** |
 | A downloaded copy not installed (or another copy now at a folder installed from before) | Install, the usual review | **Ready to install · {folder}** · **Choose install folder** |
 | A finished install whose folder still has files | Home | **Installed · {game}** with its folder · **View in Library** |
@@ -133,7 +137,11 @@ its shared rate handle: nothing reconnects and no progress is lost; the time lef
 
 The taskbar button shows the jobs' combined state (`taskbar::combine`): red for a
 failure, green with the running jobs' amounts added up, yellow for a pause or a retry
-wait, moving green for work of unknown size; sharing shows nothing. With **Flash the
+wait (at the panel's **Last progress** for the same copy and folder), moving green for
+work of unknown size; sharing shows nothing. On Windows 11 (seen in a real window at 200%)
+the bar runs under the icon in the system's accent colour while downloading, turns
+yellow at the same amount while a retry waits or the download is paused, and goes once
+the download is complete. With **Flash the
 taskbar when a long job finishes** on, a successful prepare, download, install or check
 that ran a minute or more flashes the button once if the window is not in front
 (`attention::FinishWatch`); the flash stops when the window comes to the front. No
@@ -143,10 +151,16 @@ The sidebar keeps every screen one click away: **Home**, **Library**; **Get a ga
 (Download, Install); **Share a game** (Prepare, Share); **Tools** (Check files,
 Settings). While a screen's
 work runs, its entry says how far along it is (`34% · 12 min left`, `Paused`,
-`Retrying in 29 s`, `Installing · 60%`, `Link active`, `Checking · 10%`). A window
-narrower than 800 points replaces the sidebar with a **Menu** button at the top that
-names the current screen and its activity; in the menu the current screen is marked as
-in the sidebar (tinted row, blue bar, semibold).
+`Retrying in 29 s`, `Installing · 60%`, `Link active`, `Checking · 10%`, `Ready to
+install`, `Needs attention`). A status too long for the sidebar drops ` left`, then
+keeps its first part (`34%`); screen readers get the whole status as the entry's
+description. A sidebar shorter than its entries scrolls, and Tab scrolls the focused
+entry into view. A window narrower than 800 points replaces the sidebar with a **Menu**
+button at the top that names the current screen and its activity; the menu (280 points
+wide) opens under the button, aligned to its right edge, and marks the current screen
+as the sidebar does (tinted row, blue bar, semibold); a long status wraps there. With
+eight entries and About, the menu scrolls in a short window (at 560 by 400 from Check
+files down), and Tab scrolls the focused entry into view.
 
 Every sidebar and menu entry is a plain link that screen readers and UI Automation can
 activate (Invoke) without a pointer; the current one is marked as the current page.
@@ -184,16 +198,30 @@ the default.
   space verdict: **Enough space on D:**, **Not enough space to download** (with how much
   to free, **Change folder** and **Check space again**; the download cannot start), or
   **Couldn't check free space** (a caution; starting stays possible).
-- While downloading: **Pause download**. **Resume download** continues from the bytes
-  already on disk.
-- Lost connection: **Connection interrupted**, *Trying again in 29 seconds*, with **Try
-  now** and **Pause download**. It retries by itself after 15 s, 30 s, 1 min, 2 min,
-  4 min, then every 5 min; the attempt number is under **Technical details**. A link
-  that no longer works asks for a new one (**Use another link** keeps the folder).
-- Closing the app keeps the download: next time it checks the link again and continues
-  (or shows **Download paused** if you paused it).
-- When all files are in, it checks them against the list: **Download complete**. **Choose
-  install folder** goes on to Install; nothing is written yet.
+- While downloading: the percentage, time left and amount (`18.0 of 48.0 GB`), and
+  **Pause download**. The screen, Home and the sidebar tell the same phase and the same
+  countdown.
+- When nothing arrives for 10 s, the panel says *No data received for 42 s. tenfold
+  keeps trying to reach your friend's computer and continues by itself.* and the sidebar
+  and Home read `37% · waiting for data`. The download itself first retries each file
+  for a few minutes (`FetchOptions::default()`: 10 tries, waits from 1 s doubling to
+  60 s); only when those run out does the screen change to the retry below.
+- Lost connection: **Connection interrupted**, *Trying again in 29 seconds* and *Last
+  progress · 18.0 of 48.0 GB* (only for the same copy in the same folder, never a made-up
+  zero), with **Try now** and **Pause download**. It retries by itself after 15 s, 30 s,
+  1 min, 2 min, 4 min, then every 5 min; the attempt number is under **Technical
+  details**. A link that no longer works asks for a new one: *Choose Use another link
+  and keep the same download folder.*
+- Paused: **Download paused** with what is downloaded (`18.0 of 48.0 GB downloaded`) and
+  what is left, and **Resume download**, which continues from the bytes on disk. With
+  every file already in, it says so and offers **Check downloaded files**.
+- Closing the app keeps the download. Next time it checks the link again (*Checking your
+  saved download…*, with **Cancel check**) and then continues by itself, or, if you had
+  paused it, shows **Download paused** with the same figures and **Resume download**.
+- When all files are in, it checks them against the list: the amount reads `… checked`,
+  and **Pause check** stops it (resuming checks the files again). Then **Download
+  complete** with the total (`48.0 GB downloaded.`) and *All downloaded files passed the
+  check.* **Choose install folder** goes on to Install; nothing is written yet.
 
 ### Install (friend)
 
@@ -239,7 +267,8 @@ the default.
   [sharing.md](sharing.md#1-pack-leaving-out-personal-files). A pattern that is not valid
   opens it and blocks starting.
 - **Compression · Balanced (recommended)**, with the chosen option's cost below it,
-  opens the choice:
+  opens the choice (each cost sentence wraps under its option, inside the card, down to
+  the 560 by 400 window):
 
   | Choice | Codec | Cost |
   | --- | --- | --- |
@@ -555,12 +584,20 @@ cargo test --release -p tenfold-app
   reopening mid-download or paused, space verdicts, the retry countdown, the step
   indicator, navigation status lines and the close confirmation, Install's folder block
   and Steam claim (match, another folder, back, low and unknown space, stopped, no
-  Steam, typing over Steam's folder without losing the keyboard), Prepare's suggestions, totals and folded options (rules that overlap or match
+  Steam, typing over Steam's folder without losing the keyboard; the claim needs the exact,
+  case-sensitive folder: a case-only edit drops it, typing it back restores it, a
+  sibling folder never gets it), Prepare's suggestions, totals and folded options (rules that overlap or match
   nothing, unreadable files, an existing copy, nine suggestions, the compression cost),
   the main actions reached by Tab in the smallest window, the Share setup in each state (no cloudflared, internet link on
   and off), local-only and failed public sharing, a failed file-list update, the check
   results, keyboard access, both colour modes, the narrow layout and its menu, Home at
-  four widths, and About. Navigation and Licences are also driven through AccessKit
+  four widths, and About. One 48.0 GB, 96-file download is followed through a retry
+  (1 s and 300 s), pause, reopening (paused, and automatic online and offline), checking,
+  completion and failure, on the screen, Home and the sidebar alike; *Last progress* is
+  kept only for the same copy and folder (a changed folder, a replacement link, a lower
+  recount, a blocker). The open Compression comparison is measured to wrap inside the
+  card at 560 by 400 and just above the sidebar breakpoint, and the narrow menu and a
+  short sidebar with two jobs are driven from the keyboard. Navigation and Licences are also driven through AccessKit
   alone, and the tests ask AccessKit (`accesskit_consumer`, egui's version) whether UI
   Automation would offer Invoke for each entry.
 - `tests/ui_expansion.rs` (Windows): each opening result's first screen and Home line;
@@ -579,7 +616,9 @@ cargo test --release -p tenfold-app
 - Screenshots of every screen and state, in dark and light mode, at the normal size,
   narrow (560 points), large, the smallest window (560 by 400, with the menu open) and
   Home at 560, 800, 980 and 1600 points, and Install and Prepare states at 560 by 400
-  (top and bottom), 800 and 980 points (`forms/`, `forms-dark/`); the images in this
+  (top and bottom), 800 and 980 points (`forms/`, `forms-dark/`), the 48 GB download
+  step by step with its Home view (`journey/`, `journey-dark/`) and two jobs in the
+  narrow menu and a short sidebar (`small/`, `small-dark/`); the images in this
   folder come from `light/`:
   `TENFOLD_SHOTS=<dir> cargo test --release -p tenfold-app --test ui screenshots -- --ignored`.
   The tunnel there is a stand-in script; no test starts a real tunnel.

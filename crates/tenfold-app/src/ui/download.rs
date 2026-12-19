@@ -3,8 +3,10 @@
 //! runs, its progress is the screen; once it is done, installing is.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{Key, RichText, Ui};
+use tenfold_share::Manifest;
 
 use super::limit::{self, Direction, LimitEditor};
 use super::theme::{palette, semibold, size};
@@ -29,10 +31,54 @@ pub struct DownloadScreen {
     paused_fresh: bool,
     /// The last frame showed a failed link (to focus the field once when it fails).
     link_failed: bool,
+    /// The last amount the download reported, for its copy and folder: shown as "Last
+    /// progress" while a retry waits.
+    last: Option<Last>,
+    /// Whole seconds to the next automatic retry, read once per frame, so the panel,
+    /// Home and the navigation count down together.
+    retry_secs: Option<u64>,
+    /// "Choose install folder" handed the finished download to Install (Home stops
+    /// listing it).
+    handed_off: bool,
+    /// A report shown instead of the running job's (tests and screenshots: a fixed
+    /// speed and time left).
+    pinned: Option<Report>,
+    /// The downloaded amount and when it was first reported, while downloading: no new
+    /// bytes for [`QUIET`] is said on screen (the fetch is waiting on a read or retrying
+    /// by itself before the app's own retry takes over).
+    quiet: Option<(u64, Instant)>,
     /// The settings are being saved, so closing keeps the download for next time.
     pub remembers: bool,
     /// The download speed limit (the app keeps it in step with Settings).
     pub limit: LimitEditor,
+}
+
+/// How long a download may receive nothing before the screen says so.
+const QUIET: Duration = Duration::from_secs(10);
+
+/// The amount a download reported last, and the copy and folder it was for.
+#[derive(Clone, Debug)]
+struct Last {
+    dir: PathBuf,
+    copy: String,
+    done: u64,
+    total: u64,
+}
+
+impl Last {
+    fn of(&self, p: &Prepared) -> bool {
+        self.dir == p.dir && self.copy == copy_id(&p.manifest)
+    }
+}
+
+/// Which copy a manifest describes: its index file's hash and the total size.
+fn copy_id(m: &Manifest) -> String {
+    let index = m
+        .files
+        .iter()
+        .find(|e| e.path == "index.bin")
+        .map_or("", |e| e.blake3.as_str());
+    format!("{index}:{}", m.total_bytes)
 }
 
 impl DownloadScreen {
@@ -47,13 +93,52 @@ impl DownloadScreen {
             edit_folder: false,
             paused_fresh: false,
             link_failed: false,
+            last: None,
+            retry_secs: None,
+            handed_off: false,
+            pinned: None,
+            quiet: None,
             remembers: true,
         }
+    }
+
+    /// Show `report` for the running download instead of what its job reports, until
+    /// cleared with None (tests and screenshots use it for fixed figures).
+    pub fn pin_report(&mut self, report: Option<Report>) {
+        self.pinned = report;
+    }
+
+    /// Say that nothing has arrived since `since` (tests and screenshots, which cannot
+    /// wait for the real quiet time). The next new amount starts the count again.
+    pub fn quiet_since(&mut self, since: Instant) {
+        if let Some((p, _, _)) = &self.progress {
+            self.quiet = Some((p.bytes_done, since));
+        }
+    }
+
+    /// How long the download has received nothing, once that is [`QUIET`] or longer.
+    fn quiet_for(&self) -> Option<Duration> {
+        let (_, since) = self.quiet?;
+        Some(since.elapsed()).filter(|d| *d >= QUIET)
     }
 
     /// The running download's latest progress.
     pub fn progress(&self) -> Option<&tenfold_store::Progress> {
         self.progress.as_ref().map(|(p, _, _)| p)
+    }
+
+    /// The taskbar's state for the download. While a retry waits, the bar stays at the
+    /// last progress the panel shows (the copy's figures predate the attempt).
+    pub fn taskbar(&self) -> crate::taskbar::TaskbarState {
+        if let Stage::Waiting {
+            prepared: Some(p), ..
+        } = &self.flow.stage
+        {
+            if let Some(l) = self.last.as_ref().filter(|l| l.of(p) && l.total > 0) {
+                return crate::taskbar::TaskbarState::Paused(l.done.min(l.total), l.total);
+            }
+        }
+        crate::taskbar::for_download(&self.flow.stage, self.progress())
     }
 
     /// Downloading, checking, or waiting to retry.
@@ -65,9 +150,40 @@ impl DownloadScreen {
     pub fn tick(&mut self) {
         self.flow.tick();
         self.progress = match &mut self.flow.stage {
-            Stage::Running { job, .. } => job.progress(),
+            Stage::Running { job, .. } => self.pinned.clone().or_else(|| job.progress()),
             _ => None,
         };
+        self.retry_secs = self.flow.retry_in().map(|d| d.as_secs() + 1);
+        self.quiet = match &self.progress {
+            Some((p, _, _)) if p.phase == "fetch" => match self.quiet {
+                Some((done, since)) if done == p.bytes_done => Some((done, since)),
+                _ => Some((p.bytes_done, Instant::now())),
+            },
+            _ => None,
+        };
+        // Keep the download's last amount (not the check's: checked is not downloaded)
+        // for a retry to show; forget it for another copy or folder, and once done.
+        if let (Some((p, _, _)), Some(prep)) = (&self.progress, self.flow.prepared()) {
+            if p.phase == "fetch" && p.bytes_total > 0 {
+                self.last = Some(Last {
+                    dir: prep.dir.clone(),
+                    copy: copy_id(&prep.manifest),
+                    done: p.bytes_done,
+                    total: p.bytes_total,
+                });
+            }
+        }
+        let keep = match (&self.last, self.flow.prepared()) {
+            (Some(_), _) if matches!(self.flow.stage, Stage::Done { .. }) => false,
+            (Some(l), Some(p)) => l.of(p),
+            _ => true,
+        };
+        if !keep {
+            self.last = None;
+        }
+        if !matches!(self.flow.stage, Stage::Done { .. }) {
+            self.handed_off = false;
+        }
         // A pause keeps the figures from when the download started: read the folder
         // again once, so "x of y downloaded" counts what arrived since.
         if matches!(self.flow.stage, Stage::Paused(_)) {
@@ -118,31 +234,54 @@ impl DownloadScreen {
         }
     }
 
-    /// What the download is doing, for the navigation.
+    /// What the download is doing, for Home and the navigation: the same phase and the
+    /// same countdown as the panel. None when there is nothing to report (also once a
+    /// finished download was handed to Install).
     pub fn status(&self) -> Option<String> {
         Some(match &self.flow.stage {
-            Stage::Checking(_) if self.flow.resuming().is_some() => {
-                "Checking saved download…".into()
-            }
             Stage::Checking(_) => "Checking link…".into(),
             Stage::Running { job, .. } if job.cancelling() => "Pausing…".into(),
             Stage::Running { .. } => match &self.progress {
                 None => "Connecting…".into(),
                 Some((p, _, left)) => match (widgets::short_percent(p), p.phase) {
-                    (Some(pct), "check") => format!("Checking files · {pct}%"),
+                    (Some(pct), "check") => format!("Checking · {pct}%"),
+                    (None, "check") => "Checking".into(),
+                    (Some(pct), _) if self.quiet_for().is_some() => {
+                        format!("{pct}% · waiting for data")
+                    }
+                    (None, _) if self.quiet_for().is_some() => "Waiting for data".into(),
                     (Some(pct), _) => match left {
                         Some(l) => format!("{pct}% · {} left", format::duration(*l)),
-                        None => format!("Downloading · {pct}%"),
+                        None => format!("{pct}%"),
                     },
                     (None, _) => "Downloading".into(),
                 },
             },
-            Stage::Waiting { .. } => {
-                let s = self.flow.retry_in().unwrap_or_default().as_secs() + 1;
-                format!("Retrying in {s} s")
-            }
+            Stage::Waiting { .. } => format!("Retrying in {} s", self.retry_secs.unwrap_or(1)),
             Stage::Paused(_) => "Paused".into(),
+            // Reopened after a pause: still paused, waiting for the user.
+            Stage::Ready(_) if self.flow.resuming() == Some(false) => "Paused".into(),
+            // Reopened to carry on, but something (space, the folder) stopped it.
+            Stage::Ready(_) if self.flow.resuming() == Some(true) => "Needs attention".into(),
+            Stage::Done { .. } if !self.handed_off => "Ready to install".into(),
+            Stage::Failed { .. } => "Needs attention".into(),
             _ => return None,
+        })
+    }
+
+    /// What closing the window now would do to the download, if it is doing anything.
+    pub fn close_note(&self) -> Option<&'static str> {
+        if !self.active() {
+            return None;
+        }
+        Some(match (&self.flow.stage, self.flow.resuming()) {
+            (Stage::Checking(_), None) => {
+                "The link check will stop. Check the link again next time."
+            }
+            (Stage::Checking(_), Some(false)) => {
+                "The link check will stop. Your download will stay paused."
+            }
+            _ => "Your download will pause and continue when you reopen tenfold.",
         })
     }
 
@@ -151,8 +290,14 @@ impl DownloadScreen {
         widgets::steps(ui, &self.steps());
         ui.add_space(20.0);
         let about = match &self.flow.stage {
+            Stage::Checking(_) if self.flow.resuming().is_some() => {
+                "Checking the link for your saved download."
+            }
             Stage::Idle | Stage::Checking(_) | Stage::Failed { prepared: None, .. } => {
                 "Paste the link your friend sent you."
+            }
+            Stage::Ready(_) if self.flow.resuming() == Some(false) => {
+                "Check there is room, then resume the download."
             }
             Stage::Ready(_) => "Check there is room, then start the download.",
             Stage::Done { .. } => "Next, choose where to install the game.",
@@ -291,21 +436,31 @@ impl DownloadScreen {
 
     fn ready_ui(&mut self, ui: &mut Ui, picker: &mut Picker, p: &Prepared) {
         let pal = palette(ui);
-        // Reopened after a pause: it waits for the user, and says so.
-        if self.flow.resuming() == Some(false) {
+        // Reopened after a pause: it waits for the user, says so, and shows what the
+        // folder holds (measured when the link was checked).
+        let reopened_paused = self.flow.resuming() == Some(false);
+        if reopened_paused {
             widgets::status(ui, Tone::Info, "Download paused", |ui| {
-                widgets::body2(ui, "Your download is paused. Resume when you're ready.");
+                ui.spacing_mut().item_spacing.y = 4.0;
+                if p.need.present > 0 {
+                    saved_amount(ui, p);
+                }
+                widgets::inset_note(
+                    ui,
+                    "Your download is paused. Resume when you're ready.",
+                    false,
+                );
             });
-            ui.add_space(widgets::SMALL_GAP);
+        } else {
+            widgets::section(ui, "Ready to download");
+            ui.add_space(4.0);
+            let mut rows = vec![("Download size", format::bytes(p.manifest.total_bytes))];
+            if p.need.present > 0 {
+                rows.push(("Already downloaded", format::bytes(p.need.present)));
+                rows.push(("Left to download", format::bytes(p.need.to_write)));
+            }
+            widgets::facts(ui, &rows);
         }
-        widgets::section(ui, "Ready to download");
-        ui.add_space(4.0);
-        let mut rows = vec![("Download size", format::bytes(p.manifest.total_bytes))];
-        if p.need.present > 0 {
-            rows.push(("Already downloaded", format::bytes(p.need.present)));
-            rows.push(("Left to download", format::bytes(p.need.to_write)));
-        }
-        widgets::facts(ui, &rows);
         ui.add_space(widgets::SMALL_GAP);
         let drive = format::drive(&p.dir).unwrap_or_else(|| "this drive".into());
         if p.folder == FolderState::Other {
@@ -415,6 +570,8 @@ impl DownloadScreen {
         ui.add_space(widgets::SMALL_GAP);
         let label = if p.need.present > 0 && p.need.to_write == 0 {
             "Check downloaded files"
+        } else if reopened_paused {
+            "Resume download"
         } else if p.need.present > 0 {
             "Continue download"
         } else {
@@ -440,25 +597,50 @@ impl DownloadScreen {
             .progress
             .as_ref()
             .is_some_and(|(p, _, _)| p.phase == "check");
-        widgets::progress(
+        let quiet = self.quiet_for().filter(|_| !checking && !cancelling);
+        widgets::progress_quiet(
             ui,
             None,
             self.progress.as_ref(),
             "Connecting to your friend's computer…",
+            quiet.is_some(),
         );
         if checking {
             widgets::helper(
                 ui,
-                "Checking downloaded files. You're almost ready to install.",
+                "Download finished. This percentage shows how much has been checked.",
+            );
+        }
+        if let Some(quiet) = quiet {
+            ui.add_space(8.0);
+            widgets::message(
+                ui,
+                Tone::Info,
+                &format!(
+                    "No data received for {} s. tenfold keeps trying to reach your \
+                     friend's computer and continues by itself.",
+                    quiet.as_secs()
+                ),
             );
         }
         ui.add_space(widgets::SMALL_GAP);
         if cancelling {
-            widgets::working(ui, "Pausing download…");
+            widgets::working(
+                ui,
+                if checking {
+                    "Pausing check…"
+                } else {
+                    "Pausing download…"
+                },
+            );
         } else if widgets::action(
             ui,
             Look::Secondary,
-            "Pause download",
+            if checking {
+                "Pause check"
+            } else {
+                "Pause download"
+            },
             Some(Icon::PlayerPause),
             None,
             true,
@@ -475,7 +657,9 @@ impl DownloadScreen {
         }
         widgets::body2(
             ui,
-            if self.remembers {
+            if checking {
+                "When you resume, tenfold checks the files again."
+            } else if self.remembers {
                 "You can close tenfold and continue when you reopen it."
             } else {
                 "Keep tenfold open until the download finishes. It can't remember your place."
@@ -494,14 +678,9 @@ impl DownloadScreen {
 
     fn paused_ui(&mut self, ui: &mut Ui, p: &Prepared) {
         widgets::status(ui, Tone::Info, "Download paused", |ui| {
-            widgets::body2(
-                ui,
-                format!(
-                    "{} of {} downloaded. Resume when you're ready.",
-                    format::bytes(p.need.present),
-                    format::bytes(p.need.total)
-                ),
-            );
+            ui.spacing_mut().item_spacing.y = 4.0;
+            saved_amount(ui, p);
+            widgets::inset_note(ui, "Resume when you're ready.", false);
         });
         if let Some(why) = p.blocker() {
             ui.add_space(8.0);
@@ -512,8 +691,13 @@ impl DownloadScreen {
             widgets::message(ui, Tone::Warning, m);
         }
         ui.add_space(widgets::SMALL_GAP);
+        let resume = if p.need.to_write == 0 {
+            "Check downloaded files"
+        } else {
+            "Resume download"
+        };
         widgets::actions(ui, |ui| {
-            if widgets::primary(ui, "Resume download", true) {
+            if widgets::primary(ui, resume, true) {
                 self.start();
             }
             if widgets::secondary(ui, "Use another link", true) {
@@ -539,10 +723,18 @@ impl DownloadScreen {
         else {
             return;
         };
-        let (attempt, error, has_prepared) = (*attempt, error.clone(), prepared.is_some());
-        let left = self.flow.retry_in().unwrap_or_default().as_secs() + 1;
+        let (attempt, error) = (*attempt, error.clone());
+        // What the download reported last for this copy and folder; nothing without a
+        // report (never a made-up zero, never the check's figures).
+        let last = prepared
+            .as_ref()
+            .and_then(|p| self.last.as_ref().filter(|l| l.of(p)))
+            .map(|l| format::bytes_of(l.done, l.total));
+        let has_prepared = prepared.is_some();
+        let left = self.retry_secs.unwrap_or(1);
         let pal = palette(ui);
         widgets::status(ui, Tone::Waiting, "Connection interrupted", |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
             ui.label(
                 RichText::new(format!(
                     "Trying again in {left} {}",
@@ -551,30 +743,36 @@ impl DownloadScreen {
                 .font(semibold(size::BODY))
                 .color(pal.text),
             );
-            widgets::body2(
+            if let Some(amount) = last {
+                widgets::inset_fact(ui, format!("Last progress · {amount}"));
+            }
+            widgets::inset_note(
                 ui,
                 if has_prepared {
-                    "You can leave tenfold open. It will try again automatically using the \
-                     files already downloaded."
+                    "Leave tenfold open. It will try again automatically."
                 } else {
-                    "You can leave tenfold open. It will check the link again automatically."
+                    "The link will be checked again automatically."
                 },
+                false,
             );
-            ui.add_space(8.0);
+            ui.add_space(12.0 - 4.0);
             widgets::actions(ui, |ui| {
                 if widgets::primary(ui, "Try now", true) {
                     self.start();
                 }
-                if widgets::action(
-                    ui,
-                    Look::Secondary,
-                    "Pause download",
-                    Some(Icon::PlayerPause),
-                    None,
-                    true,
-                )
-                .clicked()
-                {
+                let stop = if has_prepared {
+                    widgets::action(
+                        ui,
+                        Look::Secondary,
+                        "Pause download",
+                        Some(Icon::PlayerPause),
+                        None,
+                        true,
+                    )
+                } else {
+                    widgets::action(ui, Look::Secondary, "Cancel check", None, None, true)
+                };
+                if stop.clicked() {
                     self.flow.pause();
                 }
             });
@@ -600,8 +798,9 @@ impl DownloadScreen {
         let pal = palette(ui);
         widgets::result_heading(ui, Icon::CircleCheck, pal.success, "Download complete");
         ui.add_space(4.0);
+        // The total the check confirmed, not what this attempt received.
+        widgets::inset_fact(ui, format!("{} downloaded.", format::bytes(check.bytes)));
         widgets::body2(ui, "All downloaded files passed the check.");
-        widgets::body2(ui, "You can now choose where to install the game.");
         ui.add_space(widgets::SMALL_GAP);
         let mut next = false;
         widgets::actions(ui, |ui| {
@@ -620,7 +819,10 @@ impl DownloadScreen {
         widgets::disclosure(ui, "dl-done", "Download details", None, |ui| {
             let mut rows = vec![
                 ("Size", format::bytes(check.bytes)),
-                ("Received this session", format::bytes(fetch.received_bytes)),
+                (
+                    "Received on the last attempt",
+                    format::bytes(fetch.received_bytes),
+                ),
             ];
             if fetch.retries > 0 {
                 rows.push((
@@ -632,6 +834,9 @@ impl DownloadScreen {
             widgets::field_label(ui, "Folder");
             ui.add(egui_wrap(&dir.display().to_string()));
         });
+        if next {
+            self.handed_off = true;
+        }
         next
     }
 
@@ -639,8 +844,14 @@ impl DownloadScreen {
         let Stage::Failed { error, .. } = &self.flow.stage else {
             return;
         };
-        let error = error.clone();
+        let mut error = error.clone();
         let link_gone = error.kind == crate::errors::Kind::LinkGone;
+        // Mid-download there is no link field here: point at the button that is.
+        if link_gone {
+            error.next = "Ask your friend for a new link. Choose Use another link and keep the \
+                          same download folder."
+                .into();
+        }
         let mut retry = false;
         let mut another = false;
         widgets::error_with(ui, &error, &mut self.show_detail, |ui| {
@@ -702,4 +913,25 @@ fn details(ui: &mut Ui, link: &str, dir: &str, current: Option<&str>) {
         widgets::field_label(ui, "Current file");
         ui.add(egui_wrap(c));
     }
+}
+
+/// What a paused download's folder holds: "18.0 of 48.0 GB downloaded", then what is
+/// left (as measured from the folder, not from the last report).
+fn saved_amount(ui: &mut Ui, p: &Prepared) {
+    widgets::inset_fact(
+        ui,
+        format!(
+            "{} downloaded",
+            format::bytes_of(p.need.present, p.need.total)
+        ),
+    );
+    widgets::inset_note(
+        ui,
+        if p.need.to_write == 0 {
+            "All files are downloaded. Check them to finish.".to_string()
+        } else {
+            format!("{} left", format::bytes(p.need.to_write))
+        },
+        false,
+    );
 }

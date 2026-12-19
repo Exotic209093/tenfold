@@ -155,7 +155,9 @@ fn a_paused_download_opens_download_and_home_says_paused() {
     });
     nav(&h, "Home");
     h.run_steps(2);
-    assert!(has(&h, "Download paused"));
+    // One line for it: the live row under Current tasks, not a second history line.
+    assert!(has(&h, "Download · Paused"));
+    assert!(!has(&h, "Download paused"));
     h.get_by_label("View download").click();
     h.run_steps(2);
     assert_eq!(h.state().screen, Screen::Download);

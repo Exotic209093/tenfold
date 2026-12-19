@@ -88,7 +88,7 @@ impl App {
     /// no amount and shows nothing.
     pub fn taskbar_state(&self) -> TaskbarState {
         taskbar::combine(&[
-            taskbar::for_download(&self.download.flow.stage, self.download.progress()),
+            self.download.taskbar(),
             taskbar::for_op(&self.install.run, self.install.progress()),
             taskbar::for_op(&self.pack.run, self.pack.progress()),
             taskbar::for_op(&self.verify.run, self.verify.progress()),
