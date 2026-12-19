@@ -23,11 +23,11 @@ pub struct Options<'a> {
 }
 
 #[derive(Default)]
-struct Totals {
-    files: u64,
-    bytes: u64,
-    bad: BTreeMap<String, u64>,
-    cats: BTreeMap<String, (u64, u64)>,
+pub(crate) struct Totals {
+    pub(crate) files: u64,
+    pub(crate) bytes: u64,
+    pub(crate) bad: BTreeMap<String, u64>,
+    pub(crate) cats: BTreeMap<String, (u64, u64)>,
 }
 
 pub fn run(o: &Options) -> Result<()> {
@@ -247,7 +247,7 @@ pub struct ModelOptions<'a> {
 /// Bytes and summed per-thread time of one way of storing a set of mips.
 #[derive(Default, Clone)]
 struct Cost {
-    bytes: u64,
+    pub(crate) bytes: u64,
     enc_ns: u64,
     dec_ns: u64,
 }
@@ -428,7 +428,7 @@ pub fn run_model(o: &ModelOptions) -> Result<()> {
     Ok(())
 }
 
-fn print_report(t: &Totals, level: u8) {
+pub(crate) fn print_report(t: &Totals, level: u8) {
     let raw: u64 = t.cats.values().map(|c| c.0).sum();
     let comp: u64 = t.cats.values().map(|c| c.1).sum();
     println!(
