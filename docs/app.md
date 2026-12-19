@@ -296,46 +296,109 @@ Helpers: `download_limit()` / `upload_limit()` (bytes per second),
 
 ### Installs, opening and the library (`library.rs`)
 
-Record work as it happens (the window calls these, then saves the settings):
-`record_prepared(&PackPlan, &Packed)`, `record_cleaned(&CleanPlan, &Cleaned)`,
-`record_updated(&Path)`, `record_download_started(url, dir)`,
-`record_download_finished(url, dir)`, `record_install_started(store, dest)` and
-`record_install_finished(store, dest, &RestoreReport)`. Records keep the copy's id
-(`copy_id`: its `index.bin` BLAKE3 from the manifest) and are capped at 100 per kind.
+Record work as it happens (the window calls these, then saves through the guarded
+writer below):
 
-`library::opening(&Settings) -> Opening` decides the first screen:
-`ResumeDownload(PendingDownload)` (as before), `ContinueInstall { store, dest }` (an
-install started and never finished), `Install { store }` (downloaded, not installed:
-as before), `Installed(InstallRecord)` (finished and its folder still has files: show
-Home, not Install again), `Home`. A deleted game folder makes the copy installable
-again; a deleted copy no longer opens Install; a new copy in the same folder is not
-taken as installed.
+| Call | When |
+| --- | --- |
+| `record_prepared(&PackPlan, &Packed)` | a pack succeeded (history complete) |
+| `record_cleaned(&CleanPlan, &Cleaned)` | a copy was made from a copy (inherits a known, unchanged parent's history; else unknown) |
+| `record_updated(&Path)` | `update_copy` succeeded (identity becomes the new copy's) |
+| `record_download_started(&Path, Option<&str>)` | before starting or resuming; the second argument is the checked copy's id (`tenfold_share::lineage::manifest_copy_id`) |
+| `record_download_finished(&Path)` | download done and checked |
+| `record_install_started(store, dest)` | before an install writes anything, from any screen; also makes `store` the copy opened on |
+| `record_install_finished(store, dest, &RestoreReport)` | only after success |
 
-`library::library(&Settings) -> Vec<Entry>`: prepared copies, downloads in progress,
-finished downloads, installed games. `Entry { kind, path, name, bytes, present_bytes,
-health, when, from, url, key }`; `Health::{Ok, Present, Missing, Incomplete { missing,
-wrong_size }, Unreadable(String)}` from presence and sizes against the manifest (or,
-for an installed game, against its copy's index): nothing is hashed.
-`Settings::forget(&EntryKey)` removes an entry and never deletes files; deleting a
-download's files stays `ops::delete_download`.
+`copy_id(&Path) -> Option<String>` is a copy's identity: the BLAKE3 of `index.bin`
+from the manifest, or hashed from the file when there is none. `PreparedRecord` has
+`copy_id` (as tenfold last made or updated it) and `exclusions_complete`.
+`DownloadRecord` holds `dir`, `copy_id` (the copy held, or being downloaded), `started`,
+`finished`: no link. `Settings::expected_copy(&Path)` gives the copy a pending
+download was started for.
+
+`library::opening(&Settings) -> Opening`: `ResumeDownload(PendingDownload)`,
+`ContinueInstall { store, dest }` (unfinished install of the copy now at `store`, both
+identities known and equal: show review, write nothing), `Install { store }` (also for
+another copy at a folder installed from before), `Installed(InstallRecord)` (finished,
+folder still has files: Home), `Home`. Two unknown identities never match.
+
+`library::startup_download(&Settings, default_base) -> Download` is how to build the
+Download flow at start: download folder and options from the preferences first, then
+the pending download via `Download::resume_expecting`, which stops at Ready with
+`Download::link_changed()` when the link now gives another copy than recorded.
+
+`library::library(&Settings) -> Vec<Entry>`: `Entry { kind, path, name, bytes,
+present_bytes, health, when, from, resumable, key }` (no link; `resumable` is true for
+the pending download only, others need their link again). `Health::{Ok, Present,
+Missing, Incomplete { missing, wrong_size }, Unreadable(String)}` from presence and
+sizes; an installed game is compared only with the copy it was installed from
+(`Present` when that copy is gone, unreadable or replaced). `Settings::forget(&EntryKey)`
+never deletes files.
+
+### Saving settings (`settings::SettingsFile`)
+
+`SettingsFile::open(Option<PathBuf>) -> (SettingsFile, Settings)`; `problem() ->
+Option<&LoadProblem>` for the status panel; `save(&Settings) -> SaveOutcome` (skips an
+unchanged state unless the last save failed), `retry(&Settings) -> SaveOutcome` for
+**Retry saving**; `SaveOutcome::{Saved, Unchanged, Refused, NoFile, Failed(String)}`;
+`warning() -> Option<SaveWarning>`: `WontSave { reason }` (unreadable at start: every
+save refused, no retry) or `SaveFailed { reason }` (keep visible, also on close, until a
+save works). `may_save()`. Keep exactly one and save every change through it; it writes
+the whole `Settings`, so unknown keys survive.
 
 ### Updating a copy after a patch
 
-`ops::update_copy(&UpdatePlan { store, src, exclude, preset }, progress) ->
-UpdatedCopy { update, store_files, store_bytes, fetch_files, fetch_bytes }`.
-`UpdatePlan::from_record(&PreparedRecord)` fills it from the library (it needs the game
-folder and leave-out patterns; without them, ask). Only new data is stored, in new
-packs; the manifest is refreshed reading only new files
-(`tenfold_share::write_manifest_reusing`). `fetch_files`/`fetch_bytes` is what a friend
-with the previous copy downloads. Phases `update`, `verify`, `manifest`; cancel leaves
-the copy as it was. Stop sharing first (a running share serves the old file list).
-Refusals are `ops::UpdateRefused` (slim index, shared dictionaries, game folder
-missing, unreadable entries); explain any error with `errors::explain_update`.
+`ops::UpdatePlan::from_record(&PreparedRecord) -> Result<UpdatePlan, UpdateRefused>`
+then `ops::update_copy(&UpdatePlan, progress) -> Result<UpdatedCopy>`. `UpdatePlan {
+store, src, exclude, preset, provenance: Option<Provenance { copy_id, exclude }> }`.
+`UpdatedCopy { update, store_files, store_bytes, fetch_files, fetch_bytes,
+old_data_kept, lineage_written }`.
 
-For the friend: `Download::set_reuse_previous(true)` puts an updated copy into the
-folder of the earlier download (`download::previous_copy(base, &Manifest)`, the folder
-sharing the most pack bytes), so only new and changed files are fetched. Off by
-default.
+- Refused before anything is written, as `UpdateRefused(Refusal)`:
+  `SlimIndex`, `Dictionaries`, `NoGameFolder`, `GameFolderMissing(PathBuf)`,
+  `GameFolderUnreadable`, `HistoryUnknown`, `CopyChanged`, `NewExclusions(Vec<String>)`
+  (updating cannot remove data older packs hold: prepare a new copy),
+  `ExclusionsDropped(Vec<String>)`. `Refusal::summary()` and `next()` are plain words;
+  `errors::explain_update` uses them.
+- `old_data_kept`: data of changed or removed game files is still in older pack files
+  and goes to anyone downloading the whole copy. Say "To remove anything previously
+  shared, prepare a new copy." Never claim removal.
+- Cancel during `update` or `verify` leaves the copy unchanged (cancelled during verify,
+  after the commit, the old index is restored). The `manifest` phase after a commit
+  ignores cancel. If it fails anyway the error carries `ops::FileListStale`
+  (`explain_update` gives `Kind::StaleManifest`, "Update file list"); `Sharing::start`
+  refuses such a copy (`ops::file_list_current(&Path)`) until `ops::update_manifest`.
+- A successful update writes `lineage.json` (see `tenfold-share::lineage`).
+- Space: `ops::update_need(&UpdatePlan) -> Result<Need>` (game files whose size or time
+  differ, at worst stored uncompressed, plus a second index and the margin; lists the
+  folder, reads no file) and `ops::update_space_blocker(&Need, Option<u64>) ->
+  Option<String>` with `space::free_space(&store)`.
+
+### Reusing an earlier download (`reuse.rs`)
+
+`reuse::check_reuse(url, &Settings, &Manifest, progress) -> Result<ReusePreview>` (run
+on a job after the link check; fetches the lineage) or `reuse::reuse_preview(&Settings,
+&Manifest, Option<&Lineage>) -> ReusePreview`: `Offer(ReuseOffer { dir, previous_copy,
+new_copy, reusable_bytes, remaining_bytes, total_bytes })`, `Ambiguous { candidates }` or
+`None`. An offer needs: a lineage that belongs to the manifest and lists the download's
+recorded copy as a predecessor; a finished, not pending download still holding that
+copy complete; its top-level folders among the new copy's; no symbolic link or junction
+(`reuse::redirected`); no overlap with installed game folders, prepared copies, their
+game folders or other downloads; exactly one candidate. `Download::set_reuse(Some(offer))`
+pins it (the folder shown becomes the offer's; `None` goes back); `Download::start`
+revalidates (`ReuseOffer::revalidate -> Result<(), ReuseInvalid>`:
+`LinkChanged`, `FolderChanged`, `Redirected`, each with plain words) and falls back to
+the copy's own folder with the reason. A typed folder and a resumed download win.
+
+### Share links are secrets
+
+A link grants access to the owner's copy. It is kept only in `PendingDownload` while a
+download can still be resumed, and dropped from the settings file once that download
+finishes (records hold folders and identities only; a `url` key from an earlier
+record format is removed on load). `Debug` of `PendingDownload` and `Prepared` shows it
+redacted, library entries never hold it, and every fetch error uses
+`tenfold_share::redact_url` (scheme, host, last segment). Do not put it in labels,
+accessible names or logs; show it only in the link field and the Share screen.
 
 ### Time estimates (`estimate.rs`)
 
