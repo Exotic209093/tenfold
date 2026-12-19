@@ -690,18 +690,29 @@ fn prepare_keeps_privacy_in_view_and_advanced_options_folded() {
     assert!(!has(&h, "Files and folders to exclude"));
     assert!(!has(&h, "Fast"));
     assert!(has(&h, "Compression · Balanced (recommended)"));
+    // What the copy holds, before and after leaving the suggestion out, and after undo.
+    // Nothing is left out until the owner says so.
+    // (Eight game files and the Unreal package.)
+    assert!(h.state().pack.exclude.is_empty());
+    assert_totals(&h, 9, None);
     h.get_by_label("Leave out ExampleGame/Saved").click();
     h.run_steps(2);
     assert!(h.state().pack.exclude.contains("ExampleGame/Saved"));
     assert!(has(&h, "Undo leaving out ExampleGame/Saved"));
-    assert!(has_text(&h, "Excluding 2 files"));
+    assert!(has(&h, "Exclusion rule"));
+    assert_totals(&h, 7, Some("2 files · 25.0 KB"));
     h.get_by_label("Undo leaving out ExampleGame/Saved").click();
     h.run_steps(2);
     assert!(!h.state().pack.exclude.contains("ExampleGame/Saved"));
+    assert_totals(&h, 9, None);
     // Both still reachable.
     h.get_by_label("Edit exclusions").click();
     h.run_steps(2);
     assert!(has(&h, "Files and folders to exclude"));
+    // The totals moved it down: scroll to it, then click it with the pointer.
+    h.get_by_label("Compression · Balanced (recommended)")
+        .scroll_to_me();
+    h.run_steps(4);
     h.get_by_label("Compression · Balanced (recommended)")
         .click();
     h.run_steps(2);
@@ -718,6 +729,14 @@ fn prepare_keeps_privacy_in_view_and_advanced_options_folded() {
     h.run_steps(3);
     assert!(has(&h, "This exclusion isn't valid"));
     assert!(has(&h, "Files and folders to exclude"));
+    assert!(
+        !has_text(&h, "In the copy"),
+        "no totals for rules that aren't valid"
+    );
+    assert!(h
+        .get_by_label("Prepare game")
+        .accesskit_node()
+        .is_disabled());
     // The existing-copy mode is reachable, and back.
     click(&mut h, "Prepare from an existing copy");
     click(&mut h, "Use an existing copy");
@@ -1195,6 +1214,447 @@ fn home_lays_out_its_choices_at_every_width() {
     }
 }
 
+/// The Prepare totals: files in the copy, and what is left out (None: nothing).
+fn assert_totals(h: &Harness<'static, App>, kept: u64, left_out: Option<&str>) {
+    let files = |n: u64| {
+        if n == 1 {
+            "1 file".to_string()
+        } else {
+            format!("{n} files")
+        }
+    };
+    assert!(
+        has(h, &format!("In the copy · {}", files(kept))),
+        "In the copy · {}",
+        files(kept)
+    );
+    match left_out {
+        Some(l) => {
+            assert!(has(h, &format!("Left out · {l}")), "Left out · {l}");
+            assert!(!has(h, "All scanned files will be included."));
+        }
+        None => {
+            assert!(has(h, "Left out · 0 files"));
+            assert!(has(h, "All scanned files will be included."));
+        }
+    }
+}
+
+/// A Prepare screen on `src`, scanned.
+fn prepare_on(t: &Path, src: &Path, size: [f32; 2]) -> Harness<'static, App> {
+    let mut h = harness_with(App::new(env(t, None, None)), size, egui::Theme::Light);
+    h.state_mut().go(Screen::Pack);
+    h.state_mut().pack.src = src.display().to_string();
+    frames_until(&mut h, 60, "the scan", |a| !a.pack.working());
+    h.run_steps(2);
+    h
+}
+
+#[test]
+fn install_shows_the_exact_folder_and_claims_steam_only_for_its_match() {
+    let t = tempfile::tempdir().unwrap();
+    let shared = shared_game(t.path());
+    drop(shared.sharing);
+    // A long library path, ending in the game's folder.
+    let deep = t
+        .path()
+        .join("Games on the second drive with a long folder name")
+        .join("SteamLibrary for everything installed this year");
+    let steam = make_steam(&deep);
+    let mut h = harness_with(
+        App::new(env(t.path(), Some(steam.root.clone()), None)),
+        [560.0, 400.0],
+        egui::Theme::Light,
+    );
+    h.state_mut().go(Screen::Install);
+    h.state_mut().install.set_store(&shared.store);
+    let checked = |h: &mut Harness<'static, App>, dest: &Path| {
+        let want = dest.to_path_buf();
+        frames_until(h, 60, "the space check", move |a| {
+            !a.install.working() && matches!(&a.install.space, Op::Done(s) if s.dest == want)
+        });
+        h.run_steps(2);
+    };
+    checked(&mut h, &steam.game_dir);
+    let game = steam.game_dir.display().to_string();
+    assert!(has(
+        &h,
+        "Choose the game's own folder, not the folder that holds all your games."
+    ));
+    assert!(has(&h, "Steam found a matching game"));
+    assert!(has(&h, "Install into this folder"));
+    assert!(has(&h, &game), "the complete folder, as it will be used");
+    // The folder has the game's files: what happens to them is in the block.
+    assert!(has(
+        &h,
+        "Files at the same path will be replaced if they differ."
+    ));
+    assert!(has(
+        &h,
+        "Matching files stay as they are. Files outside the copy are left alone."
+    ));
+    assert!(!has_text(&h, "Matching files will be kept"));
+    // Above the action, which stays reachable in the smallest window.
+    assert!(h.get_by_label(&game).rect().bottom() <= h.get_by_label("Install now").rect().top());
+    let checks = h.state().install.space_checks();
+
+    // Another folder, chosen by hand: no claim, the new folder in full, a new check.
+    let other = t.path().join("Games").join("Other Game");
+    h.state_mut().install.set_dest(&other);
+    checked(&mut h, &other);
+    assert!(!has(&h, "Steam found a matching game"));
+    assert!(has(&h, &other.display().to_string()));
+    assert!(!has(&h, &game));
+    assert!(h.state().install.space_checks() > checks);
+    assert!(
+        !has(
+            &h,
+            "Files at the same path will be replaced if they differ."
+        ),
+        "empty folder"
+    );
+    assert!(
+        has(&h, "Choose another Steam game"),
+        "the Steam chooser stays"
+    );
+
+    // Back to the match: the claim returns.
+    h.state_mut().install.set_dest(&steam.game_dir);
+    checked(&mut h, &steam.game_dir);
+    assert!(has(&h, "Steam found a matching game"));
+    assert!(has(&h, &game));
+
+    // Low space: the folder still shows, the action is blocked.
+    if let Op::Done(s) = &mut h.state_mut().install.space {
+        s.free = Some(1);
+    }
+    h.run_steps(2);
+    assert!(has(&h, "Not enough space to install"));
+    assert!(has(&h, "Install into this folder"));
+    assert!(h.get_by_label("Install now").accesskit_node().is_disabled());
+    // Unknown space: the folder shows, with the caution.
+    if let Op::Done(s) = &mut h.state_mut().install.space {
+        s.free = None;
+    }
+    h.run_steps(2);
+    assert!(has(&h, "Couldn't check free space"));
+    assert!(has(&h, "Install into this folder"));
+    assert!(has(&h, &game));
+
+    // A stopped installation continues into the same folder, shown the same way.
+    if let Op::Done(s) = &mut h.state_mut().install.space {
+        s.free = Some(u64::MAX);
+    }
+    h.state_mut().install.run = Op::Cancelled;
+    h.run_steps(2);
+    assert!(has(&h, "Installation stopped"));
+    assert!(has(&h, "Continue installing"));
+    assert!(has(&h, "Install into this folder"));
+    assert!(has(&h, &game));
+    assert!(
+        h.get_by_label(&game).rect().bottom() <= h.get_by_label("Continue installing").rect().top()
+    );
+}
+
+#[test]
+fn typing_over_steams_folder_keeps_the_keyboard() {
+    let t = tempfile::tempdir().unwrap();
+    let shared = shared_game(t.path());
+    drop(shared.sharing);
+    let steam = make_steam(t.path());
+    let mut h = harness(App::new(env(t.path(), Some(steam.root.clone()), None)));
+    h.state_mut().go(Screen::Install);
+    h.state_mut().install.set_store(&shared.store);
+    frames_until(&mut h, 60, "the inspection", |a| !a.install.working());
+    h.run_steps(2);
+    assert!(has(&h, "Steam found a matching game"));
+    // The first key removes the claim above the field; the field keeps the keyboard.
+    h.get_by_label("Game folder").click();
+    h.run_steps(1);
+    h.key_press(egui::Key::End);
+    for c in ["2", "3", "4"] {
+        h.get_by_label("Game folder").type_text(c);
+        h.run_steps(2);
+    }
+    assert!(!has(&h, "Steam found a matching game"));
+    assert!(h.get_by_label("Game folder").is_focused());
+    let want = format!("{}234", steam.game_dir.display());
+    assert_eq!(h.state().install.dest, want);
+}
+
+#[test]
+fn install_without_steam_shows_the_folder_typed() {
+    let t = tempfile::tempdir().unwrap();
+    let shared = shared_game(t.path());
+    drop(shared.sharing);
+    let mut h = harness(App::new(env(t.path(), None, None)));
+    h.state_mut().go(Screen::Install);
+    h.state_mut().install.set_store(&shared.store);
+    frames_until(&mut h, 60, "the inspection", |a| !a.install.working());
+    h.run_steps(2);
+    assert!(has(
+        &h,
+        "Steam wasn't found. Choose the game's folder below."
+    ));
+    // Nothing chosen yet: no folder block.
+    assert!(!has(&h, "Install into this folder"));
+    assert!(has(&h, "Choose the game's folder first."));
+    let dest = t.path().join("Games").join("Example Game");
+    h.get_by_label("Game folder").click();
+    h.run_steps(1);
+    h.get_by_label("Game folder")
+        .type_text(&dest.display().to_string());
+    frames_until(&mut h, 60, "the space check", |a| {
+        !a.install.working() && matches!(&a.install.space, Op::Done(_))
+    });
+    h.run_steps(2);
+    assert!(!has(&h, "Steam found a matching game"));
+    assert!(has(&h, "Install into this folder"));
+    assert!(has(&h, &dest.display().to_string()));
+    // A drive that isn't there: the folder shows, with free space unknown.
+    let missing = ('E'..='Z')
+        .map(|d| PathBuf::from(format!("{d}:\\")))
+        .find(|p| !p.exists())
+        .expect("a free drive letter");
+    let far = missing.join("Games").join("Example Game");
+    h.state_mut().install.set_dest(&far);
+    frames_until(&mut h, 60, "the space check", |a| {
+        !a.install.working()
+            && matches!(&a.install.space, Op::Done(s) if s.dest.starts_with(&missing))
+    });
+    h.run_steps(2);
+    assert!(has(&h, "Couldn't check free space"));
+    assert!(has(&h, &far.display().to_string()));
+}
+
+#[test]
+fn prepare_totals_follow_the_scan_and_every_rule() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("game");
+    make_game(&src);
+    let mut h = prepare_on(t.path(), &src, SIZE);
+    // The eight-file game: 8/0, then 6/2 with the suggestion, then 8/0 after Undo.
+    assert_totals(&h, 8, None);
+    h.get_by_label("Leave out ExampleGame/Saved").click();
+    h.run_steps(2);
+    assert_totals(&h, 6, Some("2 files · 25.0 KB"));
+    h.get_by_label("Undo leaving out ExampleGame/Saved").click();
+    h.run_steps(2);
+    assert_totals(&h, 8, None);
+    // A rule that overlaps the suggestion: counted once, from the files themselves; the
+    // suggestion (a different pattern) is still offered.
+    h.state_mut().pack.exclude = "ExampleGame/Saved/Logs\n".into();
+    h.run_steps(2);
+    assert_totals(&h, 7, Some("1 file · 20.0 KB"));
+    assert!(has(&h, "Leave out ExampleGame/Saved"));
+    h.get_by_label("Leave out ExampleGame/Saved").click();
+    h.run_steps(2);
+    assert_totals(&h, 6, Some("2 files · 25.0 KB"));
+    // A rule that matches nothing is still listed, and leaves the totals alone.
+    h.state_mut().pack.exclude = "NoSuchFolder\n".into();
+    h.run_steps(2);
+    assert!(has(&h, "Undo leaving out NoSuchFolder"));
+    assert_totals(&h, 8, None);
+    // Editing the rules by hand keeps the totals in step.
+    h.state_mut().pack.exclude = "Manual.txt\n".into();
+    h.run_steps(2);
+    assert_totals(&h, 7, Some("1 file · 2.93 KB"));
+}
+
+/// Tabs until `label` has the keyboard, then checks it was scrolled into the window.
+fn tab_into_view(h: &mut Harness<'static, App>, label: &str, height: f32) {
+    let mut reached = false;
+    for _ in 0..60 {
+        h.key_press(egui::Key::Tab);
+        h.run_steps(2);
+        if h.get_by_label(label).is_focused() {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "Tab never reached {label}");
+    h.run_steps(4);
+    let r = h.get_by_label(label).rect();
+    assert!(
+        r.top() >= 0.0 && r.bottom() <= height,
+        "{label} out of view: {r:?}"
+    );
+}
+
+#[test]
+fn the_main_actions_are_reached_by_keyboard_in_the_smallest_window() {
+    let t = tempfile::tempdir().unwrap();
+    // Install, with the folder block and both consequence lines above the action.
+    let shared = shared_game(t.path());
+    drop(shared.sharing);
+    let steam = make_steam(&t.path().join("Library on a drive with a long folder name"));
+    let mut h = harness_with(
+        App::new(env(t.path(), Some(steam.root.clone()), None)),
+        [560.0, 400.0],
+        egui::Theme::Light,
+    );
+    h.state_mut().go(Screen::Install);
+    h.state_mut().install.set_store(&shared.store);
+    frames_until(&mut h, 60, "the space check", |a| {
+        !a.install.working() && matches!(&a.install.space, Op::Done(_))
+    });
+    h.run_steps(2);
+    assert!(has(&h, "Install into this folder"));
+    tab_into_view(&mut h, "Install now", 400.0);
+
+    // Prepare, with a rule left out and the totals above the action.
+    let src = t.path().join("game");
+    make_game(&src);
+    let mut h = prepare_on(t.path(), &src, [560.0, 400.0]);
+    h.state_mut().pack.store = t.path().join("copy").display().to_string();
+    h.get_by_label("Leave out ExampleGame/Saved")
+        .click_accesskit();
+    h.run_steps(2);
+    assert_totals(&h, 6, Some("2 files · 25.0 KB"));
+    tab_into_view(&mut h, "Prepare game", 400.0);
+}
+
+#[test]
+fn prepare_without_suggestions_and_with_many() {
+    let t = tempfile::tempdir().unwrap();
+    // Nothing to suggest.
+    let plain = t.path().join("plain");
+    std::fs::create_dir_all(plain.join("Data")).unwrap();
+    std::fs::write(plain.join("Data/a.bin"), b"a").unwrap();
+    std::fs::write(plain.join("game.exe"), b"b").unwrap();
+    let h = prepare_on(t.path(), &plain, SIZE);
+    assert!(has(
+        &h,
+        "No more suggestions. Check for personal files before sharing."
+    ));
+    assert_totals(&h, 2, None);
+
+    // Nine suggestions: eight in view, the ninth (the smallest) under a closed
+    // disclosure; one with a long folder name that wraps beside its action.
+    let many = t.path().join("many");
+    let long = "A folder name long enough to need more than one line in a narrow window";
+    let mut dirs: Vec<String> = (1..=8).map(|i| format!("Part{i}/Logs")).collect();
+    dirs.insert(0, format!("{long}/Saved"));
+    for (i, d) in dirs.iter().enumerate() {
+        std::fs::create_dir_all(many.join(d)).unwrap();
+        std::fs::write(many.join(d).join("f.txt"), vec![0u8; 1000 * (20 - i)]).unwrap();
+    }
+    std::fs::write(many.join("game.exe"), b"x").unwrap();
+    let mut h = prepare_on(t.path(), &many, [560.0, 760.0]);
+    let ninth = "Leave out Part8/Logs";
+    for d in &dirs[..8] {
+        assert!(has(&h, &format!("Leave out {d}")), "{d}");
+    }
+    assert!(!has(&h, ninth));
+    assert!(has(&h, "More suggestions (1)"));
+    assert_eq!(expanded(&h, "More suggestions (1)"), Some(false));
+    let row = h.get_by_label(&format!("Leave out {long}/Saved")).rect();
+    assert!(
+        row.right() <= 560.0,
+        "the action stays in the window: {row:?}"
+    );
+    click(&mut h, "More suggestions (1)");
+    h.run_steps(12);
+    assert_eq!(expanded(&h, "More suggestions (1)"), Some(true));
+    assert!(has(&h, ninth));
+    assert_totals(&h, 10, None);
+    // Leaving the hidden one out works the same way.
+    click(&mut h, ninth);
+    h.run_steps(2);
+    assert!(h.state().pack.exclude.contains("Part8/Logs"));
+    assert!(!has(&h, "More suggestions (1)"));
+    assert_totals(&h, 9, Some("1 file · 11.7 KB"));
+}
+
+#[test]
+fn prepare_totals_leave_skipped_files_apart() {
+    use std::os::windows::ffi::OsStringExt;
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("game");
+    make_game(&src);
+    // A name that isn't valid Unicode: the scan skips it.
+    let bad = std::ffi::OsString::from_wide(&[0xD800, 'x' as u16]);
+    std::fs::write(src.join(bad), b"?").unwrap();
+    let h = prepare_on(t.path(), &src, SIZE);
+    assert!(has(&h, "1 file couldn't be read"));
+    assert_totals(&h, 8, None);
+}
+
+#[test]
+fn prepare_from_an_existing_copy_counts_the_copy() {
+    let t = tempfile::tempdir().unwrap();
+    let shared = shared_game(t.path());
+    drop(shared.sharing);
+    let mut h = harness(App::new(env(t.path(), None, None)));
+    h.state_mut().go(Screen::Pack);
+    h.run_steps(2);
+    assert!(has(&h, "Choose a game folder to check for personal files."));
+    click(&mut h, "Prepare from an existing copy");
+    click(&mut h, "Use an existing copy");
+    h.run_steps(2);
+    assert!(has(
+        &h,
+        "Choose an existing copy to check for personal files."
+    ));
+    h.state_mut().pack.clean_src = shared.store.display().to_string();
+    frames_until(&mut h, 60, "the scan", |a| !a.pack.working());
+    h.run_steps(2);
+    // The copy was made without ExampleGame/Saved: six files.
+    assert_totals(&h, 6, None);
+}
+
+#[test]
+fn compression_cost_shows_before_starting() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("game");
+    make_game(&src);
+    let mut h = prepare_on(t.path(), &src, SIZE);
+    let count = |h: &Harness<'static, App>, text: &str| h.query_all_by_label(text).count();
+    // Closed: the chosen cost only, under the heading.
+    for p in Preset::ALL {
+        h.state_mut().pack.preset = p;
+        h.run_steps(2);
+        let title = format!("Compression · {}", p.label());
+        assert_eq!(expanded(&h, &title), Some(false));
+        assert_eq!(count(&h, p.cost()), 1, "{p:?}");
+        for other in Preset::ALL.into_iter().filter(|&o| o != p) {
+            assert_eq!(count(&h, other.cost()), 0, "{other:?} while {p:?}");
+        }
+        let heading = h.get_by_label(&title).rect();
+        let cost = h.get_by_label(p.cost()).rect();
+        assert!(
+            (cost.top() - heading.bottom() - 4.0).abs() < 1.0,
+            "4 under: {heading:?} {cost:?}"
+        );
+    }
+    // Open: each sentence once, under its own choice.
+    h.state_mut().pack.preset = Preset::Balanced;
+    h.run_steps(2);
+    click(&mut h, "Compression · Balanced (recommended)");
+    h.run_steps(12);
+    assert_eq!(
+        expanded(&h, "Compression · Balanced (recommended)"),
+        Some(true)
+    );
+    for p in Preset::ALL {
+        assert_eq!(count(&h, p.cost()), 1, "{p:?}");
+    }
+    assert_eq!(
+        Preset::Fast.cost(),
+        "Fastest to prepare. Your friend gets the largest download."
+    );
+
+    // Reopening with Smallest saved: its cost is in view without opening anything.
+    let saved = t.path().join("settings").join("app.json");
+    std::fs::create_dir_all(saved.parent().unwrap()).unwrap();
+    std::fs::write(&saved, r#"{"preset":"Smallest"}"#).unwrap();
+    let mut h = harness(App::new(env(t.path(), None, None)));
+    h.state_mut().go(Screen::Pack);
+    h.run_steps(2);
+    assert!(has(&h, "Compression · Smallest"));
+    assert!(has(&h, Preset::Smallest.cost()));
+}
+
 // ---------------------------------------------------------------------------- Screenshots
 
 /// A job that reports steady progress until dropped (for "running" screenshots): a
@@ -1412,18 +1872,19 @@ fn main_set(out: &Path, th: egui::Theme) {
     frames_until(&mut h, 60, "scan", |a| !a.pack.working());
     h.state_mut().pack.store = t.path().join("store2").display().to_string();
     shot(&mut h, out, "pack-1-idle");
-    h.get_by_label("Leave out ExampleGame/Saved").click();
+    h.get_by_label("Leave out ExampleGame/Saved")
+        .click_accesskit();
     h.run_steps(2);
-    h.get_by_label("Edit exclusions").click();
+    h.get_by_label("Edit exclusions").click_accesskit();
     h.run_steps(1);
     h.get_by_label("Compression · Balanced (recommended)")
-        .click();
+        .click_accesskit();
     h.run_steps(2);
     shot(&mut h, out, "pack-5-advanced");
-    h.get_by_label("Edit exclusions").click();
+    h.get_by_label("Edit exclusions").click_accesskit();
     h.run_steps(1);
     h.get_by_label("Compression · Balanced (recommended)")
-        .click();
+        .click_accesskit();
     h.run_steps(2);
     let src_bytes: u64 = common::GAME.iter().map(|(_, n)| *n as u64).sum();
     h.state_mut().pack.run = Op::Running(fake_job("ingest", src_bytes, 8));
@@ -1452,7 +1913,7 @@ fn main_set(out: &Path, th: egui::Theme) {
     shot(&mut h, out, "pack-3-error");
     h.state_mut().pack.run = Op::Idle;
     h.run_steps(2);
-    h.get_by_label("Prepare game").click();
+    h.get_by_label("Prepare game").click_accesskit();
     frames_until(&mut h, 120, "pack", |a| !a.pack.running());
     shot(&mut h, out, "pack-4-done");
 
@@ -1628,6 +2089,126 @@ fn home_set(out: &Path, th: egui::Theme) {
     }
 }
 
+/// Install and Prepare, the two forms of round 2, at one size: from the top and
+/// scrolled to the main action. Names start with `tag` (the size).
+fn forms_set(out: &Path, size: [f32; 2], tag: &str, th: egui::Theme) {
+    std::fs::create_dir_all(out).unwrap();
+    let t = tempfile::tempdir().unwrap();
+    let shared = shared_game(t.path());
+    drop(shared.sharing);
+    let deep = t
+        .path()
+        .join("Games on the second drive with a long folder name")
+        .join("SteamLibrary for everything installed this year");
+    let steam = make_steam(&deep);
+    let mut h = harness_with(
+        App::new(env(t.path(), Some(steam.root.clone()), None)),
+        size,
+        th,
+    );
+    let both = |h: &mut Harness<'static, App>, name: &str, bottom: &str| {
+        shot(h, out, &format!("{tag}-{name}-top"));
+        h.get_by_label(bottom).scroll_to_me();
+        h.run_steps(4);
+        shot(h, out, &format!("{tag}-{name}-bottom"));
+        h.state_mut().go(Screen::Home);
+        h.run_steps(1);
+    };
+    let checked = |h: &mut Harness<'static, App>, dest: &Path| {
+        let want = dest.to_path_buf();
+        frames_until(h, 60, "the space check", move |a| {
+            !a.install.working() && matches!(&a.install.space, Op::Done(s) if s.dest == want)
+        });
+    };
+
+    // Install: the Steam match, another folder, low and unknown space, stopped.
+    h.state_mut().install.set_store(&shared.store);
+    h.state_mut().go(Screen::Install);
+    checked(&mut h, &steam.game_dir);
+    both(&mut h, "install-1-match", "Install now");
+    let other = t.path().join("Games").join("Other Game");
+    h.state_mut().install.set_dest(&other);
+    h.state_mut().go(Screen::Install);
+    checked(&mut h, &other);
+    both(&mut h, "install-2-other-folder", "Install now");
+    h.state_mut().install.set_dest(&steam.game_dir);
+    h.state_mut().go(Screen::Install);
+    checked(&mut h, &steam.game_dir);
+    for (name, free) in [
+        ("install-3-low-space", Some(1)),
+        ("install-4-unknown-space", None),
+    ] {
+        if let Op::Done(s) = &mut h.state_mut().install.space {
+            s.free = free;
+        }
+        h.state_mut().go(Screen::Install);
+        both(&mut h, name, "Install now");
+    }
+    if let Op::Done(s) = &mut h.state_mut().install.space {
+        s.free = Some(u64::MAX);
+    }
+    h.state_mut().install.run = Op::Cancelled;
+    h.state_mut().go(Screen::Install);
+    both(&mut h, "install-5-stopped", "Continue installing");
+    h.state_mut().install.run = Op::Idle;
+
+    // Prepare: nothing left out, the suggestion left out, each compression choice.
+    h.state_mut().pack.src = shared.src.display().to_string();
+    h.state_mut().go(Screen::Pack);
+    frames_until(&mut h, 60, "the scan", |a| !a.pack.working());
+    h.state_mut().pack.store = t.path().join("store2").display().to_string();
+    both(&mut h, "pack-1-nothing-left-out", "Prepare game");
+    h.state_mut().go(Screen::Pack);
+    h.run_steps(2);
+    h.get_by_label("Leave out ExampleGame/Saved")
+        .click_accesskit();
+    h.run_steps(2);
+    both(&mut h, "pack-2-left-out", "Prepare game");
+    for p in Preset::ALL {
+        h.state_mut().pack.preset = p;
+        h.state_mut().go(Screen::Pack);
+        h.run_steps(2);
+        h.get_by_label("Prepare game").scroll_to_me();
+        h.run_steps(4);
+        shot(
+            &mut h,
+            out,
+            &format!("{tag}-pack-3-{:?}-closed", p).to_lowercase(),
+        );
+    }
+    h.state_mut().pack.preset = Preset::Balanced;
+    h.run_steps(2);
+    click(&mut h, "Compression · Balanced (recommended)");
+    h.get_by_label("Prepare game").scroll_to_me();
+    h.run_steps(4);
+    shot(&mut h, out, &format!("{tag}-pack-4-compression-open"));
+    click(&mut h, "Compression · Balanced (recommended)");
+
+    // Nine suggestions, one with a long folder name.
+    let many = t.path().join("many");
+    let long = "A folder name long enough to need more than one line in a narrow window";
+    let mut dirs: Vec<String> = (1..=8).map(|i| format!("Part{i}/Logs")).collect();
+    dirs.insert(0, format!("{long}/Saved"));
+    for (i, d) in dirs.iter().enumerate() {
+        std::fs::create_dir_all(many.join(d)).unwrap();
+        std::fs::write(many.join(d).join("f.txt"), vec![0u8; 1000 * (20 - i)]).unwrap();
+    }
+    h.state_mut().pack.exclude.clear();
+    h.state_mut().pack.src = many.display().to_string();
+    h.state_mut().go(Screen::Pack);
+    frames_until(&mut h, 60, "the scan", |a| !a.pack.working());
+    both(&mut h, "pack-5-nine-suggestions", "More suggestions (1)");
+
+    // From an existing copy.
+    h.state_mut().go(Screen::Pack);
+    h.run_steps(2);
+    click(&mut h, "Prepare from an existing copy");
+    click(&mut h, "Use an existing copy");
+    h.state_mut().pack.clean_src = shared.store.display().to_string();
+    frames_until(&mut h, 60, "the scan", |a| !a.pack.working());
+    both(&mut h, "pack-6-existing-copy", "Create new copy");
+}
+
 #[test]
 #[ignore = "writes PNG files; run with TENFOLD_SHOTS=<dir>"]
 fn screenshots() {
@@ -1641,4 +2222,12 @@ fn screenshots() {
     small_set(&out.join("small-dark"), egui::Theme::Dark);
     home_set(&out.join("home-widths"), egui::Theme::Light);
     home_set(&out.join("home-widths-dark"), egui::Theme::Dark);
+    for (th, dir) in [
+        (egui::Theme::Light, "forms"),
+        (egui::Theme::Dark, "forms-dark"),
+    ] {
+        forms_set(&out.join(dir), [560.0, 400.0], "560x400", th);
+        forms_set(&out.join(dir), [800.0, 720.0], "800", th);
+        forms_set(&out.join(dir), [980.0, 720.0], "980", th);
+    }
 }
