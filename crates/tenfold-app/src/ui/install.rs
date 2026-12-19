@@ -76,6 +76,11 @@ pub struct InstallScreen {
     space_checks: u32,
     /// The failed install's full drive already dropped the old space figures.
     space_dropped: bool,
+    /// The folder of an unfinished install of this copy (reopened for review: nothing
+    /// is written until Continue installing).
+    pub continuing: Option<PathBuf>,
+    /// Install now was chosen and is about to start.
+    requested: Option<(PathBuf, PathBuf)>,
 }
 
 impl InstallScreen {
@@ -92,18 +97,39 @@ impl InstallScreen {
     }
 
     pub fn running(&self) -> bool {
-        self.run.running()
+        self.run.running() || self.requested.is_some()
     }
 
     pub fn working(&self) -> bool {
-        self.inspect.running()
-            || self.space.running()
-            || self.run.running()
-            || self.delete.running()
+        self.inspect.running() || self.space.running() || self.running() || self.delete.running()
+    }
+
+    /// The install asked for: copy and folder (the app records it, then calls
+    /// [`InstallScreen::begin`]).
+    pub fn requested(&self) -> Option<&(PathBuf, PathBuf)> {
+        self.requested.as_ref()
+    }
+
+    /// Start the install asked for.
+    pub fn begin(&mut self) {
+        if let Some((store, dest)) = self.requested.take() {
+            self.run.start("install", move |s| {
+                let r = ops::install(&store, &dest, &*s)?;
+                Ok((r, dest))
+            });
+        }
     }
 
     pub fn cancel(&self) {
         self.run.cancel();
+    }
+
+    /// Reviewing an unfinished install: nothing ran in this session and the folder is
+    /// still the one it was installing into (another folder is a new install).
+    pub fn continues(&self) -> bool {
+        matches!(self.run, Op::Idle)
+            && self.continuing.is_some()
+            && path_of(&self.dest).as_deref() == self.continuing.as_deref()
     }
 
     /// How many free-space checks have started (a new one runs after a full drive).
@@ -302,6 +328,26 @@ impl InstallScreen {
                         ui,
                         "Files already installed are still there. Continue to finish the installation.",
                     );
+                });
+                ui.add_space(widgets::SMALL_GAP);
+            }
+            _ if self.continues() => {
+                let dest = self.continuing.clone().unwrap_or_default();
+                // A folder whose drive is not there (unplugged) can't be continued yet.
+                let drive_gone = dest.ancestors().last().is_some_and(|root| !root.is_dir());
+                let (tone, next) = if drive_gone {
+                    (
+                        Tone::Warning,
+                        "Reconnect the drive or choose another folder.",
+                    )
+                } else {
+                    (
+                        Tone::Info,
+                        "Files already installed are still there. Continue to finish the installation.",
+                    )
+                };
+                widgets::status(ui, tone, "Installation unfinished", |ui| {
+                    widgets::body2(ui, next);
                 });
                 ui.add_space(widgets::SMALL_GAP);
             }
@@ -566,7 +612,7 @@ impl InstallScreen {
         if !target_shown {
             ui.add_space(widgets::SMALL_GAP);
         }
-        let label = if matches!(self.run, Op::Failed(_) | Op::Cancelled) {
+        let label = if matches!(self.run, Op::Failed(_) | Op::Cancelled) || self.continues() {
             "Continue installing"
         } else {
             "Install now"
@@ -574,10 +620,9 @@ impl InstallScreen {
         if widgets::primary(ui, label, can_start) {
             if let (Some(store), Some(dest)) = (path_of(&self.store), path_of(&self.dest)) {
                 self.show_detail = false;
-                self.run.start("install", move |s| {
-                    let r = ops::install(&store, &dest, &*s)?;
-                    Ok((r, dest))
-                });
+                // The app records the install first, then starts it (`begin`).
+                self.requested = Some((store, dest));
+                ui.ctx().request_repaint();
             }
         }
         if path_of(&self.dest).is_none() {

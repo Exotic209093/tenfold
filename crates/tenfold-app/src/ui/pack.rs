@@ -32,6 +32,12 @@ pub enum Made {
     Cleaned(Cleaned),
 }
 
+/// The plan of the pack or clean last started, for the app's records.
+pub enum StartedPlan {
+    Pack(PackPlan),
+    Clean(CleanPlan),
+}
+
 /// Suggestions shown before "More suggestions".
 const SHOWN_SUGGESTIONS: usize = 8;
 
@@ -59,6 +65,8 @@ pub struct PackScreen {
     excluded: Option<Excluded>,
     /// The running job's latest progress (read once per frame).
     progress: Option<Report>,
+    /// The plan of the run last started (taken by the app when it finishes).
+    pub started: Option<StartedPlan>,
 }
 
 impl PackScreen {
@@ -78,6 +86,7 @@ impl PackScreen {
             show_detail: false,
             excluded: None,
             progress: None,
+            started: None,
         }
     }
 
@@ -607,6 +616,7 @@ impl PackScreen {
                             unreal: self.unreal,
                         };
                         self.show_detail = false;
+                        self.started = Some(StartedPlan::Pack(plan.clone()));
                         self.run.start("pack", move |s| {
                             Ok((Made::Packed(ops::pack(&plan, s)?), store))
                         });
@@ -628,6 +638,7 @@ impl PackScreen {
                             exclude: patterns,
                         };
                         self.show_detail = false;
+                        self.started = Some(StartedPlan::Clean(plan.clone()));
                         self.run.start("clean", move |s| {
                             Ok((Made::Cleaned(ops::clean(&plan, s)?), dst))
                         });

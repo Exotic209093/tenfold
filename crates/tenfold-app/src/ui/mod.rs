@@ -13,6 +13,7 @@ mod download;
 mod install;
 mod pack;
 mod share;
+mod startup;
 pub mod theme;
 mod verify;
 pub mod widgets;
@@ -26,7 +27,8 @@ use eframe::egui::{
 };
 
 use crate::icons::Icon;
-use crate::settings::Settings;
+use crate::library::Opening;
+use crate::settings::{SaveWarning, Settings, SettingsFile};
 
 pub use download::DownloadScreen;
 pub use install::InstallScreen;
@@ -141,8 +143,17 @@ pub struct App {
     pub verify: VerifyScreen,
     /// Settings as last saved, to save only on change.
     saved: Settings,
-    /// The finished download last seen (to record it once, not every frame).
-    seen_download: Option<PathBuf>,
+    /// The one writer of the settings file.
+    file: SettingsFile,
+    /// What the saved settings say to pick up (first screen, Home's line).
+    opening: Opening,
+    /// Which record hooks have fired.
+    seen: startup::Seen,
+    /// The screen the window opened on, and whether another has been shown since.
+    first_screen: Screen,
+    left_first: bool,
+    /// The settings panel's technical details are open.
+    notice_detail: bool,
     styled: bool,
     /// The user asked to close while something runs: asking whether to.
     confirm_close: bool,
@@ -156,38 +167,38 @@ pub struct App {
 
 impl App {
     pub fn new(env: Env) -> Self {
-        let settings = env
-            .settings_path
-            .as_deref()
-            .map(Settings::load)
-            .unwrap_or_default();
+        // An unfinished download first; else an unfinished install (for review) or a
+        // download waiting to be installed; else Home (also after a finished install).
+        let start = startup::start(env.settings_path.clone());
         let mut download = DownloadScreen::new(env.download_base.clone());
-        if let Some(p) = &settings.download {
-            download.flow.resume(p);
-        }
         let mut install = InstallScreen::default();
-        if let Some(s) = &settings.downloaded_store {
-            install.set_store(s);
-        }
+        startup::prepare_screens(
+            &start,
+            env.download_base.clone(),
+            &mut download,
+            &mut install,
+        );
+        let startup::Start {
+            file,
+            settings,
+            opening,
+            screen,
+        } = start;
         let mut share = ShareScreen::new(env.cloudflared.is_some());
         if let Some(s) = &settings.packed_store {
             share.store = s.display().to_string();
         }
         let pack = PackScreen::new(settings.preset);
         let picker = Picker::new(env.dialogs);
-        // An unfinished download first; else a finished one waiting to be installed;
-        // else the choice of what to do.
-        let screen = if settings.download.is_some() {
-            Screen::Download
-        } else if settings.downloaded_store.is_some() {
-            Screen::Install
-        } else {
-            Screen::Home
-        };
         Self {
             screen,
             saved: settings.clone(),
-            seen_download: None,
+            file,
+            opening,
+            seen: startup::Seen::default(),
+            first_screen: screen,
+            left_first: false,
+            notice_detail: false,
             settings,
             env,
             picker,
@@ -208,7 +219,11 @@ impl App {
     pub fn busy(&self) -> Vec<&'static str> {
         let mut why = Vec::new();
         if self.download.active() {
-            why.push("Your download will pause and continue when you reopen tenfold.");
+            why.push(if self.remembers() {
+                "Your download will pause and continue when you reopen tenfold."
+            } else {
+                "Your download will stop. tenfold can't remember it, so paste the link again next time."
+            });
         }
         if self.share.active() {
             why.push("Your link will stop working. You'll need to send a new one next time.");
@@ -228,7 +243,15 @@ impl App {
     /// The window was asked to close: ask first if something runs. Returns true when
     /// the close is to be held back.
     pub fn ask_to_close(&mut self) -> bool {
-        if self.closing || self.busy().is_empty() {
+        if self.closing {
+            return false;
+        }
+        // Unsaved changes: one more try, and say so if it fails too.
+        if matches!(self.file.warning(), Some(SaveWarning::SaveFailed { .. })) {
+            self.retry_saving();
+        }
+        let unsaved = matches!(self.file.warning(), Some(SaveWarning::SaveFailed { .. }));
+        if self.busy().is_empty() && !unsaved {
             return false;
         }
         self.confirm_close = true;
@@ -298,6 +321,7 @@ impl App {
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
                             ui.set_width(col);
+                            self.settings_notice(ui);
                             self.screen_ui(ui);
                         });
                     });
@@ -394,33 +418,13 @@ impl App {
 
     fn tick(&mut self) {
         self.download.tick();
-        let finished = self.download.flow.finished().map(PathBuf::from);
-        if finished != self.seen_download {
-            if finished.is_some() {
-                self.settings.downloaded_store = finished.clone();
-            }
-            self.seen_download = finished;
-        }
         self.settings.download = self.download.flow.pending();
         self.install.tick(&self.env);
         self.pack.tick();
-        if let Some(store) = self.pack.finished_store() {
-            self.settings.packed_store = Some(store);
-        }
+        self.record_work();
         self.settings.preset = self.pack.preset;
         self.share.tick();
         self.verify.tick();
-    }
-
-    fn save_settings(&mut self) {
-        if self.settings == self.saved {
-            return;
-        }
-        if let Some(p) = &self.env.settings_path {
-            // Best effort: a failure only loses the resume hint.
-            let _ = self.settings.save(p);
-        }
-        self.saved = self.settings.clone();
     }
 
     fn wordmark(ui: &mut Ui) {
@@ -560,6 +564,7 @@ impl App {
             });
             ui.add_space(16.0);
         }
+        self.home_line(ui);
 
         widgets::card(ui, |ui| {
             let go = choice(
@@ -688,6 +693,21 @@ impl App {
                 ui.add_space(8.0);
                 if why.is_empty() {
                     widgets::body2(ui, "All work has finished.");
+                }
+                if matches!(self.file.warning(), Some(SaveWarning::SaveFailed { .. })) {
+                    ui.horizontal_top(|ui| {
+                        widgets::icon(ui, Icon::AlertTriangle, 18.0, p.warning);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Your latest changes couldn't be saved. tenfold won't \
+                                     remember them after closing.",
+                                )
+                                .color(p.text),
+                            )
+                            .wrap(),
+                        );
+                    });
                 }
                 for w in &why {
                     ui.horizontal_top(|ui| {

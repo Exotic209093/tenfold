@@ -28,6 +28,8 @@ pub struct DownloadScreen {
     paused_fresh: bool,
     /// The last frame showed a failed link (to focus the field once when it fails).
     link_failed: bool,
+    /// The settings are being saved, so closing keeps the download for next time.
+    pub remembers: bool,
 }
 
 impl DownloadScreen {
@@ -41,6 +43,7 @@ impl DownloadScreen {
             edit_folder: false,
             paused_fresh: false,
             link_failed: false,
+            remembers: true,
         }
     }
 
@@ -456,7 +459,14 @@ impl DownloadScreen {
             self.flow.pause();
         }
         ui.add_space(8.0);
-        widgets::body2(ui, "You can close tenfold and continue when you reopen it.");
+        widgets::body2(
+            ui,
+            if self.remembers {
+                "You can close tenfold and continue when you reopen it."
+            } else {
+                "Keep tenfold open until the download finishes. It can't remember your place."
+            },
+        );
         ui.add_space(8.0);
         let current = self
             .progress
