@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use eframe::egui::{Key, RichText, Ui};
 
+use super::limit::{self, Direction, LimitEditor};
 use super::theme::{palette, semibold, size};
 use super::widgets::{self, Field, Look, Picker, Report, Steps, Tone};
 use crate::download::{default_base_dir, Download, Prepared, Stage};
@@ -28,11 +29,16 @@ pub struct DownloadScreen {
     paused_fresh: bool,
     /// The last frame showed a failed link (to focus the field once when it fails).
     link_failed: bool,
+    /// The settings are being saved, so closing keeps the download for next time.
+    pub remembers: bool,
+    /// The download speed limit (the app keeps it in step with Settings).
+    pub limit: LimitEditor,
 }
 
 impl DownloadScreen {
     pub fn new(base: PathBuf) -> Self {
         Self {
+            limit: LimitEditor::new(Direction::Download, "download", None),
             flow: Download::new(base),
             message: None,
             show_detail: false,
@@ -41,7 +47,13 @@ impl DownloadScreen {
             edit_folder: false,
             paused_fresh: false,
             link_failed: false,
+            remembers: true,
         }
+    }
+
+    /// The running download's latest progress.
+    pub fn progress(&self) -> Option<&tenfold_store::Progress> {
+        self.progress.as_ref().map(|(p, _, _)| p)
     }
 
     /// Downloading, checking, or waiting to retry.
@@ -456,7 +468,19 @@ impl DownloadScreen {
             self.flow.pause();
         }
         ui.add_space(8.0);
-        widgets::body2(ui, "You can close tenfold and continue when you reopen it.");
+        // Not while the downloaded files are checked: nothing is transferred then.
+        if !checking {
+            limit::disclosure(ui, "dl-limit", &mut self.limit);
+            ui.add_space(8.0);
+        }
+        widgets::body2(
+            ui,
+            if self.remembers {
+                "You can close tenfold and continue when you reopen it."
+            } else {
+                "Keep tenfold open until the download finishes. It can't remember your place."
+            },
+        );
         ui.add_space(8.0);
         let current = self
             .progress
@@ -496,6 +520,8 @@ impl DownloadScreen {
                 self.another_link();
             }
         });
+        ui.add_space(8.0);
+        limit::disclosure(ui, "dl-limit", &mut self.limit);
         ui.add_space(8.0);
         let link = self.flow.link.clone();
         widgets::disclosure(ui, "dl-details", "Download details", None, |ui| {
@@ -552,6 +578,9 @@ impl DownloadScreen {
                     self.flow.pause();
                 }
             });
+            if has_prepared {
+                limit::disclosure(ui, "dl-limit", &mut self.limit);
+            }
             widgets::disclosure(ui, "dl-retry", "Technical details", None, |ui| {
                 widgets::helper(ui, format!("Attempt {attempt}. {}", error.summary));
                 widgets::technical(ui, &error.detail, &mut self.show_detail);

@@ -6,7 +6,9 @@
 //! tested on every OS. The window ([`ui`], egui) and the Win32 calls ([`win`]) are
 //! Windows-only, like the program itself.
 
+pub mod attention;
 pub mod download;
+pub mod drafts;
 pub mod errors;
 pub mod estimate;
 pub mod eta;
