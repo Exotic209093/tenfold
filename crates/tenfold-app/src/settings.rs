@@ -40,8 +40,9 @@ pub const MAX_FILE_BYTES: u64 = 4 << 20;
 /// when a new one is added).
 pub const MAX_RECORDS: usize = 100;
 
-/// A download that has not finished: resumed when the app opens again.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// A download that has not finished: resumed when the app opens again. The link is a
+/// secret (it grants access to the owner's copy): `Debug` shows it redacted.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingDownload {
     /// The manifest URL.
     pub url: String,
@@ -49,6 +50,16 @@ pub struct PendingDownload {
     /// Paused by the user: shown ready to resume, not resumed on its own.
     #[serde(default)]
     pub paused: bool,
+}
+
+impl fmt::Debug for PendingDownload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingDownload")
+            .field("url", &tenfold_share::redact_url(&self.url))
+            .field("dir", &self.dir)
+            .field("paused", &self.paused)
+            .finish()
+    }
 }
 
 /// Keys this version does not know, kept as they were so a newer version's settings
@@ -216,7 +227,12 @@ impl Settings {
             prefix: "",
         };
         let prepared = r.take_list("prepared", PreparedRecord::is_valid);
-        let downloads = r.take_list("downloads", DownloadRecord::is_valid);
+        let mut downloads: Vec<DownloadRecord> = r.take_list("downloads", DownloadRecord::is_valid);
+        // Records never keep a share link (an earlier format did): not even as an
+        // unknown key carried along.
+        for d in &mut downloads {
+            d.unknown.0.remove("url");
+        }
         let installs = r.take_list("installs", InstallRecord::is_valid);
         let download = download.filter(|p: &PendingDownload| {
             let ok = valid_path(&p.dir).is_ok() && !p.url.is_empty();
@@ -613,6 +629,12 @@ impl Preferences {
                      setting to let tenfold look for it.",
                 ));
             }
+            if !is_cloudflared_name(p) {
+                return Err(err(
+                    Field::Cloudflared,
+                    "Choose cloudflared.exe or use Find automatically.",
+                ));
+            }
         }
         self.cloudflared = exe;
         Ok(())
@@ -691,6 +713,51 @@ fn check_limit(field: Field, kib: Option<u32>) -> Result<(), SettingError> {
     }
 }
 
+/// Whether `p` names the tunnel helper: `cloudflared.exe` (any case) on Windows,
+/// `cloudflared` elsewhere.
+pub fn is_cloudflared_name(p: &Path) -> bool {
+    let want = if cfg!(windows) {
+        "cloudflared.exe"
+    } else {
+        "cloudflared"
+    };
+    p.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(want))
+}
+
+/// A plain name for a value named in [`LoadProblem::Reset`] (for "We reset these
+/// invalid settings: …"): the Settings screen's label, or for a dropped record what it
+/// was ("a remembered install").
+pub fn friendly_name(key: &str) -> String {
+    let base = key.split('[').next().unwrap_or(key);
+    let record = key.contains('[');
+    let name = match base {
+        "preferences.appearance" => "Appearance",
+        "preferences.download_folder" => "Default download folder",
+        "preferences.connections" => "Download connections",
+        "preferences.download_limit_kib" => "Download speed limit",
+        "preferences.upload_limit_kib" => "Upload speed limit",
+        "preferences.keep_awake_downloading" => "Keep this PC awake while downloading",
+        "preferences.keep_awake_sharing" => "Keep this PC awake while sharing",
+        "preferences.cloudflared" => "Internet sharing helper",
+        "preferences.notify_when_done" => "Flash the taskbar when a long job finishes",
+        "preferences" => "All settings on the Settings screen",
+        "preset" => "Compression",
+        "download" => "The unfinished download",
+        "downloaded_store" => "The last downloaded copy",
+        "packed_store" => "The last prepared copy",
+        "prepared" if record => "A remembered prepared copy",
+        "downloads" if record => "A remembered download",
+        "installs" if record => "A remembered install",
+        "prepared" => "Remembered prepared copies",
+        "downloads" => "Remembered downloads",
+        "installs" => "Remembered installs",
+        _ => "Another setting",
+    };
+    name.to_string()
+}
+
 /// A path the settings may hold: absolute, not too long, no NUL.
 pub fn valid_path(p: &Path) -> Result<(), String> {
     let s = p.as_os_str().to_string_lossy();
@@ -704,6 +771,129 @@ pub fn valid_path(p: &Path) -> Result<(), String> {
         return Err("Use a full path that starts with a drive, like D:\\Games.".into());
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------- Saving
+
+/// The one writer of the settings file: the app keeps a single `SettingsFile` and saves
+/// every change through it (it takes `&mut self`, so saves never overlap). It refuses
+/// to write when loading found the file unsafe to overwrite
+/// ([`LoadProblem::Unreadable`]), remembers a failed save so the window can keep a
+/// warning up and offer **Retry saving**, and writes the whole [`Settings`], so keys
+/// from a newer version ([`Unknown`]) are kept.
+#[derive(Debug)]
+pub struct SettingsFile {
+    path: Option<PathBuf>,
+    problem: Option<LoadProblem>,
+    may_save: bool,
+    /// What the file holds now, as far as this writer knows.
+    written: Option<Settings>,
+    failed: Option<String>,
+}
+
+/// What a save did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SaveOutcome {
+    Saved,
+    /// Same as what was last written: nothing to do.
+    Unchanged,
+    /// Not written: the file could not be read at start and must not be overwritten.
+    Refused,
+    /// No settings file location (no profile folder): nothing is remembered.
+    NoFile,
+    /// Writing failed; the warning stays until a save succeeds.
+    Failed(String),
+}
+
+/// A lasting warning for the window to keep visible (also on close).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SaveWarning {
+    /// The file could not be read at start: nothing will be saved this session.
+    /// Retrying is not offered.
+    WontSave { reason: String },
+    /// The last save failed: changes are in use but not saved. Offer **Retry saving**.
+    SaveFailed { reason: String },
+}
+
+impl SettingsFile {
+    /// Load the settings at `path` (see [`Settings::load_checked`]) and keep the writer
+    /// for them. Read [`SettingsFile::problem`] to tell the user what loading found.
+    pub fn open(path: Option<PathBuf>) -> (Self, Settings) {
+        let loaded = match &path {
+            Some(p) => Settings::load_checked(p),
+            None => Loaded {
+                settings: Settings::default(),
+                problem: None,
+            },
+        };
+        let may_save = loaded.may_save();
+        let known = may_save && path.is_some();
+        let file = Self {
+            path,
+            problem: loaded.problem,
+            may_save,
+            written: known.then(|| loaded.settings.clone()),
+            failed: None,
+        };
+        (file, loaded.settings)
+    }
+
+    /// What loading found (for the status panel), if anything.
+    pub fn problem(&self) -> Option<&LoadProblem> {
+        self.problem.as_ref()
+    }
+
+    /// Whether saves are written at all this session.
+    pub fn may_save(&self) -> bool {
+        self.may_save && self.path.is_some()
+    }
+
+    /// Save `s` if it differs from what was last written (or the last save failed).
+    pub fn save(&mut self, s: &Settings) -> SaveOutcome {
+        if self.failed.is_none() && self.written.as_ref() == Some(s) {
+            return SaveOutcome::Unchanged;
+        }
+        self.write(s)
+    }
+
+    /// Save `s` now, even if it looks unchanged (**Retry saving**).
+    pub fn retry(&mut self, s: &Settings) -> SaveOutcome {
+        self.write(s)
+    }
+
+    fn write(&mut self, s: &Settings) -> SaveOutcome {
+        let Some(path) = &self.path else {
+            return SaveOutcome::NoFile;
+        };
+        if !self.may_save {
+            return SaveOutcome::Refused;
+        }
+        match s.save(path) {
+            Ok(()) => {
+                self.written = Some(s.clone());
+                self.failed = None;
+                SaveOutcome::Saved
+            }
+            Err(e) => {
+                let reason = format!("{e:#}");
+                self.failed = Some(reason.clone());
+                SaveOutcome::Failed(reason)
+            }
+        }
+    }
+
+    /// The warning to keep visible, if any. While it is shown, the window should not
+    /// promise that work will be picked up after closing.
+    pub fn warning(&self) -> Option<SaveWarning> {
+        if let Some(LoadProblem::Unreadable { reason }) = &self.problem {
+            return Some(SaveWarning::WontSave {
+                reason: reason.clone(),
+            });
+        }
+        self.failed
+            .as_ref()
+            .map(|r| SaveWarning::SaveFailed { reason: r.clone() })
+    }
 }
 
 /// Where the settings file lives for this user.
@@ -914,6 +1104,68 @@ mod tests {
     }
 
     #[test]
+    fn reset_values_have_plain_names() {
+        assert_eq!(
+            friendly_name("preferences.connections"),
+            "Download connections"
+        );
+        assert_eq!(friendly_name("installs[3]"), "A remembered install");
+        assert_eq!(friendly_name("preset"), "Compression");
+        assert_eq!(friendly_name("preferences.from_v9"), "Another setting");
+    }
+
+    #[test]
+    fn the_guarded_writer_refuses_reports_and_retries() {
+        let t = tempfile::tempdir().unwrap();
+        // Unreadable at start: every save refused, a lasting warning, no retry.
+        let blocked = t.path().join("blocked.json");
+        fs::create_dir_all(&blocked).unwrap();
+        let (mut f, s) = SettingsFile::open(Some(blocked.clone()));
+        assert!(!f.may_save());
+        assert!(matches!(f.problem(), Some(LoadProblem::Unreadable { .. })));
+        assert_eq!(f.save(&s), SaveOutcome::Refused);
+        assert_eq!(f.retry(&s), SaveOutcome::Refused);
+        assert!(matches!(f.warning(), Some(SaveWarning::WontSave { .. })));
+        assert!(blocked.is_dir(), "left alone");
+
+        // A normal file with a key from a newer version.
+        let p = t.path().join("sub").join("app.json");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, br#"{"from_v9": [1], "preset": "Fast"}"#).unwrap();
+        let (mut f, mut s) = SettingsFile::open(Some(p.clone()));
+        assert!(f.may_save() && f.problem().is_none() && f.warning().is_none());
+        assert_eq!(f.save(&s), SaveOutcome::Unchanged);
+        s.prefs.set_connections(5).unwrap();
+        assert_eq!(f.save(&s), SaveOutcome::Saved);
+        assert_eq!(f.save(&s), SaveOutcome::Unchanged);
+        let v: Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+        assert_eq!(v["from_v9"][0], 1);
+        assert_eq!(v["preferences"]["connections"], 5);
+
+        // The folder becomes unwritable (a file where it was): the failure is kept as a
+        // warning, also when nothing changes, until a retry works.
+        fs::remove_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p.parent().unwrap(), b"not a folder").unwrap();
+        s.prefs.set_connections(6).unwrap();
+        assert!(matches!(f.save(&s), SaveOutcome::Failed(_)));
+        assert!(matches!(f.warning(), Some(SaveWarning::SaveFailed { .. })));
+        assert!(
+            matches!(f.save(&s), SaveOutcome::Failed(_)),
+            "not Unchanged"
+        );
+        fs::remove_file(p.parent().unwrap()).unwrap();
+        assert_eq!(f.retry(&s), SaveOutcome::Saved);
+        assert_eq!(f.warning(), None);
+        assert_eq!(Settings::load(&p).prefs.connections, 6);
+        assert_eq!(Settings::load(&p).unknown, s.unknown);
+
+        // No location at all.
+        let (mut f, s) = SettingsFile::open(None);
+        assert_eq!(f.save(&s), SaveOutcome::NoFile);
+        assert!(!f.may_save());
+    }
+
+    #[test]
     fn setters_validate() {
         let t = tempfile::tempdir().unwrap();
         let mut p = Preferences::default();
@@ -948,9 +1200,22 @@ mod tests {
         assert!(p
             .set_cloudflared(Some(t.path().join("missing.exe")))
             .is_err());
-        p.set_cloudflared(Some(file.clone())).unwrap();
-        assert_eq!(p.cloudflared_path(), Some(file.clone()));
-        fs::remove_file(&file).unwrap();
+        // Another program is refused, even when it exists.
+        let e = p.set_cloudflared(Some(file.clone())).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "Choose cloudflared.exe or use Find automatically."
+        );
+        let name = if cfg!(windows) {
+            "Cloudflared.EXE"
+        } else {
+            "cloudflared"
+        };
+        let helper = t.path().join(name);
+        fs::write(&helper, b"x").unwrap();
+        p.set_cloudflared(Some(helper.clone())).unwrap();
+        assert_eq!(p.cloudflared_path(), Some(helper.clone()));
+        fs::remove_file(&helper).unwrap();
         // Gone since: falls back to looking for it (whatever this machine has).
         assert_eq!(p.cloudflared_path(), crate::tunnel::find_cloudflared());
         p.set_cloudflared(None).unwrap();

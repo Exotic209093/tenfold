@@ -237,30 +237,58 @@ fn store_transform(store: &Store) -> Choice {
 
 // ---------------------------------------------------------------------------- Update
 
-/// Bring a prepared copy up to date with its game folder after a patch.
+/// What tenfold knows about how a prepared copy was made, from its library record
+/// ([`crate::library::PreparedRecord`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Provenance {
+    /// The copy's identity when tenfold last made or updated it.
+    pub copy_id: String,
+    /// Every leave-out pattern the copy's data was filtered with.
+    pub exclude: Vec<String>,
+}
+
+/// Bring a prepared copy up to date with its game folder after a patch. Build it with
+/// [`UpdatePlan::from_record`], which checks the copy's history.
 #[derive(Clone, Debug)]
 pub struct UpdatePlan {
     /// The prepared copy, updated in place.
     pub store: PathBuf,
     /// The patched game folder (only read).
     pub src: PathBuf,
-    /// The leave-out patterns the copy was made with: give them again, or personal
-    /// files that were left out would be added now.
+    /// The leave-out patterns to update with: exactly the copy's own (see
+    /// [`Refusal::NewExclusions`] and [`Refusal::ExclusionsDropped`]).
     pub exclude: Vec<String>,
     /// Compression for the new data (the copy's own, normally).
     pub preset: Preset,
+    /// The copy's history; `None` (unknown) is refused.
+    pub provenance: Option<Provenance>,
 }
 
 impl UpdatePlan {
-    /// The plan for a recorded prepared copy: its game folder, patterns and
-    /// compression. `None` when no game folder is recorded (a copy made from another
-    /// copy before it was recorded): ask for the folder and the patterns then.
-    pub fn from_record(r: &crate::library::PreparedRecord) -> Option<Self> {
-        Some(Self {
+    /// The plan for a recorded prepared copy: its game folder, patterns, compression
+    /// and history. Refused when the game folder or the full exclusion history is not
+    /// recorded (a copy made from an unrecorded copy, or recorded before tenfold kept
+    /// its history), or the copy changed since tenfold last made or updated it.
+    pub fn from_record(r: &crate::library::PreparedRecord) -> Result<Self, UpdateRefused> {
+        let src = r
+            .source
+            .clone()
+            .ok_or(UpdateRefused(Refusal::NoGameFolder))?;
+        if !r.exclusions_complete || r.copy_id.is_empty() {
+            return Err(UpdateRefused(Refusal::HistoryUnknown));
+        }
+        if crate::library::copy_id(&r.store).as_deref() != Some(r.copy_id.as_str()) {
+            return Err(UpdateRefused(Refusal::CopyChanged));
+        }
+        Ok(Self {
             store: r.store.clone(),
-            src: r.source.clone()?,
+            src,
             exclude: r.exclude.clone(),
             preset: r.preset,
+            provenance: Some(Provenance {
+                copy_id: r.copy_id.clone(),
+                exclude: r.exclude.clone(),
+            }),
         })
     }
 }
@@ -277,56 +305,197 @@ pub struct UpdatedCopy {
     /// are new or changed in the manifest (new packs and the index), and their bytes.
     pub fetch_files: u64,
     pub fetch_bytes: u64,
+    /// Data of files that were changed or removed from the game is still in the copy's
+    /// older pack files (an update only adds). A friend downloading the whole copy gets
+    /// those bytes too. Say so; to remove anything already shared, prepare a new copy.
+    pub old_data_kept: bool,
+    /// A lineage was written, so friends with the previous copy can reuse it
+    /// ([`crate::reuse`]). False when nothing changed or it could not be written.
+    pub lineage_written: bool,
 }
 
-/// A copy that cannot be updated in place, with the reason in plain words (see
+/// Why a copy cannot be updated in place. Each has plain words for the window:
+/// [`Refusal::summary`] and [`Refusal::next`] (used by
 /// [`crate::errors::explain_update`]).
-#[derive(Debug)]
-pub struct UpdateRefused(pub String);
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// Made with a compact index that leaves out what updating needs (slim index).
+    SlimIndex,
+    /// Made with shared dictionaries, which updating does not support yet.
+    Dictionaries,
+    /// No game folder is recorded for this copy.
+    NoGameFolder,
+    /// The game folder is not there (a drive disconnected, a folder moved).
+    GameFolderMissing(PathBuf),
+    /// Some files in the game folder could not be listed or read.
+    GameFolderUnreadable,
+    /// Not every leave-out pattern this copy was ever made with is known.
+    HistoryUnknown,
+    /// The copy changed since tenfold last made or updated it.
+    CopyChanged,
+    /// Patterns that the copy was not made with. Updating in place cannot remove data
+    /// that older files of the copy already hold: prepare a new copy instead.
+    NewExclusions(Vec<String>),
+    /// Patterns the copy was made with are missing: personal files left out before
+    /// would be added.
+    ExclusionsDropped(Vec<String>),
+}
+
+impl Refusal {
+    /// What happened, in a sentence.
+    pub fn summary(&self) -> &'static str {
+        match self {
+            Refusal::GameFolderMissing(_) => "The game folder wasn't found",
+            Refusal::GameFolderUnreadable => "Some game files couldn't be read",
+            Refusal::NewExclusions(_) => "New files to leave out need a new copy",
+            _ => "This copy can't be updated safely",
+        }
+    }
+
+    /// What to do.
+    pub fn next(&self) -> String {
+        match self {
+            Refusal::SlimIndex | Refusal::Dictionaries => {
+                "This copy was made in a way that can't be updated. Prepare a new copy.".into()
+            }
+            Refusal::NoGameFolder | Refusal::HistoryUnknown => {
+                "tenfold doesn't know exactly how this copy was made, so updating it could \
+                 share files you left out. Prepare a new copy."
+                    .into()
+            }
+            Refusal::GameFolderMissing(p) => format!(
+                "Reconnect the game drive or folder ({}) and try again.",
+                p.display()
+            ),
+            Refusal::GameFolderUnreadable => "Close the game and try again.".into(),
+            Refusal::CopyChanged => {
+                "This copy was changed outside tenfold since it was prepared. Prepare a new \
+                 copy."
+                    .into()
+            }
+            Refusal::NewExclusions(_) => {
+                "Files already in this copy can't be taken out by updating it. Prepare a new \
+                 copy in an empty folder with all the files to leave out."
+                    .into()
+            }
+            Refusal::ExclusionsDropped(_) => {
+                "Keep every file you left out before, or prepare a new copy.".into()
+            }
+        }
+    }
+}
+
+/// A copy that cannot be updated in place: see [`Refusal`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateRefused(pub Refusal);
 
 impl std::fmt::Display for UpdateRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        write!(f, "{} ({:?})", self.0.summary(), self.0)
     }
 }
 
 impl std::error::Error for UpdateRefused {}
 
+/// The copy's data was updated but its file list (`manifest.json`) could not be
+/// refreshed: it describes the copy before the update. The copy is consistent (it opens
+/// and installs), but sharing it would fail every friend's check. Sharing refuses until
+/// [`update_manifest`] repaired it ([`file_list_current`] tells).
+#[derive(Debug)]
+pub struct FileListStale;
+
+impl std::fmt::Display for FileListStale {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the copy's file list (manifest.json) needs updating before it can be shared")
+    }
+}
+
+impl std::error::Error for FileListStale {}
+
+/// Whether the copy's file list describes its current index (`index.bin` hashes to the
+/// listed BLAKE3). Reads only the index. False without a manifest.
+pub fn file_list_current(store: &Path) -> Result<bool> {
+    let Ok(m) = read_manifest(store) else {
+        return Ok(false);
+    };
+    let Some(listed) = tenfold_share::lineage::manifest_copy_id(&m) else {
+        return Ok(false);
+    };
+    let bytes = fs::read(store.join("index.bin"))
+        .with_context(|| format!("read {}", store.join("index.bin").display()))?;
+    Ok(tenfold_share::manifest::to_hex(blake3::hash(&bytes).as_bytes()) == listed)
+}
+
+/// Forwards progress but never cancels: the manifest refresh after a committed update
+/// must finish, or the copy is left with a stale file list.
+struct NoCancel(Arc<dyn Reporter>);
+
+impl Reporter for NoCancel {
+    fn update(&self, p: &tenfold_store::Progress) {
+        self.0.update(p);
+    }
+}
+
+/// Check `plan` against the copy before doing anything.
+fn check_plan(plan: &UpdatePlan, store: &Store) -> Result<(), UpdateRefused> {
+    if store.index().slim {
+        return Err(UpdateRefused(Refusal::SlimIndex));
+    }
+    if !store.index().dicts.is_empty() {
+        return Err(UpdateRefused(Refusal::Dictionaries));
+    }
+    let prov = plan
+        .provenance
+        .as_ref()
+        .ok_or(UpdateRefused(Refusal::HistoryUnknown))?;
+    if crate::library::copy_id(&plan.store).as_deref() != Some(prov.copy_id.as_str()) {
+        return Err(UpdateRefused(Refusal::CopyChanged));
+    }
+    let added: Vec<String> = plan
+        .exclude
+        .iter()
+        .filter(|p| !prov.exclude.contains(p))
+        .cloned()
+        .collect();
+    if !added.is_empty() {
+        return Err(UpdateRefused(Refusal::NewExclusions(added)));
+    }
+    let dropped: Vec<String> = prov
+        .exclude
+        .iter()
+        .filter(|p| !plan.exclude.contains(p))
+        .cloned()
+        .collect();
+    if !dropped.is_empty() {
+        return Err(UpdateRefused(Refusal::ExclusionsDropped(dropped)));
+    }
+    if !plan.src.is_dir() {
+        return Err(UpdateRefused(Refusal::GameFolderMissing(plan.src.clone())));
+    }
+    Ok(())
+}
+
 /// Update the prepared copy at `plan.store` from the patched game folder `plan.src`:
 /// only new data is stored, in new pack files (existing packs are never rewritten), then
-/// the manifest is refreshed, reading only the new files. A friend who already has the
-/// previous copy then downloads only the new and changed files (`fetch_files`).
+/// the manifest is refreshed reading only the new files, and a lineage is written so a
+/// friend with the previous copy can reuse it and download only the new and changed
+/// files (`fetch_files`).
 ///
 /// Stop sharing the copy first: a running share keeps serving the old file list.
 ///
-/// Refused ([`UpdateRefused`]) for what the engine's `update` cannot do: a copy with
-/// a slim index or with shared dictionaries (the app never makes either; the command
-/// line can), and a game folder that is missing or has entries that cannot be listed
-/// (their files would be dropped from the copy). Progress phases "update", "verify",
-/// then "manifest"; cancel leaves the copy as it was before (see
-/// `tenfold_store::update::update_with`).
+/// Refused ([`UpdateRefused`]) before anything is written for: unknown history, a copy
+/// changed outside tenfold, patterns added or dropped, a slim index or dictionaries,
+/// a missing or unreadable game folder. Progress phases "update", "verify", then
+/// "manifest". Cancel during "update" or "verify" leaves the copy exactly as it was
+/// (see `tenfold_store::update::update_with`). Once the new index is committed, the
+/// manifest refresh ignores cancel and finishes; if it fails anyway (disk error), the
+/// error carries [`FileListStale`]: the copy is updated but must not be shared until
+/// [`update_manifest`] has run.
 pub fn update_copy(plan: &UpdatePlan, progress: Arc<dyn Reporter>) -> Result<UpdatedCopy> {
     let store = open_store(&plan.store)?;
-    if store.index().slim {
-        bail!(UpdateRefused(
-            "this copy was made with a slim index, which cannot be updated; prepare a new copy"
-                .into()
-        ));
-    }
-    if !store.index().dicts.is_empty() {
-        bail!(UpdateRefused(
-            "this copy uses shared dictionaries, which cannot be updated yet; prepare a new copy"
-                .into()
-        ));
-    }
+    check_plan(plan, &store)?;
     let unreal = store_transform(&store);
     drop(store);
-    if !plan.src.is_dir() {
-        bail!(UpdateRefused(format!(
-            "the game folder {} was not found",
-            plan.src.display()
-        )));
-    }
     let exclude = Exclude::new(&plan.exclude)?;
     let previous = read_manifest(&plan.store).ok();
     let written_at = fs::metadata(plan.store.join(MANIFEST_NAME))
@@ -344,17 +513,21 @@ pub fn update_copy(plan: &UpdatePlan, progress: Arc<dyn Reporter>) -> Result<Upd
     )
     .map_err(|e| {
         if format!("{e:#}").contains("could not be listed") {
-            e.context(UpdateRefused(
-                "some files in the game folder could not be read; close the game and try again"
-                    .into(),
-            ))
+            e.context(UpdateRefused(Refusal::GameFolderUnreadable))
         } else {
             e
         }
     })?;
-    let m = match (&previous, written_at) {
-        (Some(prev), Some(at)) => write_manifest_reusing(&plan.store, prev, at, &*progress)?,
-        _ => write_manifest(&plan.store, &*progress)?,
+    // From here the index may be committed: finish the file list whatever happens.
+    let finishing = NoCancel(progress);
+    let refreshed = match (&previous, written_at) {
+        (Some(prev), Some(at)) => write_manifest_reusing(&plan.store, prev, at, &finishing),
+        _ => write_manifest(&plan.store, &finishing),
+    };
+    let m = match refreshed {
+        Ok(m) => m,
+        Err(e) if update.committed => return Err(e.context(FileListStale)),
+        Err(e) => return Err(e),
     };
     let (mut fetch_files, mut fetch_bytes) = (0u64, 0u64);
     for e in &m.files {
@@ -368,13 +541,91 @@ pub fn update_copy(plan: &UpdatePlan, progress: Arc<dyn Reporter>) -> Result<Upd
             fetch_bytes += e.size;
         }
     }
+    let lineage_written = update.committed && write_lineage_after(&plan.store, &previous, &m);
     Ok(UpdatedCopy {
+        old_data_kept: update.modified > 0 || update.removed > 0,
         update,
         store_files: m.total_files,
         store_bytes: m.total_bytes,
         fetch_files,
         fetch_bytes,
+        lineage_written,
     })
+}
+
+/// Record that the copy in `store` (manifest `now`) was updated from the copy whose
+/// manifest was `before`. Best effort: without it friends just download in full.
+fn write_lineage_after(store: &Path, before: &Option<Manifest>, now: &Manifest) -> bool {
+    use tenfold_share::lineage::manifest_copy_id;
+    let (Some(old), Some(new)) = (
+        before.as_ref().and_then(manifest_copy_id),
+        manifest_copy_id(now),
+    ) else {
+        return false;
+    };
+    if old == new {
+        return false;
+    }
+    let roots = store_info(store).map(|i| i.tops).unwrap_or_default();
+    let earlier = tenfold_share::read_lineage(store).ok().flatten();
+    tenfold_share::Lineage::successor(&new, &old, earlier.as_ref(), roots)
+        .and_then(|l| tenfold_share::write_lineage(store, &l))
+        .is_ok()
+}
+
+/// Room an update of `plan.store` needs in the copy's folder, before starting: the
+/// game files whose size or modification time differ from the copy's index (an upper
+/// bound on new data: they are read, and at worst stored uncompressed), plus a new
+/// index while the old one is kept until the commit, plus the usual margin
+/// ([`space::margin`]). Lists the game folder with the copy's patterns; reads no file.
+pub fn update_need(plan: &UpdatePlan) -> Result<Need> {
+    let store = open_store(&plan.store)?;
+    let exclude = Exclude::new(&plan.exclude)?;
+    let listing = scan_excluding(&plan.src, Order::Path, &exclude)
+        .with_context(|| format!("read the folder {}", plan.src.display()))?;
+    let by_path: std::collections::HashMap<&str, (u64, u64)> = store
+        .index()
+        .files
+        .iter()
+        .map(|f| (f.path.as_str(), (f.size, f.mtime)))
+        .collect();
+    let mut changed = 0u64;
+    let mut total = 0u64;
+    for f in &listing.files {
+        total = total.saturating_add(f.size);
+        let same = by_path
+            .get(f.rel.as_str())
+            .is_some_and(|&(size, mtime)| size == f.size && mtime != 0 && mtime == f.mtime);
+        if !same {
+            changed = changed.saturating_add(f.size);
+        }
+    }
+    let index = fs::metadata(plan.store.join("index.bin")).map_or(0, |m| m.len());
+    // Per stored block a few bytes of header; generous at 1%.
+    let to_write = changed
+        .saturating_add(changed / 100)
+        .saturating_add(index.saturating_mul(2));
+    Ok(Need {
+        total,
+        present: total.saturating_sub(changed),
+        to_write,
+        required: to_write.saturating_add(space::margin(to_write)),
+    })
+}
+
+/// Why an update cannot start in the copy's folder for lack of space, in plain words
+/// (as [`crate::download::Prepared::blocker`]); `free` from [`space::free_space`].
+pub fn update_space_blocker(need: &Need, free: Option<u64>) -> Option<String> {
+    match free {
+        Some(free) if !need.fits(free) => Some(format!(
+            "Not enough space to update the copy. {} needed · {} free. Free up {} on the \
+             copy's drive, or prepare a new copy on another drive.",
+            crate::format::bytes(need.required),
+            crate::format::bytes(free),
+            crate::format::bytes(need.required - free)
+        )),
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------- Share
@@ -474,6 +725,11 @@ impl Sharing {
         cloudflared: Option<&Path>,
         opts: &ShareOptions,
     ) -> Result<Self> {
+        // A file list that no longer describes the copy (an update whose manifest
+        // refresh failed) would fail every friend's check: refuse until it is updated.
+        if store.join(MANIFEST_NAME).exists() && !file_list_current(store)? {
+            bail!(FileListStale);
+        }
         let token = random_token()?;
         let server = Server::new(
             store,
@@ -993,13 +1249,25 @@ mod tests {
         assert!(e.downcast_ref::<NotAStore>().is_some());
     }
 
-    struct CancelNow;
+    /// Cancels as soon as a phase named `phase` reports progress.
+    struct CancelIn(&'static str, AtomicBool);
 
-    impl Reporter for CancelNow {
-        fn update(&self, _: &tenfold_store::Progress) {}
-        fn cancelled(&self) -> bool {
-            true
+    impl Reporter for CancelIn {
+        fn update(&self, p: &tenfold_store::Progress) {
+            if p.phase == self.0 {
+                self.1.store(true, Ordering::Relaxed);
+            }
         }
+        fn cancelled(&self) -> bool {
+            self.1.load(Ordering::Relaxed)
+        }
+    }
+
+    fn refusal(e: &anyhow::Error) -> Refusal {
+        e.downcast_ref::<UpdateRefused>()
+            .unwrap_or_else(|| panic!("not a refusal: {e:#}"))
+            .0
+            .clone()
     }
 
     #[test]
@@ -1008,69 +1276,166 @@ mod tests {
         let src = t.path().join("src");
         game(&src);
         let store = t.path().join("store");
-        pack(
-            &PackPlan {
-                src: src.clone(),
-                store: store.clone(),
-                preset: Preset::Fast,
-                exclude: vec!["Game/Saved".into()],
-                unreal: false,
-            },
-            Arc::new(NoProgress),
-        )
-        .unwrap();
-        let plan = UpdatePlan {
-            store: store.clone(),
+        let pack_plan = PackPlan {
             src: src.clone(),
-            exclude: vec!["Game/Saved".into()],
+            store: store.clone(),
             preset: Preset::Fast,
+            exclude: vec!["Game/Saved".into()],
+            unreal: false,
         };
+        let packed = pack(&pack_plan, Arc::new(NoProgress)).unwrap();
+        let mut settings = crate::settings::Settings::default();
+        settings.record_prepared(&pack_plan, &packed);
+        let record = settings.prepared[0].clone();
+        assert!(record.exclusions_complete && !record.copy_id.is_empty());
+        let plan = UpdatePlan::from_record(&record).unwrap();
+        assert_eq!(plan.exclude, ["Game/Saved"]);
 
-        // Nothing changed: nothing to download.
+        // Nothing changed: nothing to download, no lineage.
         let up = update_copy(&plan, Arc::new(NoProgress)).unwrap();
-        assert!(!up.update.committed);
+        assert!(!up.update.committed && !up.lineage_written && !up.old_data_kept);
         assert_eq!((up.fetch_files, up.fetch_bytes), (0, 0));
 
-        // The game folder is gone: refused, in words the window can show.
+        // Unknown history, a missing game folder, added or dropped patterns: refused.
+        let unknown = UpdatePlan {
+            provenance: None,
+            ..plan.clone()
+        };
+        let e = update_copy(&unknown, Arc::new(NoProgress)).unwrap_err();
+        assert_eq!(refusal(&e), Refusal::HistoryUnknown);
+        let mut no_history = record.clone();
+        no_history.exclusions_complete = false;
+        assert_eq!(
+            UpdatePlan::from_record(&no_history).unwrap_err().0,
+            Refusal::HistoryUnknown
+        );
+        let mut no_source = record.clone();
+        no_source.source = None;
+        assert_eq!(
+            UpdatePlan::from_record(&no_source).unwrap_err().0,
+            Refusal::NoGameFolder
+        );
         let gone = UpdatePlan {
             src: t.path().join("nowhere"),
             ..plan.clone()
         };
         let e = update_copy(&gone, Arc::new(NoProgress)).unwrap_err();
-        assert!(e.downcast_ref::<UpdateRefused>().is_some(), "{e:#}");
-
-        // Cancelled: the copy is exactly as before and still shares.
-        fs::write(src.join("readme.txt"), b"patched readme").unwrap();
-        let index = fs::read(store.join("index.bin")).unwrap();
-        let manifest = fs::read(store.join(MANIFEST_NAME)).unwrap();
-        let e = update_copy(&plan, Arc::new(CancelNow)).unwrap_err();
-        assert!(tenfold_store::is_cancelled(&e), "{e:#}");
-        assert_eq!(fs::read(store.join("index.bin")).unwrap(), index);
-        assert_eq!(fs::read(store.join(MANIFEST_NAME)).unwrap(), manifest);
-        assert!(check_store(&store, &NoProgress).unwrap().is_ok());
-
-        // A pattern added later removes the file from the copy.
+        assert_eq!(
+            refusal(&e),
+            Refusal::GameFolderMissing(t.path().join("nowhere"))
+        );
         let more = UpdatePlan {
             exclude: vec!["Game/Saved".into(), "readme.txt".into()],
             ..plan.clone()
         };
-        let up = update_copy(&more, Arc::new(NoProgress)).unwrap();
-        assert_eq!((up.update.removed, up.update.added), (1, 0));
-        assert!(store_info(&store)
-            .unwrap()
-            .files
-            .iter()
-            .all(|(p, _)| p != "readme.txt"));
-        assert!(check_store(&store, &NoProgress).unwrap().is_ok());
+        let e = update_copy(&more, Arc::new(NoProgress)).unwrap_err();
+        assert_eq!(
+            refusal(&e),
+            Refusal::NewExclusions(vec!["readme.txt".into()])
+        );
+        let fewer = UpdatePlan {
+            exclude: vec![],
+            ..plan.clone()
+        };
+        let e = update_copy(&fewer, Arc::new(NoProgress)).unwrap_err();
+        assert_eq!(
+            refusal(&e),
+            Refusal::ExclusionsDropped(vec!["Game/Saved".into()])
+        );
 
-        // A slim copy (made by the command line) is refused.
+        // Cancelled before the commit: the copy is exactly as before and still shares.
+        fs::write(src.join("readme.txt"), b"patched readme").unwrap();
+        let index = fs::read(store.join("index.bin")).unwrap();
+        let manifest = fs::read(store.join(MANIFEST_NAME)).unwrap();
+        // Cancelled from the start (before anything is read), and cancelled once the
+        // "update" phase has reported, which is noticed by the first check of the
+        // "verify" phase, after the new index was committed: rolled back.
+        for (phase, at_once) in [("update", true), ("update", false)] {
+            let e = update_copy(&plan, Arc::new(CancelIn(phase, AtomicBool::new(at_once))));
+            let e = e.unwrap_err();
+            assert!(tenfold_store::is_cancelled(&e), "{at_once}: {e:#}");
+            assert_eq!(
+                fs::read(store.join("index.bin")).unwrap(),
+                index,
+                "{at_once}"
+            );
+            assert_eq!(fs::read(store.join(MANIFEST_NAME)).unwrap(), manifest);
+            assert!(check_store(&store, &NoProgress).unwrap().is_ok());
+            assert!(file_list_current(&store).unwrap());
+        }
+
+        // Cancel asked for once the file list is being refreshed: it finishes anyway.
+        let up = update_copy(
+            &plan,
+            Arc::new(CancelIn("manifest", AtomicBool::new(false))),
+        )
+        .unwrap();
+        assert!(up.update.committed && up.lineage_written && up.old_data_kept);
+        assert!(file_list_current(&store).unwrap());
+        assert!(check_store(&store, &NoProgress).unwrap().is_ok());
+        let lineage = tenfold_share::read_lineage(&store).unwrap().unwrap();
+        assert!(lineage.descends_from(&record.copy_id));
+        assert_eq!(lineage.roots, ["Game", "readme.txt"]);
+
+        // The record still names the old copy: refused until it is recorded.
+        let e = update_copy(&plan, Arc::new(NoProgress)).unwrap_err();
+        assert_eq!(refusal(&e), Refusal::CopyChanged);
+        assert_eq!(
+            UpdatePlan::from_record(&settings.prepared[0])
+                .unwrap_err()
+                .0,
+            Refusal::CopyChanged
+        );
+        settings.record_updated(&store);
+        let plan = UpdatePlan::from_record(&settings.prepared[0]).unwrap();
+
+        // The file list cannot be written after the commit: the copy is updated, the
+        // error says the file list needs updating, and sharing refuses until repaired.
+        fs::write(src.join("readme.txt"), b"patched again").unwrap();
+        let need = update_need(&plan).unwrap();
+        assert!(
+            need.to_write >= 13 && need.required > need.to_write,
+            "{need:?}"
+        );
+        assert!(update_space_blocker(&need, Some(need.required)).is_none());
+        let msg = update_space_blocker(&need, Some(need.required - 1)).unwrap();
+        assert!(
+            msg.starts_with("Not enough space to update the copy."),
+            "{msg}"
+        );
+        fs::remove_file(store.join(MANIFEST_NAME)).unwrap();
+        fs::create_dir(store.join(MANIFEST_NAME)).unwrap();
+        // Without a readable manifest the identity falls back to the index's own hash.
+        let e = update_copy(&plan, Arc::new(NoProgress)).unwrap_err();
+        assert!(e.downcast_ref::<FileListStale>().is_some(), "{e:#}");
+        assert_eq!(
+            crate::errors::explain_update(&e).kind,
+            crate::errors::Kind::StaleManifest
+        );
+        fs::remove_dir(store.join(MANIFEST_NAME)).unwrap();
+        // A file list from before the update: sharing refuses.
+        fs::write(store.join(MANIFEST_NAME), &manifest).unwrap();
+        assert!(!file_list_current(&store).unwrap());
+        let e = Sharing::start(&store, None).err().expect("refused");
+        assert!(e.downcast_ref::<FileListStale>().is_some(), "{e:#}");
+        assert_eq!(
+            crate::errors::explain(&e, crate::errors::Activity::Share).kind,
+            crate::errors::Kind::StaleManifest
+        );
+        update_manifest(&store, &NoProgress).unwrap();
+        assert!(file_list_current(&store).unwrap());
+        Sharing::start(&store, None).unwrap().stop();
+
+        // A slim copy (made by the command line) is refused, in plain words.
+        settings.record_updated(&store);
+        let plan = UpdatePlan::from_record(&settings.prepared[0]).unwrap();
         tenfold_store::slim::make_slim(&store, false).unwrap();
         tenfold_share::refresh_index_entry(&store, &NoProgress).unwrap();
         let e = update_copy(&plan, Arc::new(NoProgress)).unwrap_err();
-        assert!(e.downcast_ref::<UpdateRefused>().is_some(), "{e:#}");
+        assert_eq!(refusal(&e), Refusal::SlimIndex);
         assert!(crate::errors::explain_update(&e)
             .next
-            .contains("slim index"));
+            .contains("can't be updated"));
     }
 
     #[test]

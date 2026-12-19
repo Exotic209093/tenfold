@@ -139,6 +139,19 @@ pub fn explain(err: &anyhow::Error, during: Activity) -> Explained {
 /// for preparing a copy.
 pub fn explain_update(err: &anyhow::Error) -> Explained {
     let detail = format!("{err:#}");
+    // Updated, but the file list could not be refreshed: say so before anything else.
+    if err.chain().any(|c| c.is::<crate::ops::FileListStale>())
+        || err.downcast_ref::<crate::ops::FileListStale>().is_some()
+    {
+        return Explained {
+            kind: Kind::StaleManifest,
+            summary: "The copy was updated, but its file list needs updating".into(),
+            next: "Choose Update file list before sharing this copy. Until then it can't be \
+                   shared."
+                .into(),
+            detail,
+        };
+    }
     if is_cancelled(err) {
         return Explained {
             kind: Kind::Cancelled,
@@ -155,15 +168,10 @@ pub fn explain_update(err: &anyhow::Error) -> Explained {
             .find_map(|c| c.downcast_ref::<crate::ops::UpdateRefused>())
     });
     if let Some(r) = refused {
-        let mut next = r.0.clone();
-        if let Some(first) = next.get(..1) {
-            next = first.to_uppercase() + &next[1..];
-        }
-        next.push('.');
         return Explained {
             kind: Kind::Other,
-            summary: "This copy can't be updated".into(),
-            next,
+            summary: r.0.summary().into(),
+            next: r.0.next(),
             detail,
         };
     }
@@ -364,13 +372,32 @@ mod tests {
         let e = explain_update(&anyhow!(tenfold_store::Cancelled).context("update"));
         assert_eq!(e.kind, Kind::Cancelled);
         assert!(e.next.contains("left as it was"));
-        let e = explain_update(
-            &anyhow!("slim").context(crate::ops::UpdateRefused("this copy is slim".into())),
-        );
-        assert_eq!(
-            (e.summary.as_str(), e.next.as_str()),
-            ("This copy can't be updated", "This copy is slim.")
-        );
+        use crate::ops::{FileListStale, Refusal, UpdateRefused};
+        let e = explain_update(&anyhow!("slim").context(UpdateRefused(Refusal::SlimIndex)));
+        assert_eq!(e.summary, "This copy can't be updated safely");
+        assert!(e.next.contains("Prepare a new copy"), "{}", e.next);
+        // Every refusal has plain words, without format names.
+        for r in [
+            Refusal::SlimIndex,
+            Refusal::Dictionaries,
+            Refusal::NoGameFolder,
+            Refusal::GameFolderMissing("D:\\Games\\X".into()),
+            Refusal::GameFolderUnreadable,
+            Refusal::HistoryUnknown,
+            Refusal::CopyChanged,
+            Refusal::NewExclusions(vec!["Saved".into()]),
+            Refusal::ExclusionsDropped(vec!["Saved".into()]),
+        ] {
+            let e = explain_update(&anyhow!(UpdateRefused(r.clone())));
+            assert_eq!((e.summary.as_str(), e.next), (r.summary(), r.next()));
+            for jargon in ["slim", "index", "dictionar", "manifest", "pack"] {
+                assert!(!e.summary.to_lowercase().contains(jargon), "{r:?}");
+                assert!(!r.next().to_lowercase().contains(jargon), "{r:?}");
+            }
+        }
+        let e = explain_update(&anyhow!("disk").context(FileListStale));
+        assert_eq!(e.kind, Kind::StaleManifest);
+        assert!(e.next.contains("Update file list"));
         assert_eq!(
             explain_update(&anyhow!("boom")).summary,
             "Couldn't update the copy"
