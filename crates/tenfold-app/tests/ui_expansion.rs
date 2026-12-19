@@ -1061,11 +1061,19 @@ fn the_library_groups_entries_and_routes_each_main_action() {
     assert_eq!(h.state().screen, Screen::Download);
     assert_eq!(PathBuf::from(&h.state().download.flow.dir), s.partial);
     assert!(h.state().download.flow.link.is_empty());
-    // No review of the update yet: the entry stays hidden until it is safe.
+    // A copy known only as the last one prepared (no record of how it was made): the
+    // update review is there but can't be chosen, and says why.
     open_library(&mut h);
     show_row(&mut h, "Prepared copy", &s.prepared);
     click(&mut h, &row("More options", "Prepared copy", &s.prepared));
-    assert!(!has_text(&h, "Review game update"));
+    assert!(h
+        .get_by_label(&row("Review game update", "Prepared copy", &s.prepared))
+        .accesskit_node()
+        .is_disabled());
+    assert!(has_text(
+        &h,
+        "tenfold doesn't know exactly how this copy was made"
+    ));
 }
 
 #[test]

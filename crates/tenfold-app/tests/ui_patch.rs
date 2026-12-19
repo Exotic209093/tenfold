@@ -804,6 +804,403 @@ fn the_offer_is_reachable_by_keyboard_at_the_smallest_size() {
     assert!(h.state().download.flow.reuse().is_some());
 }
 
+// ----------------------------------------------------------------------- Owner update
+
+/// The owner's PC: the synthetic game prepared and recorded (settings saved), the copy
+/// in `store`.
+struct Owner {
+    src: PathBuf,
+    store: PathBuf,
+}
+
+fn owner(base: &Path) -> Owner {
+    let src = base.join("ExampleGame-src");
+    make_game(&src);
+    let store = base.join("Shared copy");
+    let plan = PackPlan {
+        src: src.clone(),
+        store: store.clone(),
+        preset: Preset::Fast,
+        exclude: vec!["ExampleGame/Saved".into()],
+        unreal: false,
+    };
+    let packed = ops::pack(&plan, Arc::new(NoProgress)).unwrap();
+    let mut s = Settings::default();
+    s.record_prepared(&plan, &packed);
+    let path = base.join("settings").join("app.json");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    s.save(&path).unwrap();
+    Owner { src, store }
+}
+
+/// The launcher's patch: one file changed in place, one added.
+fn patch_game(src: &Path) {
+    let changed = src.join("ExampleGame/Content/Movies/intro.bin");
+    let len = fs::metadata(&changed).unwrap().len() as usize;
+    fs::write(&changed, common::bytes(77, len)).unwrap();
+    fs::write(
+        src.join("ExampleGame/Content/Paks/patch_1.pak"),
+        common::bytes(78, 300 << 10),
+    )
+    .unwrap();
+}
+
+/// The owner's app on the Library, with the copy's entry open and More options shown.
+fn owner_library(base: &Path, size: [f32; 2], theme: egui::Theme) -> Harness<'static, App> {
+    let mut h = harness_with(App::new(env(base, None)), size, theme);
+    h.run_steps(2);
+    h.state_mut().go(Screen::Library);
+    frames_until(&mut h, 30, "the Library", |a| !a.library.refreshing());
+    h.run_steps(2);
+    h.get_by_label_contains("Show details").click_accesskit();
+    h.run_steps(2);
+    h.get_by_label_contains("More options").click_accesskit();
+    h.run_steps(2);
+    h
+}
+
+/// The owner's app on the review of an update (entered from the Library).
+fn update_review(base: &Path, size: [f32; 2], theme: egui::Theme) -> Harness<'static, App> {
+    let mut h = owner_library(base, size, theme);
+    h.get_by_label_contains("Review game update")
+        .click_accesskit();
+    h.run_steps(2);
+    assert_eq!(h.state().screen, Screen::Update);
+    frames_until(&mut h, 60, "the review", |a| !a.update.working());
+    h.run_steps(4);
+    h
+}
+
+const REVIEWED: &str = "I reviewed what my friend will receive";
+
+fn update_disabled(h: &Harness<'static, App>) -> bool {
+    h.get_by_label("Update copy").accesskit_node().is_disabled()
+}
+
+fn tick_reviewed(h: &mut Harness<'static, App>) {
+    h.get_by_label(REVIEWED).click_accesskit();
+    h.run_steps(3);
+}
+
+fn copy_id_recorded(a: &App) -> String {
+    a.settings.prepared[0].copy_id.clone()
+}
+
+/// An update that stays under way until stopped (for the running state).
+fn hold_update(s: Arc<tenfold_app::job::Shared>) -> anyhow::Result<ops::UpdatedCopy> {
+    let end = std::time::Instant::now() + Duration::from_secs(60);
+    while std::time::Instant::now() < end && !tenfold_store::Reporter::cancelled(&*s) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    anyhow::bail!(tenfold_store::Cancelled)
+}
+
+#[test]
+fn an_update_from_the_library_shows_both_figures_and_leads_to_share() {
+    let t = tempfile::tempdir().unwrap();
+    let o = owner(t.path());
+    patch_game(&o.src);
+    let before = tenfold_app::library::copy_id(&o.store).unwrap();
+    let mut h = update_review(t.path(), SIZE, egui::Theme::Light);
+    assert!(has(&h, "Update a prepared copy"));
+    assert!(has(&h, &o.src.display().to_string()));
+    assert!(has(&h, &o.store.display().to_string()));
+    assert!(has(&h, "Protect your personal files · 1 rule kept"));
+    assert!(has(&h, "ExampleGame/Saved"));
+    assert!(has(
+        &h,
+        "Check for new saves, logs and personal files. tenfold can miss some."
+    ));
+    // The confirmation is required.
+    assert!(update_disabled(&h));
+    tick_reviewed(&mut h);
+    assert!(!update_disabled(&h));
+    click(&mut h, "Update copy");
+    frames_until(&mut h, 120, "the update", |a| !a.update.working());
+    h.run_steps(4);
+    assert!(has(&h, "Copy updated"), "no result");
+    assert!(has(&h, "Full download"));
+    assert!(has(&h, "With the previous complete copy"));
+    assert!(!has(&h, "Nothing new to download."));
+    let u = h.state().update.run.done().unwrap().clone();
+    assert!(u.fetch_bytes > 0 && u.fetch_bytes < u.store_bytes);
+    assert!(has(&h, &tenfold_app::format::bytes(u.store_bytes)));
+    assert!(has(&h, &tenfold_app::format::bytes(u.fetch_bytes)));
+    // A file changed: its old data stays, and nothing claims it was removed.
+    assert!(u.old_data_kept);
+    assert!(has_text(
+        &h,
+        "To remove anything previously shared, prepare a new copy."
+    ));
+    assert!(has(&h, "Send your friend the new link."));
+    // The record takes the new identity, so the next update is allowed.
+    let after = tenfold_app::library::copy_id(&o.store).unwrap();
+    assert_ne!(after, before);
+    assert_eq!(copy_id_recorded(h.state()), after);
+    assert!(ops::file_list_current(&o.store).unwrap());
+    click(&mut h, "Create sharing link");
+    assert_eq!(h.state().screen, Screen::Share);
+    assert_eq!(h.state().share.store, o.store.display().to_string());
+}
+
+#[test]
+fn an_update_with_nothing_new_says_so() {
+    let t = tempfile::tempdir().unwrap();
+    owner(t.path());
+    let mut h = update_review(t.path(), SIZE, egui::Theme::Dark);
+    tick_reviewed(&mut h);
+    click(&mut h, "Update copy");
+    frames_until(&mut h, 120, "the update", |a| !a.update.working());
+    h.run_steps(4);
+    assert!(has(&h, "Copy updated"));
+    assert!(has(&h, "Nothing new to download."));
+    assert!(!has_text(&h, "older files"));
+}
+
+#[test]
+fn a_new_save_appears_in_the_review_and_leaving_it_out_needs_a_new_copy() {
+    let t = tempfile::tempdir().unwrap();
+    let o = owner(t.path());
+    patch_game(&o.src);
+    let save = o.src.join("ExampleGame/Profiles/SaveGames/slot1.sav");
+    fs::create_dir_all(save.parent().unwrap()).unwrap();
+    fs::write(&save, b"a new save").unwrap();
+    let mut h = update_review(t.path(), SIZE, egui::Theme::Light);
+    let leave = h
+        .query_all_by_label_contains("Leave out")
+        .find(|n| {
+            n.accesskit_node()
+                .label()
+                .is_some_and(|l| l.contains("SaveGames"))
+        })
+        .map(|n| n.accesskit_node().label().unwrap());
+    let leave = leave.expect("the new save is suggested");
+    tick_reviewed(&mut h);
+    click(&mut h, &leave);
+    assert!(has(&h, "New files to leave out need a new copy"));
+    assert!(has_text(
+        &h,
+        "Files already in this copy can't be taken out"
+    ));
+    // Ticked, but blocked: updating in place can't take files out.
+    assert!(update_disabled(&h));
+    // Undo puts it back.
+    let pattern = leave.trim_start_matches("Leave out ").to_string();
+    click(&mut h, &format!("Undo leaving out {pattern}"));
+    assert!(!update_disabled(&h));
+    click(&mut h, &leave);
+    click(&mut h, "Prepare a new copy");
+    let a = h.state();
+    assert_eq!(a.screen, Screen::Pack);
+    assert_eq!(a.pack.src, o.src.display().to_string());
+    assert_eq!(a.pack.exclude, format!("ExampleGame/Saved\n{pattern}\n"));
+    assert_eq!(
+        a.pack.store,
+        t.path().join("Shared copy (new)").display().to_string()
+    );
+}
+
+#[test]
+fn an_active_share_prevents_the_update() {
+    let t = tempfile::tempdir().unwrap();
+    let o = owner(t.path());
+    patch_game(&o.src);
+    let before = snapshot(&o.store);
+    let mut h = harness_with(App::new(env(t.path(), None)), SIZE, egui::Theme::Light);
+    h.run_steps(2);
+    h.state_mut().go(Screen::Share);
+    h.state_mut().share.store = o.store.display().to_string();
+    h.run_steps(2);
+    click(&mut h, "Start sharing on this PC only");
+    frames_until(&mut h, 30, "sharing", |a| a.share.active());
+    // The Library still offers the review; the review says to stop sharing first.
+    h.state_mut().go(Screen::Library);
+    frames_until(&mut h, 30, "the Library", |a| !a.library.refreshing());
+    h.run_steps(2);
+    h.get_by_label_contains("Show details").click_accesskit();
+    h.run_steps(2);
+    h.get_by_label_contains("More options").click_accesskit();
+    h.run_steps(2);
+    h.get_by_label_contains("Review game update")
+        .click_accesskit();
+    frames_until(&mut h, 60, "the review", |a| !a.update.working());
+    h.run_steps(4);
+    assert!(has(&h, "Stop sharing before updating"));
+    assert!(has(&h, "Your friend's download will be interrupted."));
+    tick_reviewed(&mut h);
+    assert!(update_disabled(&h), "an update while sharing");
+    // Never stopped implicitly.
+    assert!(h.state().share.active());
+    click(&mut h, "Go to Share");
+    assert_eq!(h.state().screen, Screen::Share);
+    assert!(h.state().share.active());
+    // Stopped on Share, the update can go ahead.
+    click(&mut h, "Stop sharing");
+    h.run_steps(4);
+    assert!(!h.state().share.active());
+    assert_eq!(snapshot(&o.store), before, "the copy changed while shared");
+    h.state_mut().go(Screen::Update);
+    h.run_steps(3);
+    assert!(!has(&h, "Stop sharing before updating"));
+    assert!(!update_disabled(&h));
+}
+
+/// The copy is as it was: every file it had is there with the same bytes. A stop may
+/// leave new pack files behind that nothing refers to (see
+/// `tenfold_store::update::update_with`): the file list doesn't name them, so they are
+/// never shared, and the next update writes over them.
+fn assert_unchanged(store: &Path, before: &BTreeMap<PathBuf, Vec<u8>>) {
+    let now = snapshot(store);
+    for (path, bytes) in before {
+        assert!(now.get(path) == Some(bytes), "{} changed", path.display());
+    }
+    let listed = fs::read_to_string(store.join("manifest.json")).unwrap();
+    for path in now.keys().filter(|p| !before.contains_key(*p)) {
+        let name = path.to_string_lossy().replace('\\', "/");
+        assert!(name.starts_with("packs/"), "{name} was added");
+        assert!(!listed.contains(&name), "{name} is in the file list");
+    }
+}
+
+#[test]
+fn stopping_before_the_commit_leaves_the_copy_as_it_was() {
+    let t = tempfile::tempdir().unwrap();
+    let o = owner(t.path());
+    patch_game(&o.src);
+    // Enough new data that the update is still under way a frame later.
+    fs::write(
+        o.src.join("ExampleGame/Content/Paks/patch_2.pak"),
+        common::bytes(79, 96 << 20),
+    )
+    .unwrap();
+    let before = snapshot(&o.store);
+    let id = tenfold_app::library::copy_id(&o.store).unwrap();
+    let mut h = update_review(t.path(), SIZE, egui::Theme::Light);
+    tick_reviewed(&mut h);
+    h.get_by_label("Update copy").click_accesskit();
+    h.run_steps(1);
+    assert!(h.state().update.running(), "the update didn't start");
+    h.run_steps(1);
+    click(&mut h, "Stop update");
+    frames_until(&mut h, 120, "the stop", |a| !a.update.working());
+    h.run_steps(4);
+    assert!(has(&h, "Update stopped"));
+    assert!(has(&h, "Your previous copy is unchanged."));
+    assert_unchanged(&o.store, &before);
+    assert_eq!(copy_id_recorded(h.state()), id);
+    // Still updatable: the record and the copy agree.
+    assert!(UpdatePlan::from_record(&h.state().settings.prepared[0]).is_ok());
+    // The review is still there, to try again.
+    assert!(has(&h, "Update copy"));
+}
+
+#[test]
+fn a_running_update_is_on_home_holds_sharing_and_can_be_stopped() {
+    let t = tempfile::tempdir().unwrap();
+    let o = owner(t.path());
+    let mut h = update_review(t.path(), SIZE, egui::Theme::Light);
+    h.state_mut().update.run.start("update", hold_update);
+    h.run_steps(3);
+    assert!(has(&h, "Updating the copy"));
+    assert!(has(&h, "Stop update"));
+    // Prepare's entry is the current place, with the update's status.
+    assert_eq!(
+        h.state().status(Screen::Pack).as_deref(),
+        Some("Updating copy")
+    );
+    assert!(h
+        .state()
+        .busy()
+        .iter()
+        .any(|b| b.starts_with("The update will stop")));
+    // Home: one row for the update, none for Prepare.
+    h.state_mut().go(Screen::Home);
+    h.run_steps(3);
+    assert!(has(&h, "View update"));
+    assert!(!has(&h, "View preparation"));
+    // Sharing this copy waits for the update.
+    h.state_mut().go(Screen::Share);
+    h.state_mut().share.store = o.store.display().to_string();
+    h.run_steps(3);
+    assert!(has(&h, "This copy is being updated"));
+    assert!(h
+        .get_by_label("Start sharing on this PC only")
+        .accesskit_node()
+        .is_disabled());
+    h.state_mut().go(Screen::Update);
+    h.run_steps(2);
+    click(&mut h, "Stop update");
+    frames_until(&mut h, 30, "the stop", |a| !a.update.working());
+    h.run_steps(3);
+    assert!(has(&h, "Update stopped"));
+    assert_eq!(h.state().status(Screen::Pack), None);
+}
+
+#[test]
+fn a_copy_with_unknown_history_is_not_offered_an_update() {
+    let t = tempfile::tempdir().unwrap();
+    owner(t.path());
+    let path = t.path().join("settings").join("app.json");
+    let mut s = Settings::load(&path);
+    s.prepared[0].exclusions_complete = false;
+    s.save(&path).unwrap();
+    let h = owner_library(t.path(), SIZE, egui::Theme::Light);
+    assert!(h
+        .get_by_label_contains("Review game update")
+        .accesskit_node()
+        .is_disabled());
+    assert!(has_text(
+        &h,
+        "tenfold doesn't know exactly how this copy was made"
+    ));
+}
+
+#[test]
+fn a_changed_copy_is_refused_and_routed_to_a_new_copy() {
+    let t = tempfile::tempdir().unwrap();
+    let o = owner(t.path());
+    let path = t.path().join("settings").join("app.json");
+    let mut s = Settings::load(&path);
+    s.prepared[0].copy_id = "0".repeat(64);
+    s.save(&path).unwrap();
+    let mut h = update_review(t.path(), SIZE, egui::Theme::Light);
+    assert!(has(&h, "This copy can't be updated safely"));
+    assert!(has_text(&h, "changed outside tenfold"));
+    assert!(!has(&h, "Update copy"));
+    click(&mut h, "Prepare a new copy");
+    assert_eq!(h.state().screen, Screen::Pack);
+    assert_eq!(h.state().pack.exclude, "ExampleGame/Saved\n");
+    assert_eq!(h.state().pack.src, o.src.display().to_string());
+}
+
+#[test]
+fn a_missing_game_folder_is_refused_with_a_retry() {
+    let t = tempfile::tempdir().unwrap();
+    let o = owner(t.path());
+    let moved = t.path().join("moved");
+    fs::rename(&o.src, &moved).unwrap();
+    let mut h = update_review(t.path(), SIZE, egui::Theme::Light);
+    assert!(has(&h, "The game folder wasn't found"));
+    assert!(has_text(&h, "Reconnect the game drive or folder"));
+    fs::rename(&moved, &o.src).unwrap();
+    click(&mut h, "Try again");
+    frames_until(&mut h, 60, "the review", |a| !a.update.working());
+    h.run_steps(3);
+    assert!(has(&h, "Update copy"));
+}
+
+#[test]
+fn the_review_is_reachable_by_keyboard_at_the_smallest_size() {
+    let t = tempfile::tempdir().unwrap();
+    owner(t.path());
+    let mut h = update_review(t.path(), SMALL, egui::Theme::Light);
+    assert!(tab_to(&mut h, REVIEWED, 40), "the confirmation by keyboard");
+    h.key_press(egui::Key::Space);
+    h.run_steps(3);
+    assert!(h.state().update.reviewed);
+    assert!(tab_to(&mut h, "Update copy", 10), "Update copy by keyboard");
+}
+
 // ------------------------------------------------------------------------ Screenshots
 
 /// The sizes rendered: the smallest window and large.
@@ -1077,6 +1474,155 @@ fn patch_screenshots() {
             frames_until(h, 120, "the install", |a| !a.install.running());
             h.run_steps(2);
             click(h, "Delete downloaded copy…");
+        },
+        None,
+    );
+
+    // Owner update: the Library's offer, the review (a new save suggested), sharing in
+    // the way, a new rule chosen, running, the results, a stop, a refusal and the file
+    // list case. Each picture has its own owner folder, so one doesn't change another.
+    let fresh = |name: &str, patch: bool| {
+        let b = at(name);
+        let o = owner(&b);
+        if patch {
+            patch_game(&o.src);
+            let save = o.src.join("ExampleGame/Profiles/SaveGames/slot1.sav");
+            fs::create_dir_all(save.parent().unwrap()).unwrap();
+            fs::write(&save, b"a new save").unwrap();
+        }
+        (b, o)
+    };
+    let (lb, _) = fresh("update-library", true);
+    shots(
+        &dir,
+        "update-library",
+        &|size, theme| owner_library(&lb, size, theme),
+        &|_| {},
+        Some("Review game update"),
+    );
+    let (vb, _) = fresh("update-review", true);
+    let make_review = |size, theme| update_review(&vb, size, theme);
+    shots(&dir, "update-review", &make_review, &|_| {}, None);
+    shots(
+        &dir,
+        "update-review-ticked",
+        &make_review,
+        &tick_reviewed,
+        Some("Update copy"),
+    );
+    shots(
+        &dir,
+        "update-new-copy-needed",
+        &make_review,
+        &|h| {
+            let leave = h
+                .query_all_by_label_contains("Leave out")
+                .find_map(|n| {
+                    n.accesskit_node()
+                        .label()
+                        .filter(|l| l.contains("SaveGames"))
+                })
+                .unwrap();
+            click(h, &leave);
+        },
+        Some("Undo leaving out"),
+    );
+    let (sb, so) = fresh("update-sharing", true);
+    shots(
+        &dir,
+        "update-sharing",
+        &|size, theme| {
+            let mut h = harness_with(App::new(env(&sb, None)), size, theme);
+            h.run_steps(2);
+            h.state_mut().go(Screen::Share);
+            h.state_mut().share.store = so.store.display().to_string();
+            h.run_steps(2);
+            click(&mut h, "Start sharing on this PC only");
+            frames_until(&mut h, 30, "sharing", |a| a.share.active());
+            let record = h.state().settings.prepared[0].clone();
+            h.state_mut().update.open(record);
+            h.state_mut().go(Screen::Update);
+            frames_until(&mut h, 60, "the review", |a| !a.update.working());
+            h
+        },
+        &|_| {},
+        Some("Go to Share"),
+    );
+    shots(
+        &dir,
+        "update-running",
+        &make_review,
+        &|h| {
+            h.state_mut().update.run.start("update", hold_update);
+            h.run_steps(3);
+        },
+        None,
+    );
+    shots(
+        &dir,
+        "update-stopped",
+        &make_review,
+        &|h| {
+            h.state_mut().update.run.start("update", hold_update);
+            h.run_steps(2);
+            h.state().update.cancel();
+            frames_until(h, 30, "the stop", |a| !a.update.working());
+        },
+        None,
+    );
+    let runs = std::cell::Cell::new(0);
+    shots(
+        &dir,
+        "update-done",
+        &|size, theme| {
+            runs.set(runs.get() + 1);
+            let (b, _) = fresh(&format!("update-done-{}", runs.get()), true);
+            update_review(&b, size, theme)
+        },
+        &|h| {
+            tick_reviewed(h);
+            click(h, "Update copy");
+            frames_until(h, 120, "the update", |a| !a.update.working());
+        },
+        None,
+    );
+    shots(
+        &dir,
+        "update-nothing-new",
+        &|size, theme| {
+            runs.set(runs.get() + 1);
+            let (b, _) = fresh(&format!("update-same-{}", runs.get()), false);
+            update_review(&b, size, theme)
+        },
+        &|h| {
+            tick_reviewed(h);
+            click(h, "Update copy");
+            frames_until(h, 120, "the update", |a| !a.update.working());
+        },
+        None,
+    );
+    let (cb, _) = fresh("update-refused", false);
+    {
+        let path = cb.join("settings").join("app.json");
+        let mut s = Settings::load(&path);
+        s.prepared[0].copy_id = "0".repeat(64);
+        s.save(&path).unwrap();
+    }
+    shots(
+        &dir,
+        "update-refused",
+        &|size, theme| update_review(&cb, size, theme),
+        &|_| {},
+        None,
+    );
+    shots(
+        &dir,
+        "update-file-list",
+        &make_review,
+        &|h| {
+            let e = anyhow::Error::new(ops::FileListStale).context("write manifest.json");
+            h.state_mut().update.run =
+                tenfold_app::job::Op::Failed(tenfold_app::errors::explain_update(&e));
         },
         None,
     );
