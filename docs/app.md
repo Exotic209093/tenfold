@@ -49,7 +49,7 @@ The first screen comes from `library::opening` and the saved records:
 
 | Saved state | First screen | Home's line |
 | --- | --- | --- |
-| A download running or paused | Download (it checks the link again; it continues by itself only if it was running) | **Download paused** · **View download** (none while the download screen shows it live) |
+| A download running or paused | Download (it checks the link again; it continues by itself only if it was running) | Under **Current tasks**: **Download · Paused** (or its live status) · **View download**; the history line **Download paused** shows only when the download has no live status |
 | An install started and not finished, same copy at the same folder | Install, with both folders, a fresh space check, **Installation unfinished** and **Continue installing**; nothing is written until then | **Installation unfinished · {game}** · **Continue installing** |
 | A downloaded copy not installed (or another copy now at a folder installed from before) | Install, the usual review | **Ready to install · {folder}** · **Choose install folder** |
 | A finished install whose folder still has files | Home | **Installed · {game}** with its folder · **View in Library** |
@@ -137,7 +137,11 @@ its shared rate handle: nothing reconnects and no progress is lost; the time lef
 
 The taskbar button shows the jobs' combined state (`taskbar::combine`): red for a
 failure, green with the running jobs' amounts added up, yellow for a pause or a retry
-wait, moving green for work of unknown size; sharing shows nothing. With **Flash the
+wait (at the panel's **Last progress** for the same copy and folder), moving green for
+work of unknown size; sharing shows nothing. On Windows 11 (seen in a real window at 200%)
+the bar runs under the icon in the system's accent colour while downloading, turns
+yellow at the same amount while a retry waits or the download is paused, and goes once
+the download is complete. With **Flash the
 taskbar when a long job finishes** on, a successful prepare, download, install or check
 that ran a minute or more flashes the button once if the window is not in front
 (`attention::FinishWatch`); the flash stops when the window comes to the front. No
@@ -154,7 +158,9 @@ description. A sidebar shorter than its entries scrolls, and Tab scrolls the foc
 entry into view. A window narrower than 800 points replaces the sidebar with a **Menu**
 button at the top that names the current screen and its activity; the menu (280 points
 wide) opens under the button, aligned to its right edge, and marks the current screen
-as the sidebar does (tinted row, blue bar, semibold); a long status wraps there.
+as the sidebar does (tinted row, blue bar, semibold); a long status wraps there. With
+eight entries and About, the menu scrolls in a short window (at 560 by 400 from Check
+files down), and Tab scrolls the focused entry into view.
 
 Every sidebar and menu entry is a plain link that screen readers and UI Automation can
 activate (Invoke) without a pointer; the current one is marked as the current page.
