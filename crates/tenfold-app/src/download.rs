@@ -343,6 +343,10 @@ impl Download {
             Stage::Waiting { attempt, .. } => *attempt,
             _ => 0,
         };
+        // A pinned offer is checked again when the download first starts from the
+        // review. Once it has run, the folder holds part of the new copy (no longer the
+        // earlier one complete), and resuming, retrying or trying again carries on there.
+        let first_start = matches!(self.stage, Stage::Ready(_));
         if let Stage::Waiting { prepared: None, .. } = self.stage {
             // Still need the link checked: check now, then go on.
             self.begin_check()?;
@@ -365,7 +369,7 @@ impl Download {
         };
         // Folder and space may have changed since the check.
         let p = Prepared::new(p.url, p.dir, p.manifest);
-        if let Some(o) = &self.reuse {
+        if let Some(o) = self.reuse.as_ref().filter(|_| first_start) {
             if crate::library::same_path(&o.dir, &p.dir) {
                 if let Err(why) = o.revalidate(&p.manifest) {
                     // Back to the copy's own folder (see `set_reuse`).

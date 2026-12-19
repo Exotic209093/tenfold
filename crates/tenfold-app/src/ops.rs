@@ -901,12 +901,35 @@ pub fn folder_state(dir: &Path, m: &Manifest) -> FolderState {
     }
 }
 
-/// Room a download of `m` into `dir` still needs.
+/// Room a download of `m` into `dir` still needs. A file of the right size counts as
+/// there, unless the folder's own file list (an earlier copy kept in the folder, being
+/// reused) says the file at that path has other contents: the download hashes it and
+/// fetches it again, so a changed file of the same size is still to download.
 pub fn download_need(dir: &Path, m: &Manifest) -> Need {
+    let saved = read_manifest(dir).ok();
+    let changed: std::collections::HashSet<&str> = match &saved {
+        Some(s) => m
+            .files
+            .iter()
+            .filter(|e| {
+                s.files
+                    .iter()
+                    .any(|h| h.path == e.path && (h.blake3 != e.blake3 || h.size != e.size))
+            })
+            .map(|e| e.path.as_str())
+            .collect(),
+        None => Default::default(),
+    };
     let files: Vec<(String, u64)> = m.files.iter().map(|e| (e.path.clone(), e.size)).collect();
     space::download_need(
         &files,
-        |p| space::file_len(dir, p),
+        |p| {
+            if changed.contains(p) {
+                None
+            } else {
+                space::file_len(dir, p)
+            }
+        },
         |p| space::file_len(dir, &format!("{p}.part")),
     )
 }
@@ -1436,6 +1459,46 @@ mod tests {
         assert!(crate::errors::explain_update(&e)
             .next
             .contains("can't be updated"));
+    }
+
+    #[test]
+    fn a_changed_file_of_the_same_size_is_still_to_download() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path();
+        let entry = |path: &str, size: u64, h: char| tenfold_share::ManifestEntry {
+            path: path.into(),
+            size,
+            blake3: h.to_string().repeat(64),
+        };
+        let manifest = |files: Vec<tenfold_share::ManifestEntry>| Manifest {
+            format: tenfold_share::manifest::FORMAT.into(),
+            version: 1,
+            total_files: files.len() as u64,
+            total_bytes: files.iter().map(|e| e.size).sum(),
+            files,
+        };
+        fs::write(dir.join("index.bin"), [0u8; 100]).unwrap();
+        fs::create_dir_all(dir.join("packs")).unwrap();
+        fs::write(dir.join("packs/00000.pack"), [0u8; 1000]).unwrap();
+        // The earlier copy kept in the folder.
+        let old = manifest(vec![
+            entry("index.bin", 100, 'a'),
+            entry("packs/00000.pack", 1000, 'b'),
+        ]);
+        tenfold_share::manifest::save_manifest(dir, &old).unwrap();
+        // The new copy: the same pack, a changed index of the same size, a new pack.
+        let new = manifest(vec![
+            entry("index.bin", 100, 'c'),
+            entry("packs/00000.pack", 1000, 'b'),
+            entry("packs/00001.pack", 500, 'd'),
+        ]);
+        let n = download_need(dir, &new);
+        assert_eq!(n.total, 1600);
+        assert_eq!(n.present, 1000, "only the matching pack is there");
+        assert_eq!(n.to_write, 600);
+        // Without a file list in the folder, size decides (a download being resumed).
+        fs::remove_file(dir.join(MANIFEST_NAME)).unwrap();
+        assert_eq!(download_need(dir, &new).present, 1100);
     }
 
     #[test]
