@@ -1515,6 +1515,64 @@ mod tests {
             .contains("can't be updated"));
     }
 
+    /// A large game's index is larger than the limit [`crate::library::copy_id`] hashes
+    /// without a manifest. Here that limit is set to 16 bytes on this thread: the update
+    /// path still identifies the copy, updates it, and the record follows it.
+    #[test]
+    fn an_index_larger_than_the_id_hash_limit_still_updates() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("src");
+        game(&src);
+        let store = t.path().join("store");
+        let pack_plan = PackPlan {
+            src: src.clone(),
+            store: store.clone(),
+            preset: Preset::Fast,
+            exclude: vec![],
+            unreal: false,
+        };
+        let packed = pack(&pack_plan, Arc::new(NoProgress)).unwrap();
+        let mut settings = crate::settings::Settings::default();
+        settings.record_prepared(&pack_plan, &packed);
+        let record = settings.prepared[0].clone();
+        assert!(!record.copy_id.is_empty());
+
+        crate::library::with_id_hash_cap(16, || {
+            // The limit is in force: without its manifest the copy has no cheap id.
+            assert!(fs::metadata(store.join("index.bin")).unwrap().len() > 16);
+            let aside = t.path().join("manifest-aside");
+            fs::rename(store.join(MANIFEST_NAME), &aside).unwrap();
+            assert_eq!(crate::library::copy_id(&store), None);
+            fs::rename(&aside, store.join(MANIFEST_NAME)).unwrap();
+
+            // Reviewed, updated and committed; the record follows the new copy.
+            let plan = UpdatePlan::from_record(&settings.prepared[0]).unwrap();
+            fs::write(src.join("readme.txt"), b"patched readme").unwrap();
+            let up = update_copy(&plan, Arc::new(NoProgress)).unwrap();
+            assert!(up.update.committed);
+            let c = up.committed.clone().expect("commit reported");
+            assert_eq!(c.from, record.copy_id);
+            assert_eq!(Some(c.to.clone()), crate::library::index_id(&store));
+            assert!(settings.record_updated(&c));
+            assert_eq!(settings.prepared[0].copy_id, c.to);
+            let plan = UpdatePlan::from_record(&settings.prepared[0]).unwrap();
+
+            // Changed by something else (an update this record never heard of): refused.
+            fs::write(src.join("readme.txt"), b"patched elsewhere").unwrap();
+            let elsewhere = update_copy(&plan, Arc::new(NoProgress)).unwrap();
+            assert!(elsewhere.update.committed);
+            assert_eq!(
+                UpdatePlan::from_record(&settings.prepared[0])
+                    .unwrap_err()
+                    .0,
+                Refusal::CopyChanged
+            );
+            fs::write(src.join("readme.txt"), b"patched a third time").unwrap();
+            let e = update_copy(&plan, Arc::new(NoProgress)).unwrap_err();
+            assert_eq!(refusal(&e), Refusal::CopyChanged);
+        });
+    }
+
     #[test]
     fn a_changed_file_of_the_same_size_is_still_to_download() {
         let t = tempfile::tempdir().unwrap();

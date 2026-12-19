@@ -36,12 +36,39 @@ pub fn now_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Largest `index.bin` hashed to identify a copy that has no manifest.
+/// Largest `index.bin` [`copy_id`] hashes to identify a copy that has no manifest, so
+/// that a listing stays cheap. [`index_id`] has no such limit.
 const MAX_ID_HASH: u64 = 256 << 20;
 
+#[cfg(test)]
+thread_local! {
+    static TEST_ID_HASH_CAP: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// The limit [`copy_id`] hashes up to: [`MAX_ID_HASH`], or a smaller one a test set on
+/// its own thread ([`with_id_hash_cap`]), so an index "larger than the cap" needs no
+/// hundreds of megabytes.
+fn id_hash_cap() -> u64 {
+    #[cfg(test)]
+    if let Some(cap) = TEST_ID_HASH_CAP.with(std::cell::Cell::get) {
+        return cap;
+    }
+    MAX_ID_HASH
+}
+
+/// Run `f` with [`copy_id`]'s hash limit set to `cap` on this thread.
+#[cfg(test)]
+pub(crate) fn with_id_hash_cap<T>(cap: u64, f: impl FnOnce() -> T) -> T {
+    let before = TEST_ID_HASH_CAP.with(|c| c.replace(Some(cap)));
+    let out = f();
+    TEST_ID_HASH_CAP.with(|c| c.set(before));
+    out
+}
+
 /// Identity of a copy: the BLAKE3 of its `index.bin` (64 hex digits), as its manifest
-/// lists it, or computed from the file when there is no readable manifest. `None` when
-/// the folder holds no readable index. Two folders with the same id hold the same game
+/// lists it, or computed from the file when there is no readable manifest and the
+/// index is at most 256 MiB (a cheap check; larger gives `None`). `None` when the
+/// folder holds no readable index. Two folders with the same id hold the same game
 /// copy; a folder whose id changed holds another one.
 pub fn copy_id(store: &Path) -> Option<String> {
     if let Some(id) = read_manifest(store)
@@ -50,26 +77,41 @@ pub fn copy_id(store: &Path) -> Option<String> {
     {
         return Some(id);
     }
-    index_id(store)
+    hash_index(store, Some(id_hash_cap()))
 }
 
 /// The BLAKE3 of the copy's `index.bin` itself (64 hex digits), whatever its manifest
 /// lists: what a copy holds now, also while its file list is out of date (an update
-/// committed, its file list not yet written). `None` without a readable index.
+/// committed, its file list not yet written). Hashes the whole file, whatever its
+/// size (a large game's index is hundreds of megabytes): call it on a job, never on
+/// the window thread. `None` without a readable index.
 pub fn index_id(store: &Path) -> Option<String> {
-    let f = std::fs::File::open(store.join("index.bin")).ok()?;
-    if f.metadata().ok()?.len() > MAX_ID_HASH {
-        return None;
+    hash_index(store, None)
+}
+
+/// BLAKE3 of `index.bin`, streamed; `None` when unreadable or larger than `cap`.
+fn hash_index(store: &Path, cap: Option<u64>) -> Option<String> {
+    let mut f = std::fs::File::open(store.join("index.bin")).ok()?;
+    if let Some(cap) = cap {
+        if f.metadata().ok()?.len() > cap {
+            return None;
+        }
     }
     let mut h = blake3::Hasher::new();
     let mut buf = vec![0u8; 1 << 20];
-    let mut f = f.take(MAX_ID_HASH);
+    let mut read = 0u64;
     loop {
         match f.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
+                read += n as u64;
+                if cap.is_some_and(|cap| read > cap) {
+                    // It grew past the limit while being read.
+                    return None;
+                }
                 h.update(&buf[..n]);
             }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => return None,
         }
     }

@@ -559,7 +559,11 @@ writer below):
 | `record_install_finished(store, dest, &RestoreReport)` | only after success |
 
 `copy_id(&Path) -> Option<String>` is a copy's identity: the BLAKE3 of `index.bin`
-from the manifest, or hashed from the file when there is none. `PreparedRecord` has
+from the manifest, or hashed from the file when there is none and it is at most
+256 MiB (cheap enough for listings; larger gives `None`). `index_id(&Path)` hashes
+`index.bin` itself whatever its size and manifest (a large game's index is hundreds of
+megabytes): the update path uses it (`from_record`, the checks in `update_copy`, the
+committed id) and runs it only on jobs, never on the window thread. `PreparedRecord` has
 `copy_id` (as tenfold last made or updated it) and `exclusions_complete`.
 `DownloadRecord` holds `dir`, `copy_id` (the copy held, or being downloaded), `started`,
 `finished`: no link. `Settings::expected_copy(&Path)` gives the copy a pending
