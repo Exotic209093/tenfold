@@ -537,6 +537,12 @@ fn reuse_is_offered_only_when_proven_safe() {
     assert_eq!(offer(&s, Some(&lineage)), ReusePreview::None);
     assert!(tenfold_app::reuse::redirected(&link));
     assert!(!tenfold_app::reuse::redirected(&dl));
+    // A link higher up the path redirects everything below it; a folder that does not
+    // exist cannot be vouched for.
+    let above = t.path().join("above");
+    redirect(&t.path().join("Downloads"), &above);
+    assert!(tenfold_app::reuse::redirected(&above.join("game-1")));
+    assert!(tenfold_app::reuse::redirected(&t.path().join("missing")));
 
     // Pinned and checked again at start.
     assert_eq!(o.revalidate(&m), Ok(()));

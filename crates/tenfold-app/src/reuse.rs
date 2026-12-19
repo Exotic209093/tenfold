@@ -235,33 +235,26 @@ fn holds_complete(dir: &Path, id: &str) -> Option<Manifest> {
 }
 
 /// Whether `dir`, or its `packs` folder, is reached through a symbolic link or
-/// junction: the folder itself is a link, or resolving the whole path gives another
-/// path than the one written.
+/// junction: the folder, any folder above it, or `packs` is a link. A folder that
+/// cannot be looked at counts as redirected.
+///
+/// The path is not resolved and compared as text: on Windows a short name such as
+/// `RUNNER~1` resolves to another spelling of the same folder, which is not a redirect.
 pub fn redirected(dir: &Path) -> bool {
     let Ok(abs) = std::path::absolute(dir) else {
         return true;
     };
-    for p in [abs.clone(), abs.join("packs")] {
-        match std::fs::symlink_metadata(&p) {
-            // On Windows `is_symlink` is true for junctions too.
-            Ok(m) if m.file_type().is_symlink() => return true,
-            Ok(_) => {}
-            Err(_) if p != abs => {}
-            Err(_) => return true,
-        }
+    if std::fs::symlink_metadata(&abs).is_err() {
+        return true;
     }
-    match std::fs::canonicalize(&abs) {
-        Ok(real) => !same_path(&strip_verbatim(&real), &abs),
-        Err(_) => true,
-    }
+    let packs = abs.join("packs");
+    abs.ancestors()
+        .chain(std::iter::once(packs.as_path()))
+        .any(is_link)
 }
 
-/// `\\?\C:\x` as `C:\x` (what `canonicalize` returns on Windows).
-fn strip_verbatim(p: &Path) -> PathBuf {
-    let s = p.to_string_lossy();
-    match s.strip_prefix(r"\\?\") {
-        Some(rest) if !rest.starts_with("UNC\\") => PathBuf::from(rest),
-        Some(rest) => PathBuf::from(format!(r"\\{}", &rest[4..])),
-        None => p.to_path_buf(),
-    }
+/// Whether `p` exists and is a symbolic link (on Windows `is_symlink` is true for
+/// junctions too).
+fn is_link(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
 }
