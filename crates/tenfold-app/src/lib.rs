@@ -12,6 +12,7 @@ pub mod eta;
 pub mod format;
 pub mod icons;
 pub mod job;
+pub mod library;
 pub mod link;
 pub mod mark;
 pub mod ops;

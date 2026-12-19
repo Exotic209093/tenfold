@@ -31,10 +31,14 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
+pub use crate::library::{DownloadRecord, InstallRecord, PreparedRecord};
 use crate::presets::Preset;
 
 /// Largest settings file read (anything larger is treated as corrupt).
 pub const MAX_FILE_BYTES: u64 = 4 << 20;
+/// Most records of each kind kept (the newest; older ones are dropped on load and
+/// when a new one is added).
+pub const MAX_RECORDS: usize = 100;
 
 /// A download that has not finished: resumed when the app opens again.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,7 +53,7 @@ pub struct PendingDownload {
 
 /// Keys this version does not know, kept as they were so a newer version's settings
 /// survive a load and save by this one.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Unknown(pub Map<String, Value>);
 
@@ -74,6 +78,12 @@ pub struct Settings {
     /// The Settings screen's choices.
     #[serde(rename = "preferences")]
     pub prefs: Preferences,
+    /// Copies prepared on this PC, oldest first (see [`crate::library`]).
+    pub prepared: Vec<PreparedRecord>,
+    /// Downloads started on this PC, oldest first.
+    pub downloads: Vec<DownloadRecord>,
+    /// Installs started or finished on this PC, oldest first.
+    pub installs: Vec<InstallRecord>,
     /// Keys from a newer version.
     #[serde(flatten)]
     pub unknown: Unknown,
@@ -200,6 +210,14 @@ impl Settings {
                 Preferences::default()
             }
         };
+        let mut r = Fields {
+            map: &mut map,
+            reset: &mut reset,
+            prefix: "",
+        };
+        let prepared = r.take_list("prepared", PreparedRecord::is_valid);
+        let downloads = r.take_list("downloads", DownloadRecord::is_valid);
+        let installs = r.take_list("installs", InstallRecord::is_valid);
         let download = download.filter(|p: &PendingDownload| {
             let ok = valid_path(&p.dir).is_ok() && !p.url.is_empty();
             if !ok {
@@ -214,6 +232,9 @@ impl Settings {
                 packed_store,
                 preset,
                 prefs,
+                prepared,
+                downloads,
+                installs,
                 unknown: Unknown(map),
             },
             reset,
@@ -309,6 +330,28 @@ impl Fields<'_> {
                 default
             }),
         }
+    }
+
+    /// A list of records: each element read on its own, invalid ones dropped (and
+    /// named), at most the newest [`MAX_RECORDS`] kept.
+    fn take_list<T: DeserializeOwned>(&mut self, key: &str, valid: fn(&T) -> bool) -> Vec<T> {
+        let items = match self.map.remove(key) {
+            None => return Vec::new(),
+            Some(Value::Array(items)) => items,
+            Some(_) => {
+                self.reset.push(format!("{}{key}", self.prefix));
+                return Vec::new();
+            }
+        };
+        let skip = items.len().saturating_sub(MAX_RECORDS);
+        let mut out = Vec::new();
+        for (i, v) in items.into_iter().enumerate().skip(skip) {
+            match serde_json::from_value::<T>(v) {
+                Ok(t) if valid(&t) => out.push(t),
+                _ => self.reset.push(format!("{}{key}[{i}]", self.prefix)),
+            }
+        }
+        out
     }
 
     /// An optional path, which must pass [`valid_path`].
