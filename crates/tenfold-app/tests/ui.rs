@@ -2304,6 +2304,10 @@ fn journey_set(out: &Path, th: egui::Theme) {
     h.state_mut().go(Screen::Download);
     running_48(&mut h, &p18, report_48("fetch", 18 << 30));
     both(&mut h, "01-downloading");
+    h.state_mut()
+        .download
+        .quiet_since(Instant::now() - Duration::from_secs(42));
+    both(&mut h, "01b-no-data-42s");
     waiting_48(&mut h, Some(&p18), 28.6);
     both(&mut h, "02-retrying-29s");
     waiting_48(&mut h, Some(&p18), 299.4);
@@ -2521,6 +2525,7 @@ fn the_48_gb_download_tells_one_story() {
         "About 4 h 16 min left",
         "18.0 of 48.0 GB",
         "36 of 96 files",
+        "2.00 MB/s",
     ] {
         assert!(has(&h, s), "running: {s}");
     }
@@ -2539,6 +2544,31 @@ fn the_48_gb_download_tells_one_story() {
         h.state().download.flow.stage,
         Stage::Running { attempt: 0, .. }
     ));
+
+    // Nothing arrives for 42 s (the fetch waits on a read or retries by itself before
+    // the app's own retry): the panel, the navigation and Home say so, and a new amount
+    // clears it.
+    h.state_mut()
+        .download
+        .quiet_since(Instant::now() - Duration::from_secs(42));
+    h.run_steps(2);
+    assert!(h
+        .query_by_label_contains("No data received for 42 s")
+        .is_some());
+    assert!(has(&h, "Pause download"));
+    // The last speed and time left would be stale: neither is shown.
+    assert!(has(&h, "Waiting for data"));
+    assert!(!has(&h, "About 4 h 16 min left"));
+    assert!(!has(&h, "2.00 MB/s"));
+    assert!(has(&h, "18.0 of 48.0 GB"));
+    assert_eq!(dl_status(&h).as_deref(), Some("37% · waiting for data"));
+    assert_eq!(
+        home_row(&mut h).as_deref(),
+        Some("Download · 37% · waiting for data")
+    );
+    running_48(&mut h, &p18, report_48("fetch", (18 << 30) + (1 << 20)));
+    assert!(h.query_by_label_contains("No data received").is_none());
+    assert_eq!(dl_status(&h).as_deref(), Some("37% · 4 h 16 min left"));
 
     // The connection drops: the last amount stays, no speed and no time left.
     waiting_48(&mut h, Some(&p18), 29.0);
