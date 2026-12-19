@@ -20,7 +20,7 @@ The window sets the same mark (64 pixels) as its title-bar and taskbar icon.
 
 ## Look and words
 
-The app follows Windows' light or dark mode. Text is Source Sans 3 and the icons are
+The app follows Windows' light or dark mode (Settings can choose one). Text is Source Sans 3 and the icons are
 Tabler Icons, both embedded in the executable (nothing is fetched at run time); their
 licences are in [THIRD-PARTY-NOTICES.md](../crates/tenfold-app/THIRD-PARTY-NOTICES.md)
 and in the app under **About tenfold → Licences**.
@@ -43,8 +43,109 @@ Install, and a failed one as *Needs attention*. With room (620 points inside a c
 each choice is one row, icon, words and button; narrower, the button goes under the
 words.
 
-The sidebar keeps every screen one click away: **Home**; **Get a game** (Download,
-Install); **Share a game** (Prepare, Share); **Tools** (Check files). While a screen's
+### What the app remembers
+
+The first screen comes from `library::opening` and the saved records:
+
+| Saved state | First screen | Home's line |
+| --- | --- | --- |
+| A download running or paused | Download (it checks the link again; it continues by itself only if it was running) | **Download paused** · **View download** (none while the download screen shows it live) |
+| An install started and not finished, same copy at the same folder | Install, with both folders, a fresh space check, **Installation unfinished** and **Continue installing**; nothing is written until then | **Installation unfinished · {game}** · **Continue installing** |
+| A downloaded copy not installed (or another copy now at a folder installed from before) | Install, the usual review | **Ready to install · {folder}** · **Choose install folder** |
+| A finished install whose folder still has files | Home | **Installed · {game}** with its folder · **View in Library** |
+| Nothing | Home | none |
+
+It is worked out again after every change. **Install now** asks the window first,
+which records the install and saves before the job starts; it is recorded as finished
+only after success. A different folder is a new install (**Install now**). A missing
+drive says "Reconnect the drive or choose another folder." Downloads are recorded when
+they start (with the copy's id) and finish, copies when they are prepared.
+
+The settings file has a status panel at the top of the first screen and of Settings:
+**We couldn't read your settings** (it was moved aside to the path shown; defaults are
+used), **Some settings were reset** (the settings reset, and remembered items skipped,
+named apart), **We can't read your settings** (nothing is saved this session, and no
+screen promises to continue after closing). **Changes are in use, but we couldn't save
+them** stays on every screen with **Retry saving** until a save works; closing then
+asks first and says so. Every save goes through `SettingsFile`.
+
+### Library
+
+![Library](app-library.png)
+
+**Library** lists what tenfold remembers on this PC in one card: **Downloads**
+(unfinished first), **Installed games**, **Prepared copies**, each newest first, empty
+groups left out. Each entry shows its name (the game folder's, else the folder's own),
+size and state, and its folder. **Show details** opens one entry at a time with its
+health and one main action: **View download** (the download on the Download screen),
+**Resume download** (an unfinished one: its saved link is checked again, or the folder
+is kept and the link asked for), **Choose install folder**, **Share this copy** (Share's
+setup) or **Open game folder** (Explorer). **More options** has **Check this copy**
+(copies) and **Forget entry**. Actions that would clash with work under way are off,
+with the reason.
+
+Health, from presence and sizes only: **File sizes match** ("Check files reads the
+whole copy."; never called verified), **Folder found** (nothing to compare with, for
+example an installed game whose copy changed), **Folder not found** (connect the drive
+and choose **Refresh Library**), **{n} missing · {m} different sizes** (for an
+installed game: "Your launcher may have changed these files."), **Couldn't read this
+folder**. An unfinished download shows its progress instead.
+
+The list is built on a background job on every visit, after the records change and on
+**Refresh Library**; an answer to an older request is dropped. **Forget entry** asks
+(**Keep entry** is the default, Escape keeps) and only edits the list: files stay. A
+download that can still be resumed, or a folder in use, cannot be forgotten. The
+Library never shows a share link, not even in accessible names. Repeated rows have
+accessible names with their kind and full path ("Show details — Downloaded copy —
+D:\…\game-1234").
+
+### Settings
+
+![Settings](app-settings.png)
+
+**Settings** — "These choices apply on this PC." One card:
+
+| Setting | Control and default | Takes effect |
+| --- | --- | --- |
+| **Appearance** | **Follow Windows** (default), **Light**, **Dark** | At once; Follow Windows tracks the system |
+| **Default download folder** | Path field with **Browse for download folder**, **Apply download folder**, **Use standard folder**; default `Downloads\tenfold`, the folder in use shown under it | The next link checked |
+| **Download speed limit** | Limit editor (below), no limit | Now and later |
+| **Keep this PC awake while downloading** | Checkbox, off | The next start or resume |
+| **Upload speed limit** | Limit editor, no limit | Now and later |
+| **Keep this PC awake while sharing** | Checkbox, on | The next share |
+| **Flash the taskbar when a long job finishes** | Checkbox, off | The next finish |
+| **Download connections** (Advanced) | Whole number with **Apply connections**, 2 (1 to 16) | The next start or resume |
+| **Internet sharing helper** (Advanced) | The `cloudflared.exe` in use, **Choose cloudflared.exe**, **Find automatically** (default) | The next internet share; a chosen file is checked (an existing `cloudflared.exe`), never run |
+
+Choices save at once. Text fields apply with their button or Enter; Escape puts the
+value in use back; a value that is not valid stays in the field beside its error
+("Enter a whole number from 1 to 16.", "Choose a folder using its full path, like
+D:\Games.") and the value in use is kept.
+
+The limit editor: **Limit download speed** (or upload), **Download limit in KiB/s**,
+**Apply download limit**; "Enter a whole number from 16 to 1,048,576 KiB/s, or turn
+the limit off."; the line under the field converts ("2,048 KiB/s = 2 MiB/s"). Ticking
+the box opens an empty field (or the last limit used); unticking removes the limit at
+once. The same editor is in a **Download speed limit** disclosure below **Pause
+download** (also while paused or waiting to retry; not during the file check) and an
+**Upload speed limit** disclosure below **Stop sharing**, showing the limit in use while
+closed. All views show the same value. A change applies to the running transfer through
+its shared rate handle: nothing reconnects and no progress is lost; the time left says
+**Estimating time left…** until fresh readings arrive.
+
+### Taskbar
+
+The taskbar button shows the jobs' combined state (`taskbar::combine`): red for a
+failure, green with the running jobs' amounts added up, yellow for a pause or a retry
+wait, moving green for work of unknown size; sharing shows nothing. With **Flash the
+taskbar when a long job finishes** on, a successful prepare, download, install or check
+that ran a minute or more flashes the button once if the window is not in front
+(`attention::FinishWatch`); the flash stops when the window comes to the front. No
+sound, no pop-up, no flash after a cancel, a failure or a retry.
+
+The sidebar keeps every screen one click away: **Home**, **Library**; **Get a game**
+(Download, Install); **Share a game** (Prepare, Share); **Tools** (Check files,
+Settings). While a screen's
 work runs, its entry says how far along it is (`34% · 12 min left`, `Paused`,
 `Retrying in 29 s`, `Installing · 60%`, `Link active`, `Checking · 10%`, `Ready to
 install`, `Needs attention`). A status too long for the sidebar drops ` left`, then
@@ -493,6 +594,18 @@ cargo test --release -p tenfold-app
   short sidebar with two jobs are driven from the keyboard. Navigation and Licences are also driven through AccessKit
   alone, and the tests ask AccessKit (`accesskit_consumer`, egui's version) whether UI
   Automation would offer Invoke for each entry.
+- `tests/ui_expansion.rs` (Windows): each opening result's first screen and Home line;
+  restarts after a stopped, a finished and a replaced install; corrupt, partly invalid
+  and unreadable settings files, a failed save and Retry saving; every setting's
+  default, valid changes and invalid drafts; a limit applied and removed during a real
+  download (same job, bytes kept) and during a share; the Library's groups, health,
+  routing, forgetting one of two same-name copies, protected entries, no saved link,
+  a late refresh dropped; Settings, Advanced settings and the limit disclosures through
+  AccessKit and the keyboard. `expansion_screenshots` (ignored) renders the new screens
+  in both modes at 560 by 400, 800 and wide, and the two docs pictures:
+  `TENFOLD_SHOTS=<dir> cargo test --release -p tenfold-app --test ui_expansion
+  expansion_screenshots -- --ignored` (writes under `C:\tmp\tenfold-docs` for neutral
+  paths).
 - `tests/icon.rs` (Windows): the committed icon file matches `src/mark.rs`.
 - Screenshots of every screen and state, in dark and light mode, at the normal size,
   narrow (560 points), large, the smallest window (560 by 400, with the menu open) and

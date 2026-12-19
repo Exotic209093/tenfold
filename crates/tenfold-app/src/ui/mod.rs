@@ -11,8 +11,13 @@
 
 mod download;
 mod install;
+mod library;
+mod limit;
 mod pack;
+mod prefs;
+mod settings;
 mod share;
+mod startup;
 pub mod theme;
 mod verify;
 pub mod widgets;
@@ -26,11 +31,14 @@ use eframe::egui::{
 };
 
 use crate::icons::Icon;
-use crate::settings::Settings;
+use crate::library::Opening;
+use crate::settings::{SaveWarning, Settings, SettingsFile};
 
 pub use download::DownloadScreen;
 pub use install::InstallScreen;
+pub use library::LibraryScreen;
 pub use pack::PackScreen;
+pub use settings::SettingsScreen;
 pub use share::ShareScreen;
 use theme::{palette, semibold, size};
 pub use verify::VerifyScreen;
@@ -83,6 +91,7 @@ impl Env {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Screen {
     Home,
+    Library,
     Download,
     Install,
     /// Prepare (pack) a game.
@@ -90,6 +99,7 @@ pub enum Screen {
     Share,
     /// Check files (verify a store).
     Verify,
+    Settings,
 }
 
 impl Screen {
@@ -97,32 +107,36 @@ impl Screen {
     pub fn label(self) -> &'static str {
         match self {
             Screen::Home => "Home",
+            Screen::Library => "Library",
             Screen::Download => "Download",
             Screen::Install => "Install",
             Screen::Pack => "Prepare",
             Screen::Share => "Share",
             Screen::Verify => "Check files",
+            Screen::Settings => "Settings",
         }
     }
 
     fn icon(self) -> Icon {
         match self {
             Screen::Home => Icon::Home,
+            Screen::Library => Icon::Books,
             Screen::Download => Icon::Download,
             Screen::Install => Icon::FolderDown,
             Screen::Pack => Icon::Package,
             Screen::Share => Icon::Share,
             Screen::Verify => Icon::FileCheck,
+            Screen::Settings => Icon::Settings,
         }
     }
 }
 
 /// The navigation, in groups.
 const GROUPS: [(Option<&str>, &[Screen]); 4] = [
-    (None, &[Screen::Home]),
+    (None, &[Screen::Home, Screen::Library]),
     (Some("Get a game"), &[Screen::Download, Screen::Install]),
     (Some("Share a game"), &[Screen::Pack, Screen::Share]),
-    (Some("Tools"), &[Screen::Verify]),
+    (Some("Tools"), &[Screen::Verify, Screen::Settings]),
 ];
 
 /// Below this width the sidebar becomes a menu at the top.
@@ -141,10 +155,32 @@ pub struct App {
     pub pack: PackScreen,
     pub share: ShareScreen,
     pub verify: VerifyScreen,
+    pub settings_screen: SettingsScreen,
+    pub library: LibraryScreen,
+    /// The folder the Library last asked Explorer to show.
+    opened_folder: Option<PathBuf>,
     /// Settings as last saved, to save only on change.
     saved: Settings,
-    /// The finished download last seen (to record it once, not every frame).
-    seen_download: Option<PathBuf>,
+    /// The preferences last put to work (see `apply_prefs`).
+    applied: crate::settings::Preferences,
+    /// The `cloudflared` found on this PC without a setting.
+    found_helper: Option<PathBuf>,
+    /// The taskbar button (the real window only), whether it was tried, and the
+    /// finish flash's job timer.
+    taskbar: Option<crate::win_taskbar::Taskbar>,
+    taskbar_tried: bool,
+    watch: crate::attention::FinishWatch,
+    /// The one writer of the settings file.
+    file: SettingsFile,
+    /// What the saved settings say to pick up (first screen, Home's line).
+    opening: Opening,
+    /// Which record hooks have fired.
+    seen: startup::Seen,
+    /// The screen the window opened on, and whether another has been shown since.
+    first_screen: Screen,
+    left_first: bool,
+    /// The settings panel's technical details are open.
+    notice_detail: bool,
     styled: bool,
     /// The user asked to close while something runs: asking whether to.
     confirm_close: bool,
@@ -158,38 +194,49 @@ pub struct App {
 
 impl App {
     pub fn new(env: Env) -> Self {
-        let settings = env
-            .settings_path
-            .as_deref()
-            .map(Settings::load)
-            .unwrap_or_default();
+        // An unfinished download first; else an unfinished install (for review) or a
+        // download waiting to be installed; else Home (also after a finished install).
+        let start = startup::start(env.settings_path.clone());
         let mut download = DownloadScreen::new(env.download_base.clone());
-        if let Some(p) = &settings.download {
-            download.flow.resume(p);
-        }
         let mut install = InstallScreen::default();
-        if let Some(s) = &settings.downloaded_store {
-            install.set_store(s);
-        }
+        startup::prepare_screens(
+            &start,
+            env.download_base.clone(),
+            &mut download,
+            &mut install,
+        );
+        let startup::Start {
+            file,
+            settings,
+            opening,
+            screen,
+        } = start;
+        let mut env = env;
+        let found_helper = env.cloudflared.take();
+        env.cloudflared = prefs::helper_in_use(&settings.prefs, found_helper.clone());
         let mut share = ShareScreen::new(env.cloudflared.is_some());
         if let Some(s) = &settings.packed_store {
             share.store = s.display().to_string();
         }
         let pack = PackScreen::new(settings.preset);
         let picker = Picker::new(env.dialogs);
-        // An unfinished download first; else a finished one waiting to be installed;
-        // else the choice of what to do.
-        let screen = if settings.download.is_some() {
-            Screen::Download
-        } else if settings.downloaded_store.is_some() {
-            Screen::Install
-        } else {
-            Screen::Home
-        };
         Self {
             screen,
+            settings_screen: SettingsScreen::new(&settings.prefs),
+            library: LibraryScreen::new(),
+            opened_folder: None,
             saved: settings.clone(),
-            seen_download: None,
+            applied: crate::settings::Preferences::default(),
+            found_helper,
+            taskbar: None,
+            taskbar_tried: false,
+            watch: crate::attention::FinishWatch::default(),
+            file,
+            opening,
+            seen: startup::Seen::default(),
+            first_screen: screen,
+            left_first: false,
+            notice_detail: false,
             settings,
             env,
             picker,
@@ -210,7 +257,11 @@ impl App {
     pub fn busy(&self) -> Vec<&'static str> {
         let mut why = Vec::new();
         if let Some(note) = self.download.close_note() {
-            why.push(note);
+            why.push(if self.remembers() {
+                note
+            } else {
+                "Your download will stop. tenfold can't remember it, so paste the link again next time."
+            });
         }
         if self.share.active() {
             why.push("Your link will stop working. You'll need to send a new one next time.");
@@ -230,7 +281,15 @@ impl App {
     /// The window was asked to close: ask first if something runs. Returns true when
     /// the close is to be held back.
     pub fn ask_to_close(&mut self) -> bool {
-        if self.closing || self.busy().is_empty() {
+        if self.closing {
+            return false;
+        }
+        // Unsaved changes: one more try, and say so if it fails too.
+        if matches!(self.file.warning(), Some(SaveWarning::SaveFailed { .. })) {
+            self.retry_saving();
+        }
+        let unsaved = matches!(self.file.warning(), Some(SaveWarning::SaveFailed { .. }));
+        if self.busy().is_empty() && !unsaved {
             return false;
         }
         self.confirm_close = true;
@@ -249,6 +308,7 @@ impl App {
             self.styled = true;
         }
         self.tick();
+        self.apply_prefs(ui.ctx());
         let p = palette(ui);
         let width = ui.available_width();
 
@@ -307,6 +367,7 @@ impl App {
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
                             ui.set_width(col);
+                            self.settings_notice(ui);
                             self.screen_ui(ui);
                         });
                     });
@@ -334,9 +395,16 @@ impl App {
         if self.about {
             self.about_dialog(ui.ctx());
         }
+        self.take_limit_changes();
+        self.apply_prefs(ui.ctx());
         self.save_settings();
         // Keep drawing while anything moves (progress, retry countdowns, dialogs).
-        if !self.busy().is_empty() || self.working() || self.picker.busy() {
+        if !self.busy().is_empty()
+            || self.working()
+            || self.picker.busy()
+            || self.settings_screen.busy()
+            || self.library.refreshing()
+        {
             ui.ctx().request_repaint_after(Duration::from_millis(150));
         }
     }
@@ -344,6 +412,7 @@ impl App {
     fn screen_ui(&mut self, ui: &mut Ui) {
         match self.screen {
             Screen::Home => self.home_ui(ui),
+            Screen::Library => self.library_ui(ui),
             Screen::Download => self.download_ui(ui),
             Screen::Install => self.install_ui(ui),
             Screen::Pack => self.pack_ui(ui),
@@ -356,6 +425,7 @@ impl App {
                     self.go(s);
                 }
             }
+            Screen::Settings => self.settings_ui(ui),
         }
     }
 
@@ -368,6 +438,7 @@ impl App {
             Screen::Pack => self.pack.state(),
             Screen::Share => self.share.state(),
             Screen::Verify => self.verify.state(),
+            Screen::Settings | Screen::Library => 0,
         }
     }
 
@@ -376,6 +447,10 @@ impl App {
         self.screen = s;
         if s == Screen::Download {
             self.download.focus_link = true;
+        }
+        if s == Screen::Library {
+            // A fresh look at the folders on every visit.
+            self.library.refresh(&self.settings);
         }
     }
 
@@ -392,7 +467,7 @@ impl App {
     /// there is nothing to say.
     pub fn status(&self, s: Screen) -> Option<String> {
         match s {
-            Screen::Home => None,
+            Screen::Home | Screen::Settings | Screen::Library => None,
             Screen::Download => self.download.status(),
             Screen::Install => self.install.status(),
             Screen::Pack => self.pack.status(),
@@ -403,33 +478,13 @@ impl App {
 
     fn tick(&mut self) {
         self.download.tick();
-        let finished = self.download.flow.finished().map(PathBuf::from);
-        if finished != self.seen_download {
-            if finished.is_some() {
-                self.settings.downloaded_store = finished.clone();
-            }
-            self.seen_download = finished;
-        }
         self.settings.download = self.download.flow.pending();
         self.install.tick(&self.env);
         self.pack.tick();
-        if let Some(store) = self.pack.finished_store() {
-            self.settings.packed_store = Some(store);
-        }
+        self.record_work();
         self.settings.preset = self.pack.preset;
         self.share.tick();
         self.verify.tick();
-    }
-
-    fn save_settings(&mut self) {
-        if self.settings == self.saved {
-            return;
-        }
-        if let Some(p) = &self.env.settings_path {
-            // Best effort: a failure only loses the resume hint.
-            let _ = self.settings.save(p);
-        }
-        self.saved = self.settings.clone();
     }
 
     fn wordmark(ui: &mut Ui) {
@@ -588,6 +643,7 @@ impl App {
             });
             ui.add_space(16.0);
         }
+        self.home_line(ui);
 
         widgets::card(ui, |ui| {
             let go = choice(
@@ -719,6 +775,21 @@ impl App {
                 if why.is_empty() {
                     widgets::body2(ui, "All work has finished.");
                 }
+                if matches!(self.file.warning(), Some(SaveWarning::SaveFailed { .. })) {
+                    ui.horizontal_top(|ui| {
+                        widgets::icon(ui, Icon::AlertTriangle, 18.0, p.warning);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Your latest changes couldn't be saved. tenfold won't \
+                                     remember them after closing.",
+                                )
+                                .color(p.text),
+                            )
+                            .wrap(),
+                        );
+                    });
+                }
                 for w in &why {
                     ui.horizontal_top(|ui| {
                         widgets::icon(ui, Icon::AlertTriangle, 18.0, p.warning);
@@ -823,11 +894,12 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         if ui.ctx().input(|i| i.viewport().close_requested()) && self.ask_to_close() {
             ui.ctx().send_viewport_cmd(ViewportCommand::CancelClose);
         }
         self.show(ui);
+        self.update_taskbar(ui.ctx(), frame);
     }
 
     fn on_exit(&mut self) {

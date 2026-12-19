@@ -3054,16 +3054,22 @@ fn the_narrow_menu_and_the_short_sidebar_work_from_the_keyboard() {
         );
         two_jobs(&mut h, false);
         for s in [
+            Screen::Library,
             Screen::Download,
             Screen::Install,
             Screen::Pack,
             Screen::Share,
             Screen::Verify,
+            Screen::Settings,
             Screen::Home,
         ] {
             h.query_by_label_contains("Menu · ")
                 .expect("the menu button")
                 .click();
+            h.run_steps(3);
+            // Eight entries and About: at 400 high the menu scrolls to the lower ones.
+            h.get_by_role_and_label(egui::Role::Link, s.label())
+                .scroll_to_me();
             h.run_steps(3);
             h.get_by_role_and_label(egui::Role::Link, s.label()).click();
             h.run_steps(3);
@@ -3093,14 +3099,14 @@ fn the_narrow_menu_and_the_short_sidebar_work_from_the_keyboard() {
         h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Tab);
         h.run_steps(2);
         assert!(
-            h.get_by_role_and_label(egui::Role::Link, "Check files")
+            h.get_by_role_and_label(egui::Role::Link, "Settings")
                 .is_focused(),
-            "{w}: Shift+Tab goes back"
+            "{w}: Shift+Tab goes back to the last entry, Settings"
         );
         h.key_press(egui::Key::Escape);
         h.run_steps(3);
         assert!(h
-            .query_by_role_and_label(egui::Role::Link, "Check files")
+            .query_by_role_and_label(egui::Role::Link, "Settings")
             .is_none());
     }
 
@@ -3113,11 +3119,13 @@ fn the_narrow_menu_and_the_short_sidebar_work_from_the_keyboard() {
     );
     two_jobs(&mut h, false);
     for s in [
+        Screen::Library,
         Screen::Download,
         Screen::Install,
         Screen::Pack,
         Screen::Share,
         Screen::Verify,
+        Screen::Settings,
         Screen::Home,
     ] {
         let link = h.get_by_role_and_label(egui::Role::Link, s.label());
@@ -3144,11 +3152,14 @@ fn the_narrow_menu_and_the_short_sidebar_work_from_the_keyboard() {
         "About in view {about:?}"
     );
     // The sidebar's statuses: the full one for assistive technology.
+    // (The countdown is live: compare with the status of the same frame, not a fixed
+    // number of seconds that a slow run would have ticked past.)
     let node = h.get_by_role_and_label(egui::Role::Link, "Download");
-    assert_eq!(
-        node.accesskit_node().description().as_deref(),
-        Some("Retrying in 300 s")
-    );
+    let status = h.state().status(Screen::Download);
+    assert!(status
+        .as_deref()
+        .is_some_and(|s| s.starts_with("Retrying in ") && s.ends_with(" s")));
+    assert_eq!(node.accesskit_node().description(), status);
     h.key_press(egui::Key::Enter);
     h.run_steps(3);
     assert!(has(&h, "Licences"), "Enter opens About");
