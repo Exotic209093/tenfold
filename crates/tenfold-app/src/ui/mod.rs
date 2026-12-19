@@ -786,7 +786,13 @@ pub fn run() -> ExitCode {
         viewport: egui::ViewportBuilder::default()
             .with_title("tenfold")
             .with_inner_size([980.0, 720.0])
-            .with_min_inner_size([560.0, 400.0]),
+            .with_min_inner_size([560.0, 400.0])
+            // The title bar and taskbar; the executable's own icon is a resource.
+            .with_icon(egui::IconData {
+                rgba: crate::mark::rgba(64),
+                width: 64,
+                height: 64,
+            }),
         ..eframe::NativeOptions::default()
     };
     let env = Env::detect();
