@@ -1503,6 +1503,19 @@ fn expansion_screenshots() {
         h.get_by_label("Limit upload speed").scroll_to_me();
         h.run_steps(4);
     });
+
+    // The pictures in docs/app.md: light mode at the size of the others there.
+    let docs = dir.join("docs");
+    fs::create_dir_all(&docs).unwrap();
+    let mut h = harness_with(app_at(&plain), [1000.0, 820.0], egui::Theme::Light);
+    h.run_steps(2);
+    go_settings(&mut h);
+    shot(&mut h, &docs, "app-settings");
+    let mut h = harness_with(app_at(&shelf_settings), [1000.0, 820.0], egui::Theme::Light);
+    h.run_steps(2);
+    go_library(&mut h);
+    show_row(&mut h, "Downloaded copy", &s.downloaded);
+    shot(&mut h, &docs, "app-library");
 }
 
 /// Show the Library (from code: the narrow window has a menu, not links) and wait
