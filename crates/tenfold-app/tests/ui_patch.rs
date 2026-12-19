@@ -597,9 +597,10 @@ fn an_earlier_download_is_offered_unchecked_and_reused_only_where_it_matches() {
     // The Install review says what replacing does; nothing changes until Install now.
     click(&mut h, "Choose install folder");
     h.state_mut().install.set_dest(&p.dest);
-    h.state_mut().install.after_reuse = true;
     frames_until(&mut h, 60, "the install checks", |a| !a.install.working());
     h.run_steps(4);
+    // Known from the download's record.
+    assert!(h.state().install.after_reuse);
     assert!(has(
         &h,
         "Matching files stay. Different game files will be replaced. Other files stay."
@@ -700,9 +701,45 @@ fn the_finished_line_of_an_ordinary_download_is_unchanged() {
     let total = finished(&mut h);
     assert_eq!(h.state().download.flow.reused_bytes(), None);
     assert_eq!(served_copy_bytes(&p, from), total);
+    // Its record says it isn't a reuse, so Install won't either.
+    let dir = ready_dir(h.state());
+    assert_eq!(h.state().settings.download_reused(&dir), None);
     let line = format!("{} downloaded.", tenfold_app::format::bytes(total));
     assert!(has(&h, &line), "no line {line}");
     assert!(!has_text(&h, "was already there"));
+}
+
+#[test]
+fn after_a_restart_install_still_knows_the_copy_came_from_a_reuse() {
+    let t = tempfile::tempdir().unwrap();
+    let p = patched(t.path());
+    let mut h = friend_app(t.path(), &p.friend, &p.url(), SIZE, egui::Theme::Light);
+    toggle_use(&mut h);
+    click(&mut h, "Start download");
+    finished(&mut h);
+    let reused = h.state().download.flow.reused_bytes().unwrap();
+    assert_eq!(h.state().settings.download_reused(&p.earlier), Some(reused));
+    h.state_mut().shut_down();
+    drop(h);
+    let path = t.path().join("settings").join("app.json");
+    assert_eq!(
+        Settings::load(&path).download_reused(&p.earlier),
+        Some(reused)
+    );
+
+    // Reopened: Install offers the downloaded copy, and says what replacing does.
+    let mut h = harness_with(App::new(env(t.path(), None)), SIZE, egui::Theme::Light);
+    h.run_steps(2);
+    h.state_mut().go(Screen::Install);
+    h.state_mut().install.set_store(&p.earlier);
+    h.state_mut().install.set_dest(&p.dest);
+    frames_until(&mut h, 60, "the install checks", |a| !a.install.working());
+    h.run_steps(4);
+    assert!(h.state().install.after_reuse);
+    assert!(has(
+        &h,
+        "Matching files stay. Different game files will be replaced. Other files stay."
+    ));
 }
 
 #[test]
@@ -1627,7 +1664,11 @@ fn patch_screenshots() {
         h.run_steps(2);
         h.state_mut().go(Screen::Install);
         h.state_mut().install.set_store(&p.earlier);
-        h.state_mut().install.after_reuse = true;
+        // As the app records a reuse download.
+        let reused = 1 << 20;
+        h.state_mut()
+            .settings
+            .record_download_reused(&p.earlier, reused);
         h.state_mut().install.set_dest(&p.dest);
         frames_until(&mut h, 60, "the install checks", |a| !a.install.working());
         h.run_steps(4);

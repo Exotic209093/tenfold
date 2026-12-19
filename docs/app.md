@@ -553,6 +553,7 @@ writer below):
 | `record_cleaned(&CleanPlan, &Cleaned)` | a copy was made from a copy (inherits a known, unchanged parent's history; else unknown) |
 | `record_updated(&Committed) -> bool` | an update committed (`ops::update_copy_with`): identity becomes the one it produced, only while the record holds the one it started from |
 | `record_download_started(&Path, Option<&str>)` | before starting or resuming; the second argument is the checked copy's id (`tenfold_share::lineage::manifest_copy_id`) |
+| `record_download_reused(&Path, u64)` | after it, for a download started from an earlier download's files (bytes already there) |
 | `record_download_finished(&Path)` | download done and checked |
 | `record_install_started(store, dest)` | before an install writes anything, from any screen; also makes `store` the copy opened on |
 | `record_install_finished(store, dest, &RestoreReport)` | only after success |
@@ -654,8 +655,14 @@ holds part of the new copy, and a resume, retry or Try again carries on there.
 The window: `DownloadScreen::tick_reuse(&Settings)` (each frame) starts `check_reuse` on
 a job once per checked copy at Ready (not while resuming a saved download or after its
 link changed) and drops a pinned offer when another folder is typed;
-`DownloadScreen::reused()` tells the app, which sets `InstallScreen::after_reuse` when it
-hands the download to Install. `ops::download_need` counts a file of the right size as
+at the first start of a pinned reuse, `Download::reused_bytes()` keeps the bytes found
+there, which the app saves with the folder's record
+(`Settings::record_download_reused(&Path, u64)`, field `reused_bytes`, written only for
+a reuse; `record_download_started` clears it when another copy starts there without
+one; a missing or non-number value loads as `None` and keeps the record). The finished
+line and `InstallScreen::after_reuse` (set every frame from
+`Settings::download_reused(&store)`) read it, so Install says the same after a
+restart. `ops::download_need` counts a file of the right size as
 there only if the folder's own `manifest.json` (the earlier copy) lists the same hash for
 it, so a changed file of the same size is counted as still to download.
 

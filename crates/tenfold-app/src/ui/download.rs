@@ -60,6 +60,9 @@ pub struct DownloadScreen {
     /// job, for the copy `reuse_key` names). Kept while that copy downloads.
     reuse_check: Op<ReusePreview>,
     reuse_key: Option<String>,
+    /// What the folder's download record says an earlier download already had (a
+    /// reuse download resumed after a restart), read every frame.
+    recorded_reuse: Option<u64>,
 }
 
 /// How long a download may receive nothing before the screen says so.
@@ -110,6 +113,7 @@ impl DownloadScreen {
             remembers: true,
             reuse_check: Op::Idle,
             reuse_key: None,
+            recorded_reuse: None,
         }
     }
 
@@ -118,6 +122,10 @@ impl DownloadScreen {
     /// download is being resumed (its folder wins) or after its link changed. A folder
     /// typed after pinning the offer wins too: the offer is dropped.
     pub fn tick_reuse(&mut self, settings: &Settings) {
+        self.recorded_reuse = self
+            .flow
+            .prepared()
+            .and_then(|p| settings.download_reused(&p.dir));
         self.reuse_check.tick(Activity::CheckLink);
         let review = match &self.flow.stage {
             Stage::Ready(p) if self.flow.resuming().is_none() && !self.flow.link_changed() => {
@@ -926,7 +934,8 @@ impl DownloadScreen {
         ui.add_space(4.0);
         // The total the check confirmed, not what this attempt received. After a reuse,
         // what the folder lacked at the start, and what was already there.
-        widgets::inset_fact(ui, done_line(check.bytes, self.flow.reused_bytes()));
+        let reused = self.flow.reused_bytes().or(self.recorded_reuse);
+        widgets::inset_fact(ui, done_line(check.bytes, reused));
         widgets::body2(ui, "All downloaded files passed the check.");
         ui.add_space(widgets::SMALL_GAP);
         let mut next = false;

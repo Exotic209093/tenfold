@@ -138,8 +138,24 @@ pub struct DownloadRecord {
     /// When all files were in and checked; `None` while unfinished.
     #[serde(default)]
     pub finished: Option<u64>,
+    /// Started in an earlier download's folder (**Use earlier download**): the bytes of
+    /// this copy that were already there. `None` for an ordinary download, and when an
+    /// older settings file has no value or one that isn't a number (lenient: the record
+    /// stays).
+    #[serde(
+        default,
+        deserialize_with = "lenient_bytes",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reused_bytes: Option<u64>,
     #[serde(flatten)]
     pub unknown: Unknown,
+}
+
+/// A byte count, or `None` for anything that isn't one.
+fn lenient_bytes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    let v = <serde_json::Value as serde::Deserialize>::deserialize(d)?;
+    Ok(v.as_u64())
 }
 
 impl DownloadRecord {
@@ -326,6 +342,10 @@ impl Settings {
             .rev()
             .find(|r| same_path(&r.dir, dir))
         {
+            // Another copy started here without reusing: no longer a reuse download.
+            if r.copy_id != copy {
+                r.reused_bytes = None;
+            }
             r.copy_id = copy;
             r.finished = None;
             return;
@@ -337,9 +357,34 @@ impl Settings {
                 copy_id: copy,
                 started: now_secs(),
                 finished: None,
+                reused_bytes: None,
                 unknown: Unknown::default(),
             },
         );
+    }
+
+    /// The download recorded in `dir` started from an earlier download's files:
+    /// `bytes` of its copy were already there (call after
+    /// [`Settings::record_download_started`]). Kept with the record, so Install and the
+    /// finished line say so after a restart too.
+    pub fn record_download_reused(&mut self, dir: &Path, bytes: u64) {
+        if let Some(r) = self
+            .downloads
+            .iter_mut()
+            .rev()
+            .find(|r| same_path(&r.dir, dir))
+        {
+            r.reused_bytes = Some(bytes);
+        }
+    }
+
+    /// Bytes an earlier download had of the copy in `dir`, if it was a reuse download.
+    pub fn download_reused(&self, dir: &Path) -> Option<u64> {
+        self.downloads
+            .iter()
+            .rev()
+            .find(|r| same_path(&r.dir, dir))
+            .and_then(|r| r.reused_bytes)
     }
 
     /// A download finished and checked (its folder now holds the copy's manifest).
@@ -666,6 +711,7 @@ pub fn library(settings: &Settings) -> Vec<Entry> {
                 copy_id: String::new(),
                 started: 0,
                 finished: None,
+                reused_bytes: None,
                 unknown: Unknown::default(),
             });
         }
@@ -1112,6 +1158,43 @@ mod tests {
         // The same id: the index's own hash, which is what the manifest lists.
         assert_eq!(copy_id(&plan.store).unwrap(), with);
         assert_eq!(copy_id(t.path()), None);
+    }
+
+    #[test]
+    fn a_reuse_download_is_kept_with_its_record_and_old_files_load_without_it() {
+        let t = tempfile::tempdir().unwrap();
+        let dl = t.path().join("dl");
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let mut s = Settings::default();
+        s.record_download_started(&dl, Some(&a));
+        assert_eq!(s.download_reused(&dl), None);
+        // An update downloaded into this folder from its earlier files.
+        s.record_download_started(&dl, Some(&b));
+        s.record_download_reused(&dl, 4096);
+        // Resumed (after a restart, without the offer pinned): still a reuse.
+        s.record_download_started(&dl, Some(&b));
+        assert_eq!(s.download_reused(&dl), Some(4096));
+        let p = t.path().join("app.json");
+        s.save(&p).unwrap();
+        assert_eq!(Settings::load(&p).download_reused(&dl), Some(4096));
+        // Another copy downloaded here in full: no longer a reuse.
+        s.record_download_started(&dl, Some(&a));
+        assert_eq!(s.download_reused(&dl), None);
+        // Not written at all for an ordinary download (older files look the same).
+        s.save(&p).unwrap();
+        let text = fs::read_to_string(&p).unwrap();
+        assert!(!text.contains("reused_bytes"), "{text}");
+
+        // An older file without the value, and a value that isn't a number: the record
+        // loads, as not a reuse, and nothing is reported as reset.
+        let mut v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        v["downloads"][0]["reused_bytes"] = serde_json::json!("lots");
+        fs::write(&p, serde_json::to_vec(&v).unwrap()).unwrap();
+        let l = Settings::load_checked(&p);
+        assert_eq!(l.problem, None);
+        assert_eq!(l.settings.downloads.len(), 1);
+        assert_eq!(l.settings.download_reused(&dl), None);
     }
 
     #[test]

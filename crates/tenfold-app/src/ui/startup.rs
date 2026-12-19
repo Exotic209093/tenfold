@@ -109,6 +109,9 @@ impl App {
                 let id = manifest_copy_id(&p.manifest);
                 let dir = p.dir.clone();
                 self.settings.record_download_started(&dir, id.as_deref());
+                if let Some(bytes) = self.download.flow.reused_bytes() {
+                    self.settings.record_download_reused(&dir, bytes);
+                }
                 self.seen.running_download = Some(dir);
             }
             Some(_) => {}

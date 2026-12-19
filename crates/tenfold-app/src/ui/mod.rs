@@ -506,6 +506,10 @@ impl App {
         self.download.tick_reuse(&self.settings);
         self.settings.download = self.download.flow.pending();
         self.install.tick(&self.env);
+        // Install's words for a copy that went into an earlier download's folder come
+        // from that download's record (kept across restarts).
+        self.install.after_reuse = path_of(&self.install.store)
+            .is_some_and(|s| self.settings.download_reused(&s).is_some());
         self.pack.tick();
         self.update.tick();
         self.record_work();
@@ -755,7 +759,6 @@ impl App {
             // "Choose install folder" with the downloaded store.
             if let Some(dir) = self.download.flow.finished() {
                 self.install.set_store(dir);
-                self.install.after_reuse = self.download.reused();
             }
             self.go(Screen::Install);
         }
