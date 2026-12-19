@@ -19,6 +19,6 @@ pub mod serve;
 pub use fetch::{fetch, fetch_manifest, gave_up, FetchOptions, FetchReport, GaveUp};
 pub use limit::RateLimit;
 pub use manifest::{
-    build_manifest, check_store, read_manifest, refresh_index_entry, write_manifest, CheckReport,
-    Manifest, ManifestEntry, Problem,
+    build_manifest, build_manifest_reusing, check_store, read_manifest, refresh_index_entry,
+    write_manifest, write_manifest_reusing, CheckReport, Manifest, ManifestEntry, Problem,
 };

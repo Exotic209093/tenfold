@@ -713,3 +713,51 @@ fn slim_conversion_refreshes_the_manifest_and_the_store_fetches() {
     fs::remove_file(dst.join("manifest.json")).unwrap();
     assert!(!tenfold_share::refresh_index_entry(&dst, &NoProgress).unwrap());
 }
+
+#[test]
+fn a_reusing_manifest_rereads_only_what_changed_since() {
+    use tenfold_share::{build_manifest, build_manifest_reusing, read_manifest};
+    let tmp = tempfile::tempdir().unwrap();
+    let store = make_store(tmp.path());
+    let prev = read_manifest(&store).unwrap();
+    let at = fs::metadata(store.join("manifest.json"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    // Nothing changed: the same manifest as a full one.
+    let full = build_manifest(&store, &NoProgress).unwrap();
+    assert_eq!(
+        build_manifest_reusing(&store, &prev, at, &NoProgress).unwrap(),
+        full
+    );
+
+    // A pack rewritten with the same size after the manifest: read again.
+    let p0 = store.join("packs/00000.pack");
+    let mut data = fs::read(&p0).unwrap();
+    data[10] ^= 1;
+    fs::write(&p0, &data).unwrap();
+    let f = fs::File::options().write(true).open(&p0).unwrap();
+    f.set_modified(at + Duration::from_secs(10)).unwrap();
+    drop(f);
+    let m = build_manifest_reusing(&store, &prev, at, &NoProgress).unwrap();
+    assert_eq!(m, build_manifest(&store, &NoProgress).unwrap());
+    assert_ne!(m, prev);
+
+    // The contract: a file that looks untouched (same size, not newer) keeps its hash,
+    // which is why this is only for stores that grew by `update`.
+    let f = fs::File::options().write(true).open(&p0).unwrap();
+    f.set_modified(at - Duration::from_secs(10)).unwrap();
+    drop(f);
+    let m = build_manifest_reusing(&store, &prev, at, &NoProgress).unwrap();
+    let e = m
+        .files
+        .iter()
+        .find(|e| e.path == "packs/00000.pack")
+        .unwrap();
+    let old = prev
+        .files
+        .iter()
+        .find(|e| e.path == "packs/00000.pack")
+        .unwrap();
+    assert_eq!(e.blake3, old.blake3);
+}

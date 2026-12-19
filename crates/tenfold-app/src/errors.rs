@@ -133,6 +133,47 @@ pub fn explain(err: &anyhow::Error, during: Activity) -> Explained {
     }
 }
 
+/// Explain an error of [`crate::ops::update_copy`] (updating a prepared copy after a
+/// game patch). A refusal ([`crate::ops::UpdateRefused`]) says why this copy cannot be
+/// updated; a stop says the copy was left as it was; anything else is explained as
+/// for preparing a copy.
+pub fn explain_update(err: &anyhow::Error) -> Explained {
+    let detail = format!("{err:#}");
+    if is_cancelled(err) {
+        return Explained {
+            kind: Kind::Cancelled,
+            summary: "Update stopped".into(),
+            next: "The copy was left as it was before the update. Update it again when you're \
+                   ready."
+                .into(),
+            detail,
+        };
+    }
+    // As the error itself, as context added to another (anyhow finds both), or deeper.
+    let refused = err.downcast_ref::<crate::ops::UpdateRefused>().or_else(|| {
+        err.chain()
+            .find_map(|c| c.downcast_ref::<crate::ops::UpdateRefused>())
+    });
+    if let Some(r) = refused {
+        let mut next = r.0.clone();
+        if let Some(first) = next.get(..1) {
+            next = first.to_uppercase() + &next[1..];
+        }
+        next.push('.');
+        return Explained {
+            kind: Kind::Other,
+            summary: "This copy can't be updated".into(),
+            next,
+            detail,
+        };
+    }
+    let mut e = explain(err, Activity::Pack);
+    if e.kind == Kind::Other {
+        e.summary = "Couldn't update the copy".into();
+    }
+    e
+}
+
 fn classify(err: &anyhow::Error, during: Activity, detail: &str) -> (Kind, String, &'static str) {
     let task = during.task();
     if is_cancelled(err) {
@@ -316,6 +357,26 @@ mod tests {
             .context("restore")
             .unwrap_err();
         assert_eq!(explain(&e, Activity::Install).kind, Kind::Cancelled);
+    }
+
+    #[test]
+    fn update_errors() {
+        let e = explain_update(&anyhow!(tenfold_store::Cancelled).context("update"));
+        assert_eq!(e.kind, Kind::Cancelled);
+        assert!(e.next.contains("left as it was"));
+        let e = explain_update(
+            &anyhow!("slim").context(crate::ops::UpdateRefused("this copy is slim".into())),
+        );
+        assert_eq!(
+            (e.summary.as_str(), e.next.as_str()),
+            ("This copy can't be updated", "This copy is slim.")
+        );
+        assert_eq!(
+            explain_update(&anyhow!("boom")).summary,
+            "Couldn't update the copy"
+        );
+        let full = anyhow!(io::Error::new(io::ErrorKind::StorageFull, "no space"));
+        assert_eq!(explain_update(&full).kind, Kind::DiskFull);
     }
 
     #[test]

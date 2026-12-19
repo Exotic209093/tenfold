@@ -13,10 +13,11 @@ use std::time::{Duration, Instant};
 
 use common::{assert_installed, make_game, make_steam, wait};
 use tenfold_app::download::{Download, Stage};
-use tenfold_app::ops::{self, FolderState, PackPlan, Public, Sharing};
+use tenfold_app::ops::{self, FolderState, PackPlan, Public, Sharing, UpdatePlan};
 use tenfold_app::presets::Preset;
 use tenfold_app::settings::{PendingDownload, Preferences};
 use tenfold_app::{space, steam};
+use tenfold_share::check_store;
 use tenfold_share::serve::{ServeEvents, ServeOptions, Server, Transfer};
 use tenfold_store::NoProgress;
 
@@ -272,4 +273,95 @@ fn settings_limit_a_share_and_a_download() {
     let dest = t.path().join("installed");
     ops::install(&downloaded, &dest, &NoProgress).unwrap();
     assert_installed(&src, &dest);
+}
+
+/// Check `url` with the Download flow (reusing an earlier download's folder) and
+/// download it. Returns the folder and the fetch report.
+fn download_reusing(base: &Path, url: &str) -> (std::path::PathBuf, tenfold_share::FetchReport) {
+    let mut dl = Download::new(base.to_path_buf());
+    dl.set_reuse_previous(true);
+    dl.link = url.to_string();
+    dl.check().unwrap();
+    wait(60, "link check", || {
+        dl.tick();
+        match &dl.stage {
+            Stage::Ready(_) => Some(()),
+            Stage::Failed { error, .. } => panic!("check failed: {error:?}"),
+            _ => None,
+        }
+    });
+    dl.start().unwrap();
+    until_done(&mut dl);
+    let Stage::Done { prepared, result } = &dl.stage else {
+        unreachable!()
+    };
+    (prepared.dir.clone(), result.fetch.clone())
+}
+
+/// After a game patch the owner updates the prepared copy; a friend who has the
+/// previous copy downloads only the new and changed files, into the same folder, and
+/// installs the patched game.
+#[test]
+fn a_patch_is_shared_as_only_the_new_files() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("game");
+    let store = t.path().join("store");
+    make_game(&src);
+    pack(&src, &store);
+    let downloads = t.path().join("Downloads");
+
+    let mut sharing = Sharing::start(&store, None).unwrap();
+    let (first, report) = download_reusing(&downloads, &sharing.local_url);
+    assert_eq!(report.skipped, 0);
+    sharing.stop();
+
+    // The patch: one file changed, one added, and a new personal file (left out).
+    let changed = "ExampleGame/Content/Movies/intro.bin";
+    let mut data = std::fs::read(src.join(changed)).unwrap();
+    data.extend_from_slice(&common::bytes(77, 50_000));
+    std::fs::write(src.join(changed), data).unwrap();
+    let added = "ExampleGame/Content/Paks/patch_1.pak";
+    std::fs::write(src.join(added), common::bytes(78, 300 << 10)).unwrap();
+    std::fs::write(src.join("ExampleGame/Saved/Logs/new.log"), b"private").unwrap();
+
+    let up = ops::update_copy(
+        &UpdatePlan {
+            store: store.clone(),
+            src: src.clone(),
+            exclude: vec!["ExampleGame/Saved".into()],
+            preset: Preset::Fast,
+        },
+        Arc::new(NoProgress),
+    )
+    .unwrap();
+    let u = &up.update;
+    assert_eq!((u.modified, u.added, u.removed), (1, 1, 0), "{u:?}");
+    assert!(u.committed);
+    assert!(
+        up.fetch_files >= 2 && up.fetch_files < up.store_files,
+        "{up:?}"
+    );
+    assert!(up.fetch_bytes * 2 < up.store_bytes, "{up:?}");
+    // The refreshed manifest (old packs' hashes reused) matches the folder.
+    assert!(check_store(&store, &NoProgress).unwrap().is_ok());
+    let info = ops::store_info(&store).unwrap();
+    assert!(info.files.iter().all(|(p, _)| !p.contains("Saved")));
+
+    // The friend gets the new link: the earlier folder is reused and only the new and
+    // changed files come over.
+    let sharing = Sharing::start(&store, None).unwrap();
+    let (again, report) = download_reusing(&downloads, &sharing.local_url);
+    assert_eq!(again, first);
+    assert_eq!(report.downloaded, up.fetch_files, "{report:?}");
+    assert_eq!(report.received_bytes, up.fetch_bytes, "{report:?}");
+    assert_eq!(report.skipped, up.store_files - up.fetch_files);
+
+    let dest = t.path().join("installed");
+    ops::install(&again, &dest, &NoProgress).unwrap();
+    assert_installed(&src, &dest);
+    assert_eq!(
+        std::fs::read(dest.join(added)).unwrap(),
+        std::fs::read(src.join(added)).unwrap()
+    );
+    assert!(!dest.join("ExampleGame/Saved/Logs/new.log").exists());
 }
