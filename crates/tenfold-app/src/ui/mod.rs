@@ -302,6 +302,20 @@ impl App {
                         });
                     });
                     ui.add_space(32.0);
+                    // egui doesn't scroll to a widget that Tab moves the keyboard to:
+                    // bring one below or above the window into view (screen widgets
+                    // only). Only on Tab: `read_response` runs the widget's
+                    // interaction again, which after a click would drop focus a
+                    // dialog has just requested.
+                    let tabbed = ui.input(|i| i.key_pressed(egui::Key::Tab));
+                    let gained = tabbed
+                        .then(|| ui.ctx().memory(|m| m.focused()))
+                        .flatten()
+                        .and_then(|id| ui.ctx().read_response(id))
+                        .filter(|r| r.gained_focus() && ui.min_rect().contains_rect(r.rect));
+                    if let Some(r) = gained {
+                        ui.scroll_to_rect(r.rect, None);
+                    }
                 });
             });
 

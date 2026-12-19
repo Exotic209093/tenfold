@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 
-use eframe::egui::{Checkbox, RichText, Role, TextEdit, Ui, WidgetInfo};
+use eframe::egui::{self, Checkbox, Layout, RichText, Role, TextEdit, Ui, WidgetInfo};
 
 use super::path_of;
 use super::theme::{palette, semibold, size};
@@ -31,6 +31,9 @@ pub enum Made {
     Packed(Packed),
     Cleaned(Cleaned),
 }
+
+/// Suggestions shown before "More suggestions".
+const SHOWN_SUGGESTIONS: usize = 8;
 
 /// Exclusion text, file count, and what the patterns leave out (files, bytes) or why
 /// they are not valid.
@@ -389,87 +392,116 @@ impl PackScreen {
         self.excluded.as_ref().map(|(_, _, r)| r.clone())
     }
 
-    /// Personal files: the suggestions (each one click), what is left out so far with
-    /// an undo, and the total. Returns true when the patterns are not valid.
+    /// Personal files: the suggestions (each one click), the rules in force with an undo,
+    /// and what the copy will hold. Returns true when the patterns are not valid.
     fn privacy(&mut self, ui: &mut Ui) -> bool {
-        let pal = palette(ui);
         widgets::section(ui, "Protect your personal files");
         widgets::body2(
             ui,
-            "These files may contain your saves or settings. Review them before sharing. \
-             tenfold may not find every personal file.",
+            "Choose Leave out to remove files from the copy. Your originals stay unchanged. \
+             tenfold may miss personal files.",
         );
         ui.add_space(4.0);
-        let Op::Done((_, info)) = &self.scan else {
-            widgets::helper(ui, "Choose the game folder to see what to leave out.");
-            return false;
-        };
-        let current = suggest::patterns(&self.exclude);
-        let suggestions = suggest::suggest(&info.files, &current);
-        let mut add = None;
-        for s in suggestions.iter().take(8) {
-            ui.horizontal(|ui| {
-                ui.set_min_height(44.0);
-                widgets::icon(ui, Icon::AlertTriangle, 18.0, pal.warning);
-                ui.vertical(|ui| {
-                    ui.set_max_width((ui.available_width() - 140.0).max(120.0));
-                    ui.label(RichText::new(&s.pattern).monospace().color(pal.text));
-                    widgets::helper(
-                        ui,
-                        format!(
-                            "{} · {} · {}",
-                            s.reason,
-                            format::files(s.files),
-                            format::bytes(s.bytes)
-                        ),
-                    );
-                });
-                ui.with_layout(
-                    eframe::egui::Layout::right_to_left(eframe::egui::Align::Center),
-                    |ui| {
-                        let r = widgets::action(ui, Look::Secondary, "Leave out", None, None, true);
-                        let name = format!("Leave out {}", s.pattern);
-                        r.widget_info(|| WidgetInfo::labeled(Role::Button, true, &name));
-                        if r.clicked() {
-                            add = Some(s.pattern.clone());
-                        }
+        let (suggestions, scanned) = match &self.scan {
+            Op::Done((_, info)) => (
+                suggest::suggest(&info.files, &suggest::patterns(&self.exclude)),
+                info.files.len() as u64,
+            ),
+            // The scan's own working line says what is happening.
+            Op::Running(_) => return false,
+            _ => {
+                widgets::helper(
+                    ui,
+                    match self.mode {
+                        Mode::Pack => "Choose a game folder to check for personal files.",
+                        Mode::Clean => "Choose an existing copy to check for personal files.",
                     },
                 );
-            });
+                return false;
+            }
+        };
+        let pal = palette(ui);
+        let mut add = None;
+        let mut suggestion = |ui: &mut Ui, s: &suggest::Suggestion| {
+            let detail = format!(
+                "{} · {} · {}",
+                s.reason,
+                format::files(s.files),
+                format::bytes(s.bytes)
+            );
+            let name = format!("Leave out {}", s.pattern);
+            if rule_row(
+                ui,
+                (Icon::AlertTriangle, pal.warning),
+                &s.pattern,
+                &detail,
+                (Look::Secondary, "Leave out", &name),
+            ) {
+                add = Some(s.pattern.clone());
+            }
+        };
+        if suggestions.is_empty() {
+            widgets::helper(
+                ui,
+                "No more suggestions. Check for personal files before sharing.",
+            );
+        }
+        for s in suggestions.iter().take(SHOWN_SUGGESTIONS) {
+            suggestion(ui, s);
+        }
+        let more = suggestions.len().saturating_sub(SHOWN_SUGGESTIONS);
+        if more > 0 {
+            widgets::disclosure(
+                ui,
+                "pack-more-suggestions",
+                &format!("More suggestions ({more})"),
+                None,
+                |ui| {
+                    for s in &suggestions[SHOWN_SUGGESTIONS..] {
+                        suggestion(ui, s);
+                    }
+                },
+            );
         }
         if let Some(p) = add {
             suggest::add_pattern(&mut self.exclude, &p);
         }
-        // What is left out now, each with an undo.
-        let current = suggest::patterns(&self.exclude);
+        // The rules in force, each with an undo. A rule may match nothing.
         let mut remove = None;
-        for pat in &current {
-            ui.horizontal(|ui| {
-                widgets::icon(ui, Icon::CircleCheck, 18.0, pal.success);
-                ui.label(RichText::new(pat).monospace().color(pal.text));
-                ui.label(RichText::new("left out").color(pal.text2));
-                let r = widgets::action(ui, Look::Text, "Undo", None, None, true);
-                let name = format!("Undo leaving out {pat}");
-                r.widget_info(|| WidgetInfo::labeled(Role::Button, true, &name));
-                if r.clicked() {
-                    remove = Some(pat.clone());
-                }
-            });
+        for pat in suggest::patterns(&self.exclude) {
+            let name = format!("Undo leaving out {pat}");
+            if rule_row(
+                ui,
+                (Icon::CircleCheck, pal.success),
+                &pat,
+                "Exclusion rule",
+                (Look::Text, "Undo", &name),
+            ) {
+                remove = Some(pat);
+            }
         }
         if let Some(p) = remove {
             suggest::remove_pattern(&mut self.exclude, &p);
         }
+        // What the copy will hold, from the scan and all rules together (never a sum of
+        // the suggestions, which can overlap with the rules).
         match self.excluded_now() {
-            Some(Ok((n, b))) if !suggest::patterns(&self.exclude).is_empty() => {
-                ui.label(
-                    RichText::new(format!(
-                        "Excluding {} · {}",
-                        format::files(n),
-                        format::bytes(b)
-                    ))
-                    .font(semibold(size::BODY))
-                    .color(pal.text),
-                );
+            Some(Ok((n, b))) => {
+                widgets::inset(ui, |ui| {
+                    widgets::inset_fact(
+                        ui,
+                        format!("In the copy · {}", format::files(scanned.saturating_sub(n))),
+                    );
+                    if n == 0 {
+                        widgets::inset_fact(ui, format!("Left out · {}", format::files(0)));
+                        widgets::inset_note(ui, "All scanned files will be included.", false);
+                    } else {
+                        widgets::inset_fact(
+                            ui,
+                            format!("Left out · {} · {}", format::files(n), format::bytes(b)),
+                        );
+                    }
+                });
                 false
             }
             Some(Err(e)) => {
@@ -479,7 +511,7 @@ impl PackScreen {
                 });
                 true
             }
-            _ => false,
+            None => false,
         }
     }
 
@@ -506,7 +538,8 @@ impl PackScreen {
         let title = format!("Compression · {}", self.preset.label());
         let unreal_found = self.unreal_found();
         let mode = self.mode;
-        widgets::disclosure(ui, "pack-compression", &title, None, |ui| {
+        let preset = self.preset;
+        let (_, open) = widgets::disclosure_state(ui, "pack-compression", &title, |ui| {
             let pal = palette(ui);
             for p in Preset::ALL {
                 ui.radio_value(
@@ -546,6 +579,14 @@ impl PackScreen {
                 }
             }
         });
+        // Closed, the chosen preset's cost stays in view, 4 points under the heading and
+        // in line with its words (open, each choice has its own sentence).
+        if !open {
+            ui.add_space(4.0 - ui.spacing().item_spacing.y);
+            ui.indent("pack-compression-cost", |ui| {
+                widgets::helper(ui, preset.cost());
+            });
+        }
     }
 
     fn start_button(&mut self, ui: &mut Ui) {
@@ -732,6 +773,53 @@ fn summary(made: &Made) -> Vec<(&'static str, String)> {
     }
     rows
 }
+
+/// One suggestion or rule: icon, the pattern (wrapping) with a line under it, and an
+/// action in a 112-point column on the right. `action` is (look, words, accessible name).
+/// Returns true when the action was clicked.
+fn rule_row(
+    ui: &mut Ui,
+    (icon, color): (Icon, egui::Color32),
+    pattern: &str,
+    detail: &str,
+    (look, words, name): (Look, &str, &str),
+) -> bool {
+    let pal = palette(ui);
+    ui.push_id((pattern, words), |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.set_min_height(44.0);
+            widgets::icon(ui, icon, 18.0, color);
+            let text_w = (ui.available_width() - 8.0 - ROW_ACTION).max(80.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(text_w, 0.0),
+                Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(text_w);
+                    ui.add(
+                        egui::Label::new(RichText::new(pattern).monospace().color(pal.text)).wrap(),
+                    );
+                    widgets::helper(ui, detail);
+                },
+            );
+            ui.allocate_ui_with_layout(
+                egui::vec2(ROW_ACTION, 0.0),
+                Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    let r = widgets::action(ui, look, words, None, None, true);
+                    r.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
+                    r.clicked()
+                },
+            )
+            .inner
+        })
+        .inner
+    })
+    .inner
+}
+
+/// Room kept on the right of a suggestion or rule for its action.
+const ROW_ACTION: f32 = 112.0;
 
 /// `Documents\tenfold\<game>`, the suggested store folder.
 fn default_store_dir(game: &str) -> PathBuf {

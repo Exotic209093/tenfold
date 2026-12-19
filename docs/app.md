@@ -99,14 +99,19 @@ the default.
 - The downloaded copy is shown by name and size (**Change** to pick another folder).
 - If Steam is installed, the app reads Steam's own records (the registry entry for the
   Steam folder, `steamapps/libraryfolders.vdf` and each library's `appmanifest_*.acf`)
-  and, when the game's top-level folder matches an installed game, says **Steam found a
-  matching game** and fills in that game's folder (`<library>\steamapps\common\<installdir>`).
-  **Choose another Steam game** lists the others. Without Steam it says so and you
-  choose the game's folder. It never guesses paths.
+  and, when the game's top-level folder matches an installed game, fills in that game's
+  folder (`<library>\steamapps\common\<installdir>`) and says **Steam found a matching
+  game** with its name, but only while the folder is exactly that one: choosing another
+  folder removes the claim, and choosing it again brings it back. **Choose another Steam
+  game** lists the others. Without Steam it says so and you choose the game's own folder
+  (for example `D:\Games\TheGame`). It never guesses paths.
 - Game size, space needed (with a safety margin and room to replace a file) and free
   space, with **Enough space** or **Not enough space to install** (it will not start
-  without room). Matching files are kept, different game files replaced and other files
-  left alone, so a stopped install continues where it left off (**Continue
+  without room). After a finished space check (also when space is low or unknown),
+  **Install into this folder** shows the complete folder that will be used, above
+  **Install now**; when the folder already has files it adds *Files at the same path will
+  be replaced if they differ* and *Matching files stay as they are. Files outside the
+  copy are left alone.* So a stopped install continues where it left off (**Continue
   installing**). If the drive fills up during an install, the space is measured again.
 - While installing, the destination cannot be changed. **Stop installation** keeps what
   is installed.
@@ -123,18 +128,23 @@ the default.
   `Documents\tenfold\<game>`). The game folder is only read.
 - **Protect your personal files** lists what the app suggests leaving out (an Unreal
   `Saved` folder, logs, crash dumps, caches) with the reason, file count and size, and a
-  **Leave out** button each; left-out entries have **Undo**. Suggestions cannot find
+  **Leave out** button each. Eight are shown; the rest are under **More suggestions
+  (N)**. Each pattern left out is listed as an **Exclusion rule** with **Undo**. After
+  each scan a summary counts the files **In the copy** and **Left out** (with their
+  size), counted from the scanned files, so overlapping or unmatched rules are counted
+  correctly; files that couldn't be read are reported apart. Suggestions cannot find
   every personal file.
 - **Edit exclusions** opens the patterns, one per line, as in
   [sharing.md](sharing.md#1-pack-leaving-out-personal-files). A pattern that is not valid
   opens it and blocks starting.
-- **Compression · Balanced (recommended)** opens the choice:
+- **Compression · Balanced (recommended)**, with the chosen option's cost below it,
+  opens the choice:
 
   | Choice | Codec | Cost |
   | --- | --- | --- |
-  | Fast | zstd level 3 | fastest to prepare, biggest download |
-  | Balanced (recommended) | tfz level 6 | much longer to prepare than Fast; installing is about as quick |
-  | Smallest | tfz level 10 | hours for a large game; installing is much slower too |
+  | Fast | zstd level 3 | Fastest to prepare. Your friend gets the largest download. |
+  | Balanced (recommended) | tfz level 6 | Smaller download than Fast. Takes much longer to prepare, but installs about as quickly. |
+  | Smallest | tfz level 10 | Smallest download. Large games can take hours to prepare and take much longer to install. |
 
   All three use 16 MiB blocks. If the game has Unreal Engine packages (`.uasset`,
   `.umap`), **Optimise Unreal Engine textures** (the Unreal texture transform) is
@@ -379,8 +389,11 @@ cargo test --release -p tenfold-app
 - `tests/ui.rs` (Windows): drives the real window code headless with egui_kittest: Home
   and navigation, the friend's Download → Install path (with the delete confirmation),
   reopening mid-download or paused, space verdicts, the retry countdown, the step
-  indicator, navigation status lines and the close confirmation, Prepare's suggestions
-  and folded options, the Share setup in each state (no cloudflared, internet link on
+  indicator, navigation status lines and the close confirmation, Install's folder block
+  and Steam claim (match, another folder, back, low and unknown space, stopped, no
+  Steam, typing over Steam's folder without losing the keyboard), Prepare's suggestions, totals and folded options (rules that overlap or match
+  nothing, unreadable files, an existing copy, nine suggestions, the compression cost),
+  the main actions reached by Tab in the smallest window, the Share setup in each state (no cloudflared, internet link on
   and off), local-only and failed public sharing, a failed file-list update, the check
   results, keyboard access, both colour modes, the narrow layout and its menu, Home at
   four widths, and About. Navigation and Licences are also driven through AccessKit
@@ -389,6 +402,8 @@ cargo test --release -p tenfold-app
 - `tests/icon.rs` (Windows): the committed icon file matches `src/mark.rs`.
 - Screenshots of every screen and state, in dark and light mode, at the normal size,
   narrow (560 points), large, the smallest window (560 by 400, with the menu open) and
-  Home at 560, 800, 980 and 1600 points (also the ones in this folder, from `light/`):
+  Home at 560, 800, 980 and 1600 points, and Install and Prepare states at 560 by 400
+  (top and bottom), 800 and 980 points (`forms/`, `forms-dark/`); the images in this
+  folder come from `light/`:
   `TENFOLD_SHOTS=<dir> cargo test --release -p tenfold-app --test ui screenshots -- --ignored`.
   The tunnel there is a stand-in script; no test starts a real tunnel.

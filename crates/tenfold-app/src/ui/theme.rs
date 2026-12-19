@@ -110,6 +110,8 @@ pub mod size {
     pub const SECTION: f32 = 17.0;
     pub const BODY: f32 = 16.0;
     pub const NAV: f32 = 15.0;
+    /// Explanations inside an inset.
+    pub const NOTE: f32 = 15.0;
     pub const HELPER: f32 = 14.0;
     pub const CODE: f32 = 13.0;
 }

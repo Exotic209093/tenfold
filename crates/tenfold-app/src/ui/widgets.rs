@@ -301,6 +301,54 @@ pub fn header(ui: &mut Ui, title: &str, about: &str) {
     ui.add_space(20.0);
 }
 
+/// The inset for what to check before the main action (the folder a game goes into, what
+/// a copy will hold): full width, tinted, 12 points of padding, lines 4 apart. Its
+/// neighbours sit 12 points away, egui's item spacing included.
+pub fn inset<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let p = palette(ui);
+    let gap = 12.0 - ui.spacing().item_spacing.y;
+    ui.add_space(gap);
+    let r = Frame::new()
+        .fill(p.inset)
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 4.0;
+            add(ui)
+        })
+        .inner;
+    ui.add_space(gap);
+    r
+}
+
+/// The main fact in an inset: 16-point semibold, wrapping, selectable.
+pub fn inset_fact(ui: &mut Ui, text: impl Into<String>) -> Response {
+    let p = palette(ui);
+    ui.add(
+        egui::Label::new(
+            RichText::new(text.into())
+                .font(semibold(size::BODY))
+                .color(p.text),
+        )
+        .wrap()
+        .selectable(true),
+    )
+}
+
+/// An explanation in an inset (or a caution, in the caution colour).
+pub fn inset_note(ui: &mut Ui, text: impl Into<String>, caution: bool) -> Response {
+    let p = palette(ui);
+    ui.add(
+        egui::Label::new(
+            RichText::new(text.into())
+                .size(size::NOTE)
+                .color(if caution { p.warning } else { p.text2 }),
+        )
+        .wrap(),
+    )
+}
+
 /// The bounded working area of a screen.
 pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     let p = palette(ui);
@@ -878,7 +926,18 @@ pub fn disclosure<R>(
     open: Option<bool>,
     add: impl FnOnce(&mut Ui) -> R,
 ) -> Option<R> {
-    disclosure_with(ui, id, title, false, open, add)
+    disclosure_with(ui, id, title, false, open, add).0
+}
+
+/// A closed-by-default section that also says whether it is open now (after this
+/// frame's clicks), for a line shown under it only while closed.
+pub fn disclosure_state<R>(
+    ui: &mut Ui,
+    id: &str,
+    title: &str,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> (Option<R>, bool) {
+    disclosure_with(ui, id, title, false, None, add)
 }
 
 /// A section that opens and closes, open until the user closes it.
@@ -888,7 +947,7 @@ pub fn disclosure_open<R>(
     title: &str,
     add: impl FnOnce(&mut Ui) -> R,
 ) -> Option<R> {
-    disclosure_with(ui, id, title, true, None, add)
+    disclosure_with(ui, id, title, true, None, add).0
 }
 
 fn disclosure_with<R>(
@@ -898,7 +957,7 @@ fn disclosure_with<R>(
     default_open: bool,
     open: Option<bool>,
     add: impl FnOnce(&mut Ui) -> R,
-) -> Option<R> {
+) -> (Option<R>, bool) {
     let p = palette(ui);
     let mut h = egui::CollapsingHeader::new(
         RichText::new(title)
@@ -911,6 +970,7 @@ fn disclosure_with<R>(
         h = h.open(open);
     }
     let r = h.show(ui, add);
+    let header = r.header_response.id;
     // egui marks the header expanded or collapsed for assistive technology, which then
     // offers Expand and Collapse (Windows UI Automation offers nothing else for a
     // disclosure), but egui itself only acts on Click. Act on the other two here.
@@ -938,13 +998,19 @@ fn disclosure_with<R>(
             }
         }
     }
-    r.body_returned
+    let open = egui::collapsing_header::CollapsingState::load_with_default_open(
+        ui.ctx(),
+        header,
+        default_open,
+    )
+    .is_open();
+    (r.body_returned, open)
 }
 
 // ------------------------------------------------------------------------- Folders
 
 /// Which folder field a folder dialog is for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Field {
     PackSource,
     PackStore,
@@ -1061,7 +1127,12 @@ pub fn folder_row(
             words + 18.0 + ui.spacing().icon_spacing + 2.0 * ui.spacing().button_padding.x + 4.0;
         let w = (ui.available_width() - browse_w - ui.spacing().item_spacing.x).max(120.0);
         let r = ui
-            .add_enabled(enabled, field_edit(value, hint, w))
+            .add_enabled(
+                enabled,
+                // A fixed id: rows above it come and go as it is typed in (the Steam
+                // claim), and an automatic id would then lose the keyboard.
+                field_edit(value, hint, w).id(egui::Id::unique(("folder-field", field))),
+            )
             .labelled_by(l.id);
         changed |= r.changed();
         let b = action(
