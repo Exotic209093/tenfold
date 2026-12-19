@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 use anyhow::{ensure, Context, Result};
 
 use crate::limit::RateLimit;
+use crate::lineage::{read_lineage, LINEAGE_NAME};
 use crate::manifest::{read_manifest, to_hex, Manifest, MANIFEST_NAME};
 
 /// Longest request line accepted (414 past it).
@@ -179,6 +180,22 @@ impl Server {
                 mime: "application/json",
             },
         );
+        // The copy's lineage (see `crate::lineage`), when it has a valid one for this
+        // manifest: lets a friend reuse an earlier download. Optional; never fatal.
+        if let Ok(Some(l)) = read_lineage(store_dir) {
+            if l.belongs_to(&manifest) {
+                if let Ok(bytes) = l.to_json() {
+                    routes.insert(
+                        LINEAGE_NAME.to_string(),
+                        Route::Bytes {
+                            etag: format!("\"{}\"", to_hex(blake3::hash(&bytes).as_bytes())),
+                            data: Arc::new(bytes),
+                            mime: "application/json",
+                        },
+                    );
+                }
+            }
+        }
         for e in &manifest.files {
             let path = store_dir.join(&e.path);
             let size = fs::metadata(&path).map(|m| m.len()).ok();

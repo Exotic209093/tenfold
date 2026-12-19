@@ -8,7 +8,9 @@ repository.workspace = true
 
 [dependencies]
 anyhow = "1"
-serde = { version = "1", features = ["derive"] }
+# Identity of a copy without a manifest (BLAKE3 of its index, as the manifest lists).
+blake3 = "1"
+serde ={ version = "1", features = ["derive"] }
 serde_json = "1"
 tenfold-share = { path = "../tenfold-share" }
 tenfold-store = { path = "../tenfold-store" }

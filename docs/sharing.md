@@ -144,6 +144,10 @@ plus a total every minute. Ctrl+C stops it cleanly (a second Ctrl+C exits at onc
   `ETag`/`If-Range`, so a resumed download can never mix two versions of a file),
   limits connections (`--max-connections`, default 32), request size and header
   time, and never reads a request body.
+- **Lineage:** if the store folder has a `lineage.json` that belongs to its manifest
+  (the app writes one when it updates a copy after a game patch), it is served too, so
+  the friend's app can prove that an earlier download is a predecessor of this copy and
+  reuse its folder. It is not part of the manifest; without it nothing changes.
 - **Upload speed:** `--limit-kib <n>` caps what the server sends at `n` KiB per
   second across all connections (default 0: no limit), so a share does not fill the
   owner's line. `ServeOptions::upload_limit` / `Server::upload_limit` change it while

@@ -488,3 +488,61 @@ fn stop_returns_promptly_with_open_connections() {
     srv.thread.take().unwrap().join().unwrap();
     assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
 }
+
+#[test]
+fn lineage_is_served_when_it_belongs_to_the_copy() {
+    use tenfold_share::lineage::{manifest_copy_id, Lineage, LINEAGE_NAME};
+    use tenfold_share::{fetch_lineage, write_lineage};
+    let tmp = tempfile::tempdir().unwrap();
+    let store = make_store(tmp.path());
+    let m = read_manifest(&store).unwrap();
+    let id = manifest_copy_id(&m).unwrap();
+
+    // None yet: the fetch says so (404), not an error.
+    let srv = Running::start(&store, |_| {});
+    let url = srv.url("manifest.json");
+    assert_eq!(
+        fetch_lineage(&url, &m, &fetch_opts(), &NoProgress).unwrap(),
+        None
+    );
+    drop(srv);
+
+    let l = Lineage::successor(&id, &"a".repeat(64), None, vec!["x".into()]).unwrap();
+    write_lineage(&store, &l).unwrap();
+    let srv = Running::start(&store, |_| {});
+    let url = srv.url("manifest.json");
+    assert_eq!(
+        fetch_lineage(&url, &m, &fetch_opts(), &NoProgress).unwrap(),
+        Some(l.clone())
+    );
+    assert_eq!(
+        get(srv.addr, &format!("/{TOKEN}/{LINEAGE_NAME}"), "").status,
+        200
+    );
+    // Without the token: nothing.
+    assert_eq!(get(srv.addr, &format!("/{LINEAGE_NAME}"), "").status, 404);
+    drop(srv);
+
+    // A lineage for another copy is neither written nor served.
+    let other = Lineage::successor(&"b".repeat(64), &id, None, vec![]).unwrap();
+    assert!(write_lineage(&store, &other).is_err());
+    fs::write(store.join(LINEAGE_NAME), other.to_json().unwrap()).unwrap();
+    let srv = Running::start(&store, |_| {});
+    assert_eq!(
+        get(srv.addr, &format!("/{TOKEN}/{LINEAGE_NAME}"), "").status,
+        404
+    );
+    let url = srv.url("manifest.json");
+    assert_eq!(
+        fetch_lineage(&url, &m, &fetch_opts(), &NoProgress).unwrap(),
+        None
+    );
+    // Hostile bytes are not served either.
+    drop(srv);
+    fs::write(store.join(LINEAGE_NAME), b"{not json").unwrap();
+    let srv = Running::start(&store, |_| {});
+    assert_eq!(
+        get(srv.addr, &format!("/{TOKEN}/{LINEAGE_NAME}"), "").status,
+        404
+    );
+}
