@@ -16,6 +16,7 @@ use crate::index::{BlockEntry, ChunkEntry, DictEntry, FileEntry, Index};
 use crate::order::{resolve_touches, Touch};
 use crate::progress::{is_cancelled, Cancelled, NoProgress, Reporter, Tracker};
 use crate::read::MAX_BLOCK_ULEN;
+use crate::unreal::transform::Choice;
 use crate::{unreal, SourceFile, Store};
 
 #[derive(Clone, Copy, Debug)]
@@ -100,7 +101,7 @@ pub struct Writer {
     pack_len: u64,
     pack_bytes: u64,
     report: IngestReport,
-    unreal: bool,
+    unreal: Choice,
     dicts: DictSet,
     /// Bytes each dictionary id (0 = none) contributes to the open block.
     votes: Vec<(u16, u64)>,
@@ -118,8 +119,15 @@ pub struct Writer {
 impl Writer {
     /// Opt in to format-aware transforms for Unreal packages (`.uasset`, `.umap`): BCn
     /// texture mips are stored as byte planes. Restores are bit-exact either way.
-    pub fn with_unreal_transform(mut self, on: bool) -> Self {
-        self.unreal = on;
+    /// Same as [`Writer::with_unreal`] with [`Choice::Planes`] or [`Choice::Off`].
+    pub fn with_unreal_transform(self, on: bool) -> Self {
+        self.with_unreal(if on { Choice::Planes } else { Choice::Off })
+    }
+
+    /// Choose the transform for Unreal packages: byte planes, or the BCn context model
+    /// (much smaller texture mips, much slower to undo; for cold and share-only stores).
+    pub fn with_unreal(mut self, choice: Choice) -> Self {
+        self.unreal = choice;
         self
     }
 
@@ -207,7 +215,7 @@ impl Writer {
             pack_len: 0,
             pack_bytes: 0,
             report: IngestReport::default(),
-            unreal: false,
+            unreal: Choice::Off,
             dicts: DictSet::new(),
             votes: Vec::new(),
             hot_tier: None,
@@ -257,7 +265,7 @@ impl Writer {
         &mut self.index.files
     }
 
-    pub(crate) fn unreal(&self) -> bool {
+    pub(crate) fn unreal(&self) -> Choice {
         self.unreal
     }
 
@@ -980,7 +988,7 @@ struct DiskSource<'a> {
     root: &'a Path,
     files: &'a [SourceFile],
     bounds: (u32, u32, u32),
-    unreal: bool,
+    unreal: Choice,
 }
 
 impl HotSource for DiskSource<'_> {
@@ -1019,7 +1027,7 @@ impl HotSource for DiskSource<'_> {
 struct StoreSource<'a> {
     store: &'a Store,
     bounds: (u32, u32, u32),
-    unreal: bool,
+    unreal: Choice,
     /// Only these files of `store` (by index), in this order; `None` = all.
     files: Option<&'a [usize]>,
 }
@@ -1162,7 +1170,7 @@ fn prepare_from_store(
     src: &Store,
     f: usize,
     bounds: (u32, u32, u32),
-    unreal: bool,
+    unreal: Choice,
 ) -> Result<Prepared> {
     let entry = &src.index().files[f];
     let mut data = Vec::new();
@@ -1177,7 +1185,12 @@ fn prepare_from_store(
     Ok(p)
 }
 
-fn prepare(root: &Path, f: &SourceFile, bounds: (u32, u32, u32), unreal: bool) -> Option<Prepared> {
+fn prepare(
+    root: &Path,
+    f: &SourceFile,
+    bounds: (u32, u32, u32),
+    unreal: Choice,
+) -> Option<Prepared> {
     let data = fs::read(root.join(&f.rel)).ok()?;
     Some(prepare_data(f.rel.clone(), data, f.mtime, bounds, unreal))
 }
@@ -1189,7 +1202,7 @@ pub(crate) fn prepare_data(
     data: Vec<u8>,
     mtime: u64,
     bounds: (u32, u32, u32),
-    unreal: bool,
+    unreal: Choice,
 ) -> Prepared {
     let hash = *blake3::hash(&data).as_bytes();
     cut(rel, data, hash, mtime, bounds, unreal)
@@ -1202,12 +1215,13 @@ pub(crate) fn cut(
     hash: [u8; 32],
     mtime: u64,
     (min, avg, max): (u32, u32, u32),
-    unreal: bool,
+    unreal: Choice,
 ) -> Prepared {
-    let mut transform = 0;
-    if unreal && unreal::transform::eligible_path(&rel) && unreal::transform::apply(&mut data) {
-        transform = unreal::transform::ID;
-    }
+    let transform = if unreal::transform::eligible_path(&rel) {
+        unreal::transform::apply_choice(&mut data, unreal)
+    } else {
+        0
+    };
     let chunks = if data.is_empty() {
         Vec::new()
     } else {

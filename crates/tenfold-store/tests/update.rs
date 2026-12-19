@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tenfold_store::gc::{gc, GcOptions};
 use tenfold_store::index::Index;
+use tenfold_store::unreal::transform::Choice;
 use tenfold_store::update::{update, UpdateOptions};
 use tenfold_store::{scan, Order, Store, WriteOptions, Writer};
 
@@ -37,7 +38,7 @@ fn write_opts() -> WriteOptions {
 fn update_opts() -> UpdateOptions {
     UpdateOptions {
         write: write_opts(),
-        unreal: false,
+        unreal: Choice::Off,
     }
 }
 

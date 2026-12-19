@@ -19,6 +19,7 @@ use tenfold_share::{
     FetchReport, Manifest,
 };
 use tenfold_store::repack::{repack_opts, verify_store_with, RepackOptions, RepackReport};
+use tenfold_store::unreal::transform::{Choice, ID_MODEL};
 use tenfold_store::{
     scan, scan_excluding, Exclude, IngestReport, Order, Reporter, RestoreOptions, RestoreReport,
     Store, Writer,
@@ -188,7 +189,12 @@ pub fn clean(plan: &CleanPlan, progress: Arc<dyn Reporter>) -> Result<Cleaned> {
     let existed = plan.dst.exists();
     let result = (|| {
         let src = open_store(&plan.src)?;
-        let unreal = src.index().files.iter().any(|f| f.transform != 0);
+        // Keep the texture transform the source store was built with.
+        let unreal = match src.index().files.iter().map(|f| f.transform).max() {
+            None | Some(0) => Choice::Off,
+            Some(ID_MODEL) => Choice::Model,
+            Some(_) => Choice::Planes,
+        };
         let repack = repack_opts(
             &src,
             &plan.dst,
@@ -204,7 +210,7 @@ pub fn clean(plan: &CleanPlan, progress: Arc<dyn Reporter>) -> Result<Cleaned> {
         let m = write_manifest(&plan.dst, &*progress)?;
         Ok(Cleaned {
             repack,
-            unreal,
+            unreal: unreal != Choice::Off,
             store_files: m.total_files,
             store_bytes: m.total_bytes,
         })

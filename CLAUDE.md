@@ -20,7 +20,14 @@ up to hardware limits. All Rust. Public, MIT. Never commit private measurement d
   for apply/undo, `region_table_from`/`region_table_head` from header + texture exports
   only, equal when Ok; `read_extent` = what a range of a transformed file needs, shared by
   the ingest hot pass and the mount hot list), `synth.rs` (`textures_package`: test
-  packages with several textures).
+  packages with several textures). Transform ids: 1 = planes (`bcn.rs`), 2 = BCn context
+  model (`bcnmodel.rs`: raster-order blocks, endpoints as lo/hi/order with median
+  prediction, indices coded per pixel against the neighbour-predicted pixel projected on
+  the palette; 7-input mixer on `tfz::cm`'s coder; region = `0xB2, len:u32, stream,
+  zeros`, or the mip as is). `Choice` (Off/Planes/Model) is the writer option
+  (`with_unreal`); CLI `--unreal-transform auto|planes|model` (auto = model for tfz:10-12).
+  Undo by id: `Region::undo(id, ..)`, `undo_id`. Measure: `tenfold unreal-bcn-model <root>
+  <list.tsv> --levels 6,10,12` (list = `path<TAB>size` lines).
 - `crates/tenfold-store/src/tfz/` – own codec: `mod.rs` (LZ parse, stream format, decoder),
   `huffman.rs` (11-bit canonical Huffman, 6 interleaved streams, split length/symbol tables), `filter.rs` (reversible pre-filters,
   chosen per block by `choose_filter`; `Spec` = filter id + parameters at the block start),

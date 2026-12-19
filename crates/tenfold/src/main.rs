@@ -31,6 +31,7 @@ use tenfold_store::order::{
     apply_order, parse_order_file, parse_trace, procmon_paths, procmon_ranges, trace_line,
 };
 use tenfold_store::repack::{repack_opts, verify_store_with, RepackOptions};
+use tenfold_store::unreal::transform::{self, Choice};
 use tenfold_store::update::{update, UpdateOptions};
 use tenfold_store::{
     clear_thread_caches, scan, scan_excluding, Codec, Exclude, Order, ReadMode, RestoreOptions,
@@ -111,6 +112,9 @@ enum Cmd {
         /// shows an "unreal" line): a repack without it writes those files plain.
         #[arg(long)]
         unreal: bool,
+        /// Transform for --unreal (see `ingest --unreal-transform`).
+        #[arg(long, value_enum, default_value_t = UnrealArg::Auto)]
+        unreal_transform: UnrealArg,
         /// Write the new store's index in slim form (no chunk hashes, compressed): much
         /// smaller, for a store that will only be read or shared. `update` refuses it.
         #[arg(long)]
@@ -346,6 +350,19 @@ enum Cmd {
         #[arg(long, default_value_t = 4)]
         threads: usize,
     },
+    /// Compare the plane transform with the BCn context model on the texture mips of a
+    /// fixed list of UE4 packages (`path<TAB>size` lines, relative to ROOT). Read-only.
+    UnrealBcnModel {
+        root: PathBuf,
+        list: PathBuf,
+        /// tfz levels the stored bytes are measured at.
+        #[arg(long, value_delimiter = ',', default_value = "6,10")]
+        levels: Vec<u8>,
+        #[arg(long, default_value_t = 4)]
+        threads: usize,
+        #[arg(long, default_value_t = usize::MAX)]
+        max_files: usize,
+    },
     /// Measure hardware limits (disk, memory, codec speed) using one large file,
     /// and print the best read speed each codec could reach. Read-only.
     Gauge {
@@ -471,6 +488,11 @@ struct WriteArgs {
     /// Store BCn texture mips of .uasset/.umap files as byte planes (lossless).
     #[arg(long)]
     unreal: bool,
+    /// Transform for --unreal: auto (the BCn context model with tfz:10-12, byte planes
+    /// otherwise), planes (undoes at memory speed) or model (texture mips about 15%
+    /// smaller than planes at tfz:10, but a few MB/s per core to undo: cold stores).
+    #[arg(long, value_enum, default_value_t = UnrealArg::Auto)]
+    unreal_transform: UnrealArg,
     /// Train a shared dictionary of this many KiB per file extension from the source
     /// files and give it to the tfz codec (needs --codec tfz). 0 = no dictionaries.
     /// The dictionaries are stored in the store; blocks keep one only if it helps.
@@ -483,6 +505,28 @@ struct WriteArgs {
     /// extension with enough data.
     #[arg(long, value_delimiter = ',')]
     dict_ext: Vec<String>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum UnrealArg {
+    Auto,
+    Planes,
+    Model,
+}
+
+impl UnrealArg {
+    /// The writer's choice when `--unreal` is `on` and the codec is `codec`.
+    fn choice(self, on: bool, codec: Codec) -> Choice {
+        match (on, self) {
+            (false, _) => Choice::Off,
+            (true, UnrealArg::Planes) => Choice::Planes,
+            (true, UnrealArg::Model) => Choice::Model,
+            (true, UnrealArg::Auto) => match codec {
+                Codec::Tfz(level) if level >= tenfold_store::tfz::CM_LEVEL => Choice::Model,
+                _ => Choice::Planes,
+            },
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -539,6 +583,10 @@ impl WriteArgs {
 }
 
 impl WriteArgs {
+    fn unreal(&self) -> Choice {
+        self.unreal_transform.choice(self.unreal, self.codec)
+    }
+
     fn options(&self) -> WriteOptions {
         WriteOptions {
             codec: self.codec,
@@ -598,7 +646,7 @@ fn main() -> Result<()> {
             let t = Instant::now();
             let line = Arc::new(ProgressLine::new());
             let mut w = Writer::create(&store, opts.options())?
-                .with_unreal_transform(opts.unreal)
+                .with_unreal(opts.unreal())
                 .with_slim_index(slim_index)
                 .with_progress(line.clone());
             if let Some(dicts) = dicts {
@@ -633,7 +681,7 @@ fn main() -> Result<()> {
                 &src,
                 UpdateOptions {
                     write: opts.options(),
-                    unreal: opts.unreal,
+                    unreal: opts.unreal(),
                 },
             )?;
             println!(
@@ -685,8 +733,10 @@ fn main() -> Result<()> {
             hot,
             exclude,
             unreal,
+            unreal_transform,
             slim_index,
         } => {
+            let unreal = unreal_transform.choice(unreal, codec);
             let exclude = exclude.parse()?;
             let trace = match order_file {
                 Some(path) => parse_trace(
@@ -955,9 +1005,13 @@ fn main() -> Result<()> {
                 .filter(|b| b.codec == tenfold_store::codec::BlockCodec::Raw)
                 .count();
             println!("files   {}", idx.files.len());
-            let transformed = idx.files.iter().filter(|f| f.transform != 0).count();
-            if transformed > 0 {
-                println!("unreal  {transformed} files stored with the texture transform");
+            let with = |id: u8| idx.files.iter().filter(|f| f.transform == id).count();
+            let (planes, model) = (with(transform::ID), with(transform::ID_MODEL));
+            if planes + model > 0 {
+                println!(
+                    "unreal  {} files stored with the texture transform ({planes} planes, {model} BCn model)",
+                    planes + model
+                );
             }
             println!("chunks  {}", idx.chunks.len());
             println!("blocks  {} ({raw} raw)", idx.blocks.len());
@@ -1107,6 +1161,19 @@ fn main() -> Result<()> {
             max_mib,
             level,
             threads,
+        })?,
+        Cmd::UnrealBcnModel {
+            root,
+            list,
+            levels,
+            threads,
+            max_files,
+        } => unreal_probe::run_model(&unreal_probe::ModelOptions {
+            root: &root,
+            list: &list,
+            levels,
+            threads,
+            max_files,
         })?,
         Cmd::Gauge {
             file,
@@ -1459,7 +1526,7 @@ fn bench(src: &Path, dir: &Path, opts: &WriteArgs) -> Result<BenchResult> {
     let t = Instant::now();
     let mut w = Writer::create(dir, opts.options())
         .context("create bench store")?
-        .with_unreal_transform(opts.unreal);
+        .with_unreal(opts.unreal());
     if let Some(dicts) = dicts {
         w = w.with_dicts(dicts);
     }

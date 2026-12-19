@@ -17,14 +17,43 @@
 use std::ops::Range;
 
 use anyhow::{bail, ensure, Context, Result};
+use rayon::prelude::*;
 
 use super::bcn::{self, Mode};
+use super::bcnmodel;
 use super::package::{parse_summary_head, Package};
 use super::probe;
 use super::texture::{self, Bcn, Location, Texture};
 
-/// Transform id recorded in the store index.
+/// Transform id recorded in the store index: each mip stored as byte planes.
 pub const ID: u8 = 1;
+/// Transform id of the BCn context model: each mip stored as an arithmetic-coded
+/// stream (`bcnmodel`) followed by zeros, same length (see [`Region::undo`]).
+pub const ID_MODEL: u8 = 2;
+
+/// First byte of a model-coded region; a region that does not start with it is the
+/// original mip, stored as is because the stream would not fit.
+const MODEL_TAG: u8 = 0xB2;
+/// Tag and the 32-bit little-endian stream length.
+const MODEL_HEADER: usize = 5;
+
+/// Which transform a writer applies to Unreal packages.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Choice {
+    /// Packages are stored as they are.
+    #[default]
+    Off,
+    /// Transform [`ID`]: byte planes, a permutation that undoes at memory speed.
+    Planes,
+    /// Transform [`ID_MODEL`]: the BCn context model, much smaller and much slower to
+    /// undo (a few MB/s per core); meant for cold and share-only stores.
+    Model,
+}
+
+/// Whether `id` is a transform this version can undo (0 is no transform).
+pub fn known(id: u8) -> bool {
+    matches!(id, 0 | ID | ID_MODEL)
+}
 
 /// Mips smaller than this are left alone: no measurable gain, and they are cheap to skip.
 const MIN_BYTES: usize = 4096;
@@ -45,17 +74,60 @@ pub struct Region {
 }
 
 impl Region {
-    /// Invert this region: `planes` is its transformed bytes (`range.len()` of them),
-    /// `out` receives the original bytes (same length).
-    pub fn undo(&self, planes: &[u8], out: &mut [u8]) -> Result<()> {
+    /// Invert this region of a file stored with transform `id` ([`ID`] or
+    /// [`ID_MODEL`]): `stored` is its transformed bytes (`range.len()` of them), `out`
+    /// receives the original bytes (same length).
+    pub fn undo(&self, id: u8, stored: &[u8], out: &mut [u8]) -> Result<()> {
         ensure!(
-            planes.len() == self.range.len() && out.len() == self.range.len(),
+            stored.len() == self.range.len() && out.len() == self.range.len(),
             "unreal: region of {} bytes given {} and {}",
             self.range.len(),
-            planes.len(),
+            stored.len(),
             out.len()
         );
-        bcn::inverse(self.kind, self.blocks_x, Mode::PLANES, planes, out)
+        match id {
+            ID => bcn::inverse(self.kind, self.blocks_x, Mode::PLANES, stored, out),
+            ID_MODEL => {
+                if stored.first() != Some(&MODEL_TAG) {
+                    out.copy_from_slice(stored);
+                    return Ok(());
+                }
+                let head = stored
+                    .get(1..MODEL_HEADER)
+                    .context("unreal: model region shorter than its header")?;
+                let len = u32::from_le_bytes(head.try_into()?) as usize;
+                let end = MODEL_HEADER
+                    .checked_add(len)
+                    .filter(|&e| e <= stored.len())
+                    .context("unreal: model stream longer than its region")?;
+                ensure!(
+                    stored[end..].iter().all(|&b| b == 0),
+                    "unreal: model region padding is not zero"
+                );
+                bcnmodel::decode(self.kind, self.blocks_x, &stored[MODEL_HEADER..end], out)
+            }
+            _ => bail!("unreal: unknown transform {id}"),
+        }
+    }
+
+    /// The model-coded form of this region's original bytes `mip`, or None when it
+    /// cannot be stored that way (the stream does not fit and the mip starts with the
+    /// tag, so it cannot be stored as is either). Checked by decoding it again.
+    fn model(&self, mip: &[u8]) -> Option<Vec<u8>> {
+        let stream = bcnmodel::encode(self.kind, self.blocks_x, mip);
+        let out = if MODEL_HEADER + stream.len() <= mip.len() {
+            let mut out = vec![0u8; mip.len()];
+            out[0] = MODEL_TAG;
+            out[1..MODEL_HEADER].copy_from_slice(&u32::try_from(stream.len()).ok()?.to_le_bytes());
+            out[MODEL_HEADER..MODEL_HEADER + stream.len()].copy_from_slice(&stream);
+            out
+        } else if mip.first() != Some(&MODEL_TAG) {
+            mip.to_vec()
+        } else {
+            return None;
+        };
+        let mut back = vec![0u8; mip.len()];
+        (self.undo(ID_MODEL, &out, &mut back).is_ok() && back == mip).then_some(out)
     }
 }
 
@@ -253,9 +325,72 @@ pub fn apply(file: &mut [u8]) -> bool {
 pub fn undo(file: &mut [u8]) -> Result<()> {
     for r in region_table(file) {
         let planes = file[r.range.clone()].to_vec();
-        r.undo(&planes, &mut file[r.range.clone()])?;
+        r.undo(ID, &planes, &mut file[r.range.clone()])?;
     }
     Ok(())
+}
+
+/// Apply the transform `choice` asks for in place and return the id to record for the
+/// file (0: unchanged). [`Choice::Model`] falls back to [`ID`] when some region cannot
+/// be model-coded, so a file always has one transform. Regions are coded in parallel.
+pub fn apply_choice(file: &mut [u8], choice: Choice) -> u8 {
+    match choice {
+        Choice::Off => 0,
+        Choice::Planes => {
+            if apply(file) {
+                ID
+            } else {
+                0
+            }
+        }
+        Choice::Model => {
+            let regions = region_table(file);
+            if regions.is_empty() {
+                return 0;
+            }
+            let coded: Option<Vec<Vec<u8>>> = regions
+                .par_iter()
+                .map(|r| r.model(&file[r.range.clone()]))
+                .collect();
+            match coded {
+                Some(coded) => {
+                    for (r, c) in regions.iter().zip(coded) {
+                        file[r.range.clone()].copy_from_slice(&c);
+                    }
+                    ID_MODEL
+                }
+                None => apply_choice(file, Choice::Planes),
+            }
+        }
+    }
+}
+
+/// Undo transform `id` (as recorded in the index: 0, [`ID`] or [`ID_MODEL`]) on a
+/// whole file. Model regions are decoded in parallel.
+pub fn undo_id(file: &mut [u8], id: u8) -> Result<()> {
+    match id {
+        0 => Ok(()),
+        ID => undo(file),
+        ID_MODEL => {
+            let regions = region_table(file);
+            // The regions are sorted and disjoint: split the file into one slice each.
+            let mut parts = Vec::with_capacity(regions.len());
+            let mut rest: &mut [u8] = file;
+            let mut at = 0;
+            for r in &regions {
+                let (_, tail) = std::mem::take(&mut rest).split_at_mut(r.range.start - at);
+                let (mid, tail) = tail.split_at_mut(r.range.len());
+                parts.push((r, mid));
+                rest = tail;
+                at = r.range.end;
+            }
+            parts.into_par_iter().try_for_each(|(r, mid)| {
+                let stored = mid.to_vec();
+                r.undo(ID_MODEL, &stored, mid)
+            })
+        }
+        _ => bail!("unreal: unknown transform {id}"),
+    }
 }
 
 #[cfg(test)]
@@ -356,16 +491,125 @@ mod tests {
             let mut rebuilt = file.clone();
             for r in &table {
                 let mut out = vec![0u8; r.range.len()];
-                r.undo(&file[r.range.clone()], &mut out).unwrap();
+                r.undo(ID, &file[r.range.clone()], &mut out).unwrap();
                 assert_eq!(out, orig[r.range.clone()], "{what} {r:?}");
                 rebuilt[r.range.clone()].copy_from_slice(&out);
                 // Wrong lengths are an error, not a panic.
                 assert!(r
-                    .undo(&file[r.range.start..r.range.end - 1], &mut out)
+                    .undo(ID, &file[r.range.start..r.range.end - 1], &mut out)
                     .is_err());
             }
             assert_eq!(rebuilt, orig, "{what}");
         }
+    }
+
+    #[test]
+    fn model_regions_invert_on_their_own() {
+        for (what, orig) in packages() {
+            let mut file = orig.clone();
+            let id = apply_choice(&mut file, Choice::Model);
+            assert_eq!(file.len(), orig.len());
+            let table = region_table_head(&file, file.len()).unwrap();
+            assert_eq!(table, region_table(&orig), "{what}");
+            if table.is_empty() {
+                assert_eq!((id, &file), (0, &orig), "{what}");
+                continue;
+            }
+            assert_eq!(id, ID_MODEL, "{what}");
+            for r in &table {
+                let mut out = vec![0u8; r.range.len()];
+                r.undo(ID_MODEL, &file[r.range.clone()], &mut out).unwrap();
+                assert_eq!(out, orig[r.range.clone()], "{what} {r:?}");
+                // Coded, not stored as is: synthetic mips have smooth endpoints.
+                assert_eq!(file[r.range.start], MODEL_TAG, "{what} {r:?}");
+                assert!(r
+                    .undo(ID_MODEL, &file[r.range.start..r.range.end - 1], &mut out)
+                    .is_err());
+            }
+            let mut whole = file.clone();
+            undo_id(&mut whole, id).unwrap();
+            assert_eq!(whole, orig, "{what}");
+        }
+    }
+
+    #[test]
+    fn model_stores_noise_as_is_or_falls_back_to_planes() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut noise = |len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (x >> 24) as u8
+                })
+                .collect()
+        };
+        let r = Region {
+            kind: Bcn::Bc1,
+            blocks_x: 16,
+            range: 0..4096,
+        };
+        // Noise does not shrink: stored as is when its first byte is not the tag.
+        let mut mip = noise(4096);
+        mip[0] = !MODEL_TAG;
+        assert_eq!(r.model(&mip).unwrap(), mip);
+        let mut out = vec![0u8; 4096];
+        r.undo(ID_MODEL, &mip, &mut out).unwrap();
+        assert_eq!(out, mip);
+        // ... and cannot be stored at all when it is.
+        mip[0] = MODEL_TAG;
+        assert!(r.model(&mip).is_none());
+        // Such a mip in a package: the whole file falls back to the plane transform.
+        let orig = texture_package(Bcn::Bc1, 256, 128, 3, 4);
+        let regions = region_table(&orig);
+        let mut file = orig.clone();
+        let first = regions[0].range.clone();
+        let mut bad = noise(first.len());
+        bad[0] = MODEL_TAG;
+        file[first.clone()].copy_from_slice(&bad);
+        let with_noise = file.clone();
+        assert_eq!(apply_choice(&mut file, Choice::Model), ID);
+        undo_id(&mut file, ID).unwrap();
+        assert_eq!(file, with_noise);
+    }
+
+    #[test]
+    fn damaged_model_regions_never_panic() {
+        let orig = mixed_package();
+        let mut file = orig.clone();
+        assert_eq!(apply_choice(&mut file, Choice::Model), ID_MODEL);
+        let table = region_table(&file);
+        let mut out = Vec::new();
+        for r in &table {
+            let good = &file[r.range.clone()];
+            out.resize(good.len(), 0);
+            let len = u32::from_le_bytes(good[1..5].try_into().unwrap()) as usize;
+            // Padding that is not zero, or a stream longer than the region: an error.
+            let mut bad = good.to_vec();
+            *bad.last_mut().unwrap() = 1;
+            assert!(r.undo(ID_MODEL, &bad, &mut out).is_err());
+            for n in [u32::MAX, good.len() as u32] {
+                let mut bad = good.to_vec();
+                bad[1..5].copy_from_slice(&n.to_le_bytes());
+                assert!(r.undo(ID_MODEL, &bad, &mut out).is_err());
+            }
+            // Any flipped byte of the stream: an error or wrong bytes, never a panic.
+            for i in (0..5 + len).step_by(7) {
+                let mut bad = good.to_vec();
+                bad[i] ^= 0x5A;
+                let _ = r.undo(ID_MODEL, &bad, &mut out);
+            }
+            // Truncated streams (the rest zero, as padding).
+            for keep in [5, 6, 9, 5 + len / 2, 4 + len] {
+                let mut bad = good.to_vec();
+                bad[keep..].fill(0);
+                let _ = r.undo(ID_MODEL, &bad, &mut out);
+            }
+            // An unknown transform id is an error.
+            assert!(r.undo(3, good, &mut out).is_err());
+        }
+        assert!(undo_id(&mut file.clone(), 7).is_err());
     }
 
     #[test]

@@ -858,6 +858,50 @@ fn filter_seeds() -> Vec<Vec<u8>> {
     seeds
 }
 
+/// Texture regions of synthetic packages as stored with the plane transform and with the
+/// BCn model, headed `id kind blocks_x:u16` (see `bodies::unreal_region_undo`).
+fn region_seeds() -> Vec<Vec<u8>> {
+    use tenfold_store::unreal::synth::texture_package;
+    use tenfold_store::unreal::texture::Bcn;
+    use tenfold_store::unreal::transform::{self, Choice};
+    let mut seeds = Vec::new();
+    for (k, kind) in [Bcn::Bc1, Bcn::Bc3, Bcn::Bc4, Bcn::Bc5]
+        .into_iter()
+        .enumerate()
+    {
+        let orig = texture_package(kind, 128, 64, 3, k as u64);
+        for choice in [Choice::Planes, Choice::Model] {
+            let mut file = orig.clone();
+            let id = transform::apply_choice(&mut file, choice);
+            for r in transform::region_table(&file) {
+                let bx = u16::try_from(r.blocks_x).unwrap_or(u16::MAX).to_le_bytes();
+                let mut v = vec![id, k as u8, bx[0], bx[1]];
+                v.extend_from_slice(&file[r.range.clone()]);
+                seeds.push(v);
+            }
+        }
+    }
+    seeds
+}
+
+/// Small synthetic mips headed `kind blocks_x` (see `bodies::bcn_model_roundtrip`).
+fn bcn_model_seeds() -> Vec<Vec<u8>> {
+    use tenfold_store::unreal::synth::bcn_blocks;
+    use tenfold_store::unreal::texture::Bcn;
+    let mut seeds = Vec::new();
+    for (k, kind) in [Bcn::Bc1, Bcn::Bc3, Bcn::Bc4, Bcn::Bc5]
+        .into_iter()
+        .enumerate()
+    {
+        for (blocks, bx) in [(64usize, 8u8), (256, 16), (40, 0)] {
+            let mut v = vec![k as u8, bx];
+            v.extend_from_slice(&bcn_blocks(kind, blocks, blocks as u64));
+            seeds.push(v);
+        }
+    }
+    seeds
+}
+
 fn roundtrip_seeds() -> Vec<Vec<u8>> {
     let mut seeds = Vec::new();
     for data in plain_corpus(20_000) {
@@ -902,6 +946,18 @@ fn targets() -> Vec<Target> {
             name: "filter_undo",
             body: bodies::filter_undo,
             seeds: filter_seeds(),
+            mutator: generic,
+        },
+        Target {
+            name: "unreal_region_undo",
+            body: bodies::unreal_region_undo,
+            seeds: region_seeds(),
+            mutator: generic,
+        },
+        Target {
+            name: "bcn_model_roundtrip",
+            body: bodies::bcn_model_roundtrip,
+            seeds: bcn_model_seeds(),
             mutator: generic,
         },
         Target {

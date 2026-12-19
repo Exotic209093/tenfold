@@ -838,8 +838,9 @@ impl Blocks {
         let result = (|| {
             let mut planes = vec![0u8; r.range.len()];
             self.read_exact(file, starts, &mut planes, r.range.start as u64, origin)?;
+            let id = self.store.index().files[file].transform;
             let mut out = vec![0u8; r.range.len()];
-            r.undo(&planes, &mut out)?;
+            r.undo(id, &planes, &mut out)?;
             Ok(out)
         })();
         match &result {
@@ -880,9 +881,7 @@ impl Blocks {
             let s = c.offset as usize;
             out.extend_from_slice(have[&c.block].get(s..s + c.len as usize)?);
         }
-        if f.transform == unreal::transform::ID {
-            unreal::transform::undo(&mut out).ok()?;
-        }
+        unreal::transform::undo_id(&mut out, f.transform).ok()?;
         Some(out)
     }
 
@@ -934,7 +933,7 @@ impl Blocks {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{blocks_of, file, small_store, store_of};
+    use crate::testutil::{blocks_of, file, small_store, store_with};
     use std::fs;
     use std::ops::Range;
 
@@ -1114,7 +1113,7 @@ mod tests {
     use tenfold_store::unreal::package::Package;
     use tenfold_store::unreal::synth::{textures_package, TextureSpec};
     use tenfold_store::unreal::texture::Bcn;
-    use tenfold_store::unreal::transform::region_table;
+    use tenfold_store::unreal::transform::{region_table, Choice};
 
     fn spec(kind: Bcn, width: u32, height: u32, eof_mips: usize) -> TextureSpec {
         TextureSpec {
@@ -1156,12 +1155,21 @@ mod tests {
 
     /// A store holding `files` (name, bytes) with the Unreal transform.
     fn transformed_store(tmp: &std::path::Path, files: &[(&str, &[u8])]) -> Store {
+        transformed_store_with(tmp, files, Choice::Planes)
+    }
+
+    /// [`transformed_store`] with transform `choice`.
+    fn transformed_store_with(
+        tmp: &std::path::Path,
+        files: &[(&str, &[u8])],
+        choice: Choice,
+    ) -> Store {
         let src = tmp.join("src");
         fs::create_dir_all(&src).unwrap();
         for (name, data) in files {
             fs::write(src.join(name), data).unwrap();
         }
-        let store = store_of(&src, &tmp.join("store"), true);
+        let store = store_with(&src, &tmp.join("store"), choice);
         assert!(store.index().files.iter().all(|f| f.transform != 0));
         store
     }
@@ -1179,12 +1187,23 @@ mod tests {
 
     #[test]
     fn transformed_reads_match_the_original_region_by_region() {
+        for choice in [Choice::Planes, Choice::Model] {
+            reads_match_region_by_region(choice);
+        }
+    }
+
+    fn reads_match_region_by_region(choice: Choice) {
         let tmp = tempfile::tempdir().unwrap();
         let pkg = mixed_package();
         assert!(pkg.len() as u64 > 2 * HEAD_BYTES);
         let table = region_table(&pkg);
         assert!(table.len() >= 8, "{} regions", table.len());
-        let store = transformed_store(tmp.path(), &[("T.uasset", &pkg)]);
+        let store = transformed_store_with(tmp.path(), &[("T.uasset", &pkg)], choice);
+        let want = match choice {
+            Choice::Model => tenfold_store::unreal::transform::ID_MODEL,
+            _ => tenfold_store::unreal::transform::ID,
+        };
+        assert!(store.index().files.iter().all(|f| f.transform == want));
         let t = file(&store, "T.uasset");
         // A region cache of about two mips, so reads also evict and decode again.
         let blocks = Blocks::new(store, 1 << 20, 0, false).with_region_cache(200_000);
