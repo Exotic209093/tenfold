@@ -198,6 +198,19 @@ the default.
   space verdict: **Enough space on D:**, **Not enough space to download** (with how much
   to free, **Change folder** and **Check space again**; the download cannot start), or
   **Couldn't check free space** (a caution; starting stays possible).
+- After a patch, when the link's copy is a proven update of a copy you downloaded
+  earlier (see *Reusing an earlier download* below), **Earlier download found** shows
+  that folder, how much of the new copy is already there (*2.48 MB of the new 3.15 MB is
+  already there.*) and an unticked **Use earlier download · About 687 KB left to
+  download**, with *This replaces the earlier downloaded copy. Your installed game stays
+  as it is until you install again.* and *Missing or damaged files may need downloading
+  again.* Ticking it puts the download in that folder and measures the space for what is
+  left; unticking goes back to the new folder. Nothing appears while a saved download is
+  being resumed, for a folder typed before or after the check, or when two earlier
+  downloads qualify. If the folder changed before the start, the download goes into the
+  new folder and says why (*The earlier download changed or was removed, so it can't be
+  reused. The download goes into a new folder.*). Once started, pausing, retrying and
+  resuming carry on in the earlier folder.
 - While downloading: the percentage, time left and amount (`18.0 of 48.0 GB`), and
   **Pause download**. The screen, Home and the sidebar tell the same phase and the same
   countdown.
@@ -242,6 +255,8 @@ the default.
   be replaced if they differ* and *Matching files stay as they are. Files outside the
   copy are left alone.* So a stopped install continues where it left off (**Continue
   installing**). If the drive fills up during an install, the space is measured again.
+  An update downloaded into the earlier download's folder says instead *Matching files
+  stay. Different game files will be replaced. Other files stay.*
 - Under that folder, **Estimate installation time** (never automatic: *Takes about 10
   seconds and can slow this PC. Writes and removes a small test file beside the game
   folder.*) measures for about 10 seconds (**Measuring on this PC…**, **Stop estimate**)
@@ -253,7 +268,8 @@ the default.
 - **Game installed** then **Finish in Steam** (Properties → Installed Files → Verify
   integrity of game files) or in the game's launcher. **Done** goes back to Home.
 - **Free up space**: **Delete downloaded copy…** asks first (**Keep download** is the
-  default, and Escape keeps it); only **Delete download** deletes.
+  default, and Escape keeps it; *Keep this download to save time on future updates.*);
+  only **Delete download** deletes.
 
 ### Prepare (owner)
 
@@ -363,7 +379,17 @@ open those screens). It checks the copy, not an installed game.
    folder; otherwise choose one. Then **Install now**.
 4. Follow **Finish in Steam** (Verify integrity of game files) or the launcher step, then
    play.
-5. **Delete downloaded copy…** if you do not want to install again.
+5. **Delete downloaded copy…** if you do not want to install again. Keeping it lets a
+   later update download only what changed.
+
+**Friend, after a patch**
+
+1. Paste the new link and **Check link**. If it is an update of the copy you downloaded
+   before, **Earlier download found** names that folder: tick **Use earlier download**
+   to download only what is left.
+2. **Start download**. Your installed game is not touched yet.
+3. **Choose install folder**, choose the game's folder and **Install now**: matching files
+   stay, different game files are replaced, other files stay.
 
 ## Building
 
@@ -545,6 +571,16 @@ pins it (the folder shown becomes the offer's; `None` goes back); `Download::sta
 revalidates (`ReuseOffer::revalidate -> Result<(), ReuseInvalid>`:
 `LinkChanged`, `FolderChanged`, `Redirected`, each with plain words) and falls back to
 the copy's own folder with the reason. A typed folder and a resumed download win.
+Only the first start from the review revalidates: once the download has run, the folder
+holds part of the new copy, and a resume, retry or Try again carries on there.
+
+The window: `DownloadScreen::tick_reuse(&Settings)` (each frame) starts `check_reuse` on
+a job once per checked copy at Ready (not while resuming a saved download or after its
+link changed) and drops a pinned offer when another folder is typed;
+`DownloadScreen::reused()` tells the app, which sets `InstallScreen::after_reuse` when it
+hands the download to Install. `ops::download_need` counts a file of the right size as
+there only if the folder's own `manifest.json` (the earlier copy) lists the same hash for
+it, so a changed file of the same size is counted as still to download.
 
 ### Share links are secrets
 
@@ -641,7 +677,14 @@ cargo test --release -p tenfold-app
   automatic, measuring with Stop estimate, the range with size and notes on Prepare and
   without a size on Install, a late result dropped after the compression changes, a
   result dropped after the exclusions, the texture choice or the install folder change,
-  a failure that leaves the form, the keyboard at 560 by 400. `patch_screenshots`
+  a failure that leaves the form, the keyboard at 560 by 400. Reuse, with two versions
+  of the game shared on 127.0.0.1: the offer unticked with its folder and amounts,
+  ticking and unticking measure folder and space again, only what did not match is
+  received, a same-size changed game file replaced only by Install now, the Install
+  review and deletion sentences, not enough space for what is left blocks the start, a
+  folder changed before the start falls back with its reason, a paused reuse download
+  resumes in the earlier folder, no offer for a saved download being resumed, a typed
+  folder or two candidates, the choice by keyboard at 560 by 400. `patch_screenshots`
   (ignored) renders these states in both modes at 560 by 400 and large
   (`TENFOLD_SHOTS=<dir>`, fixtures as for `expansion_screenshots`).
 - `tests/icon.rs` (Windows): the committed icon file matches `src/mark.rs`.
