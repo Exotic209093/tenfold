@@ -22,6 +22,7 @@ use tenfold_store::{is_cancelled, Cancelled, Reporter, Store};
 use ureq::http::Response;
 use ureq::{Agent, Body};
 
+use crate::limit::RateLimit;
 use crate::manifest::{hash_file, save_manifest, Manifest, ManifestEntry, MAX_MANIFEST_BYTES};
 
 /// Settings for [`fetch`].
@@ -44,6 +45,9 @@ pub struct FetchOptions {
     pub max_redirects: u32,
     /// After downloading, decode every file of the store and check its BLAKE3.
     pub verify: bool,
+    /// Download speed limit shared by all connections (unlimited by default). Keep a
+    /// clone to change it while the fetch runs: see [`RateLimit`].
+    pub limit: RateLimit,
 }
 
 impl Default for FetchOptions {
@@ -57,6 +61,7 @@ impl Default for FetchOptions {
             backoff_max: Duration::from_secs(60),
             max_redirects: 5,
             verify: false,
+            limit: RateLimit::unlimited(),
         }
     }
 }
@@ -87,10 +92,13 @@ pub struct FetchReport {
 ///
 /// Progress phase "fetch" (bytes of files done or downloaded so far; files
 /// completed), then "verify". Cancel is checked before each request, between network
-/// reads, and every 100 ms of a backoff wait, so it takes effect within one read: at
-/// most `stall_timeout` on a dead connection, and at most `connect_timeout` while
-/// connecting. It returns [`Cancelled`]; `.part` files stay and the next fetch resumes
-/// them.
+/// reads, every 100 ms of a backoff wait and every 50 ms while held back by
+/// `opts.limit`, so it takes effect within one read: at most `stall_timeout` on a dead
+/// connection, and at most `connect_timeout` while connecting. It returns
+/// [`Cancelled`]; `.part` files stay and the next fetch resumes them.
+///
+/// Under a speed limit the bytes reported are the bytes received and written: progress
+/// and speed stay true, they just grow at the limited rate.
 pub fn fetch(
     manifest_url: &str,
     dir: &Path,
@@ -545,9 +553,11 @@ impl Client<'_> {
         let mut pos = start;
         let mut reader = resp.into_body().into_reader();
         let mut buf = vec![0u8; 256 << 10];
+        let limit = &self.opts.limit;
         loop {
             tracker.check().map_err(Failure::Fatal)?;
-            let n = match reader.read(&mut buf) {
+            let want = limit.chunk(buf.len());
+            let n = match reader.read(&mut buf[..want]) {
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(err) if err.kind() == ErrorKind::Interrupted => continue,
@@ -571,6 +581,10 @@ impl Client<'_> {
                 .map_err(Failure::Fatal)?;
             pos += n as u64;
             recount(tracker.tracker, counted, pos);
+            if !limit.consume(n as u64, &|| tracker.stop.cancelled()) {
+                let _ = out.flush();
+                return Err(Failure::Fatal(Cancelled.into()));
+            }
         }
         out.flush()
             .with_context(|| format!("write {}", part.display()))

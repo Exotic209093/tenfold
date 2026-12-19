@@ -19,6 +19,7 @@ use progress_line::ProgressLine;
 use rayon::prelude::*;
 use serde::Serialize;
 use tenfold_share::keep_awake::KeepAwake;
+use tenfold_share::limit::{from_kib, RateLimit};
 use tenfold_share::serve::{random_token, ServeEvents, ServeOptions, ServeStats, Server, Transfer};
 use tenfold_share::{check_store, fetch, refresh_index_entry, write_manifest, FetchOptions};
 use tenfold_store::dedup::{dedup_report, DedupReport};
@@ -195,6 +196,9 @@ enum Cmd {
         /// Keep the computer from sleeping while serving (Windows).
         #[arg(long)]
         keep_awake: bool,
+        /// Upload speed limit in KiB per second, shared by all connections (0: none).
+        #[arg(long, default_value_t = 0)]
+        limit_kib: u64,
     },
     /// Download a store from the URL of its manifest.json into a folder, resumably:
     /// run it again after any failure to continue.
@@ -214,6 +218,9 @@ enum Cmd {
         /// Also decode and check every file of the downloaded store.
         #[arg(long)]
         verify: bool,
+        /// Download speed limit in KiB per second, shared by all connections (0: none).
+        #[arg(long, default_value_t = 0)]
+        limit_kib: u64,
     },
     /// Print store statistics.
     Stats {
@@ -931,6 +938,7 @@ fn main() -> Result<()> {
             files,
             max_connections,
             keep_awake,
+            limit_kib,
         } => serve_cmd(
             &store,
             ServeOptions {
@@ -951,6 +959,7 @@ fn main() -> Result<()> {
                     })
                     .collect::<Result<_>>()?,
                 max_connections,
+                upload_limit: RateLimit::new(from_kib(limit_kib)),
                 ..ServeOptions::default()
             },
             keep_awake,
@@ -962,12 +971,14 @@ fn main() -> Result<()> {
             stall_secs,
             retries,
             verify,
+            limit_kib,
         } => {
             let opts = FetchOptions {
                 connections,
                 stall_timeout: Duration::from_secs(stall_secs.max(1)),
                 retries,
                 verify,
+                limit: RateLimit::new(from_kib(limit_kib)),
                 ..FetchOptions::default()
             };
             let t = Instant::now();

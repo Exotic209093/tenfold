@@ -8,10 +8,12 @@
 
 pub mod download;
 pub mod errors;
+pub mod estimate;
 pub mod eta;
 pub mod format;
 pub mod icons;
 pub mod job;
+pub mod library;
 pub mod link;
 pub mod mark;
 pub mod ops;
@@ -20,9 +22,12 @@ pub mod settings;
 pub mod space;
 pub mod steam;
 pub mod suggest;
+pub mod taskbar;
 pub mod tunnel;
 
 #[cfg(windows)]
 pub mod ui;
 #[cfg(windows)]
 pub mod win;
+#[cfg(windows)]
+pub mod win_taskbar;

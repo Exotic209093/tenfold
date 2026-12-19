@@ -12,14 +12,17 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use tenfold_share::keep_awake::KeepAwake;
 use tenfold_share::manifest::MANIFEST_NAME;
 use tenfold_share::serve::{random_token, ServeEvents, ServeOptions, ServeStats, Server, Transfer};
+use tenfold_share::RateLimit;
 use tenfold_share::{
-    check_store, fetch, fetch_manifest, read_manifest, write_manifest, CheckReport, FetchOptions,
-    FetchReport, Manifest,
+    check_store, fetch, fetch_manifest, read_manifest, write_manifest, write_manifest_reusing,
+    CheckReport, FetchOptions, FetchReport, Manifest,
 };
 use tenfold_store::repack::{repack_opts, verify_store_with, RepackOptions, RepackReport};
 use tenfold_store::unreal::transform::{Choice, ID_MODEL};
+use tenfold_store::update::{update_with, UpdateOptions, UpdateReport};
 use tenfold_store::{
     scan, scan_excluding, Exclude, IngestReport, Order, Reporter, RestoreOptions, RestoreReport,
     Store, Writer,
@@ -190,11 +193,7 @@ pub fn clean(plan: &CleanPlan, progress: Arc<dyn Reporter>) -> Result<Cleaned> {
     let result = (|| {
         let src = open_store(&plan.src)?;
         // Keep the texture transform the source store was built with.
-        let unreal = match src.index().files.iter().map(|f| f.transform).max() {
-            None | Some(0) => Choice::Off,
-            Some(ID_MODEL) => Choice::Model,
-            Some(_) => Choice::Planes,
-        };
+        let unreal = store_transform(&src);
         let repack = repack_opts(
             &src,
             &plan.dst,
@@ -225,6 +224,157 @@ pub fn clean(plan: &CleanPlan, progress: Arc<dyn Reporter>) -> Result<Cleaned> {
 pub fn update_manifest(dir: &Path, progress: &dyn Reporter) -> Result<Manifest> {
     open_store(dir)?;
     write_manifest(dir, progress)
+}
+
+/// The Unreal texture transform a store's files were written with.
+fn store_transform(store: &Store) -> Choice {
+    match store.index().files.iter().map(|f| f.transform).max() {
+        None | Some(0) => Choice::Off,
+        Some(ID_MODEL) => Choice::Model,
+        Some(_) => Choice::Planes,
+    }
+}
+
+// ---------------------------------------------------------------------------- Update
+
+/// Bring a prepared copy up to date with its game folder after a patch.
+#[derive(Clone, Debug)]
+pub struct UpdatePlan {
+    /// The prepared copy, updated in place.
+    pub store: PathBuf,
+    /// The patched game folder (only read).
+    pub src: PathBuf,
+    /// The leave-out patterns the copy was made with: give them again, or personal
+    /// files that were left out would be added now.
+    pub exclude: Vec<String>,
+    /// Compression for the new data (the copy's own, normally).
+    pub preset: Preset,
+}
+
+impl UpdatePlan {
+    /// The plan for a recorded prepared copy: its game folder, patterns and
+    /// compression. `None` when no game folder is recorded (a copy made from another
+    /// copy before it was recorded): ask for the folder and the patterns then.
+    pub fn from_record(r: &crate::library::PreparedRecord) -> Option<Self> {
+        Some(Self {
+            store: r.store.clone(),
+            src: r.source.clone()?,
+            exclude: r.exclude.clone(),
+            preset: r.preset,
+        })
+    }
+}
+
+/// What [`update_copy`] did.
+#[derive(Clone, Debug)]
+pub struct UpdatedCopy {
+    /// Files unchanged, modified, added and removed; new data stored.
+    pub update: UpdateReport,
+    /// Files and bytes of the copy, as its refreshed manifest lists them.
+    pub store_files: u64,
+    pub store_bytes: u64,
+    /// What a friend who already has the previous copy downloads: the copy's files that
+    /// are new or changed in the manifest (new packs and the index), and their bytes.
+    pub fetch_files: u64,
+    pub fetch_bytes: u64,
+}
+
+/// A copy that cannot be updated in place, with the reason in plain words (see
+/// [`crate::errors::explain_update`]).
+#[derive(Debug)]
+pub struct UpdateRefused(pub String);
+
+impl std::fmt::Display for UpdateRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UpdateRefused {}
+
+/// Update the prepared copy at `plan.store` from the patched game folder `plan.src`:
+/// only new data is stored, in new pack files (existing packs are never rewritten), then
+/// the manifest is refreshed, reading only the new files. A friend who already has the
+/// previous copy then downloads only the new and changed files (`fetch_files`).
+///
+/// Stop sharing the copy first: a running share keeps serving the old file list.
+///
+/// Refused ([`UpdateRefused`]) for what the engine's `update` cannot do: a copy with
+/// a slim index or with shared dictionaries (the app never makes either; the command
+/// line can), and a game folder that is missing or has entries that cannot be listed
+/// (their files would be dropped from the copy). Progress phases "update", "verify",
+/// then "manifest"; cancel leaves the copy as it was before (see
+/// `tenfold_store::update::update_with`).
+pub fn update_copy(plan: &UpdatePlan, progress: Arc<dyn Reporter>) -> Result<UpdatedCopy> {
+    let store = open_store(&plan.store)?;
+    if store.index().slim {
+        bail!(UpdateRefused(
+            "this copy was made with a slim index, which cannot be updated; prepare a new copy"
+                .into()
+        ));
+    }
+    if !store.index().dicts.is_empty() {
+        bail!(UpdateRefused(
+            "this copy uses shared dictionaries, which cannot be updated yet; prepare a new copy"
+                .into()
+        ));
+    }
+    let unreal = store_transform(&store);
+    drop(store);
+    if !plan.src.is_dir() {
+        bail!(UpdateRefused(format!(
+            "the game folder {} was not found",
+            plan.src.display()
+        )));
+    }
+    let exclude = Exclude::new(&plan.exclude)?;
+    let previous = read_manifest(&plan.store).ok();
+    let written_at = fs::metadata(plan.store.join(MANIFEST_NAME))
+        .and_then(|m| m.modified())
+        .ok();
+    let update = update_with(
+        &plan.store,
+        &plan.src,
+        UpdateOptions {
+            write: plan.preset.write_options(),
+            unreal,
+        },
+        &exclude,
+        Some(progress.clone()),
+    )
+    .map_err(|e| {
+        if format!("{e:#}").contains("could not be listed") {
+            e.context(UpdateRefused(
+                "some files in the game folder could not be read; close the game and try again"
+                    .into(),
+            ))
+        } else {
+            e
+        }
+    })?;
+    let m = match (&previous, written_at) {
+        (Some(prev), Some(at)) => write_manifest_reusing(&plan.store, prev, at, &*progress)?,
+        _ => write_manifest(&plan.store, &*progress)?,
+    };
+    let (mut fetch_files, mut fetch_bytes) = (0u64, 0u64);
+    for e in &m.files {
+        let same = previous.as_ref().is_some_and(|p| {
+            p.files
+                .iter()
+                .any(|o| o.path == e.path && o.blake3 == e.blake3)
+        });
+        if !same {
+            fetch_files += 1;
+            fetch_bytes += e.size;
+        }
+    }
+    Ok(UpdatedCopy {
+        update,
+        store_files: m.total_files,
+        store_bytes: m.total_bytes,
+        fetch_files,
+        fetch_bytes,
+    })
 }
 
 // ---------------------------------------------------------------------------- Share
@@ -291,19 +441,50 @@ pub struct Sharing {
     pub awake: Arc<AtomicBool>,
 }
 
+/// How sharing runs (see [`crate::settings::Preferences::share_options`]). The default
+/// is what [`Sharing::start`] has always done: no upload limit, keep the PC awake.
+#[derive(Clone, Debug)]
+pub struct ShareOptions {
+    /// Upload limit shared by every connection; change it later with
+    /// [`Sharing::set_upload_limit`] (or [`RateLimit::set`] on a clone).
+    pub upload_limit: RateLimit,
+    /// Keep the PC from sleeping while sharing.
+    pub keep_awake: bool,
+}
+
+impl Default for ShareOptions {
+    fn default() -> Self {
+        Self {
+            upload_limit: RateLimit::unlimited(),
+            keep_awake: true,
+        }
+    }
+}
+
 impl Sharing {
     /// Serve `store` on a free local port with a new random token, keeping the PC awake;
     /// with `cloudflared`, also start a quick tunnel to it.
     pub fn start(store: &Path, cloudflared: Option<&Path>) -> Result<Self> {
+        Self::start_with(store, cloudflared, &ShareOptions::default())
+    }
+
+    /// [`Sharing::start`] with options.
+    pub fn start_with(
+        store: &Path,
+        cloudflared: Option<&Path>,
+        opts: &ShareOptions,
+    ) -> Result<Self> {
         let token = random_token()?;
         let server = Server::new(
             store,
             ServeOptions {
                 bind: ([127, 0, 0, 1], 0).into(),
                 token: Some(token.clone()),
+                upload_limit: opts.upload_limit.clone(),
                 ..ServeOptions::default()
             },
         )?;
+        let keep_awake = opts.keep_awake;
         let manifest = read_manifest(store)?;
         let local_url = server.base_url()?;
         let server = Arc::new(server);
@@ -317,8 +498,11 @@ impl Sharing {
                 .name("serve".into())
                 .spawn(move || {
                     // The request belongs to this thread and ends with it.
-                    let keep = tenfold_share::keep_awake::KeepAwake::start();
-                    awake.store(keep.active(), Ordering::Relaxed);
+                    let keep = keep_awake.then(KeepAwake::start);
+                    awake.store(
+                        keep.as_ref().is_some_and(KeepAwake::active),
+                        Ordering::Relaxed,
+                    );
                     let r = server.run(&stop, &*log, Duration::from_secs(1));
                     drop(keep);
                     awake.store(false, Ordering::Relaxed);
@@ -363,6 +547,17 @@ impl Sharing {
 
     pub fn stats(&self) -> ServeStats {
         self.server.stats()
+    }
+
+    /// Change the upload limit of the transfers under way and to come (bytes per
+    /// second; `None` or `Some(0)` removes it). Takes effect within about 0.3 s.
+    pub fn set_upload_limit(&self, bytes_per_sec: Option<u64>) {
+        self.server.upload_limit().set(bytes_per_sec);
+    }
+
+    /// The current upload limit in bytes per second, `None` when unlimited.
+    pub fn upload_limit(&self) -> Option<u64> {
+        self.server.upload_limit().limit()
     }
 
     /// The server stopped by itself (an error); its result once.
@@ -466,10 +661,52 @@ pub struct Downloaded {
     pub check: CheckReport,
 }
 
+/// How a download runs (see [`crate::settings::Preferences::download_options`]). The
+/// default is what [`download`] has always done: 2 connections, no limit, the PC may
+/// sleep.
+#[derive(Clone, Debug)]
+pub struct DownloadOptions {
+    /// Files downloaded at once (1 to 16; outside that it is clamped by the fetch).
+    pub connections: usize,
+    /// Speed limit shared by the connections. Clones share it: [`RateLimit::set`] on
+    /// a clone changes a download that is running.
+    pub limit: RateLimit,
+    /// Keep the PC from sleeping while the download runs (the request belongs to the
+    /// download's thread and ends with it).
+    pub keep_awake: bool,
+}
+
+impl Default for DownloadOptions {
+    fn default() -> Self {
+        Self {
+            connections: FetchOptions::default().connections,
+            limit: RateLimit::unlimited(),
+            keep_awake: false,
+        }
+    }
+}
+
 /// Download (or resume) the store at `manifest_url` into `dir`, then check every file
 /// against the manifest.
 pub fn download(manifest_url: &str, dir: &Path, progress: &dyn Reporter) -> Result<Downloaded> {
-    let fetch = fetch(manifest_url, dir, &FetchOptions::default(), progress)?;
+    download_with(manifest_url, dir, &DownloadOptions::default(), progress)
+}
+
+/// [`download`] with options. Under a limit, progress counts the bytes received, so
+/// speed and time left stay true.
+pub fn download_with(
+    manifest_url: &str,
+    dir: &Path,
+    opts: &DownloadOptions,
+    progress: &dyn Reporter,
+) -> Result<Downloaded> {
+    let _awake = opts.keep_awake.then(KeepAwake::start);
+    let fetch_opts = FetchOptions {
+        connections: opts.connections,
+        limit: opts.limit.clone(),
+        ..FetchOptions::default()
+    };
+    let fetch = fetch(manifest_url, dir, &fetch_opts, progress)?;
     let check = check_store(dir, progress)?;
     if !check.is_ok() {
         bail!(
@@ -754,6 +991,86 @@ mod tests {
         // Not a store.
         let e = store_info(t.path()).unwrap_err();
         assert!(e.downcast_ref::<NotAStore>().is_some());
+    }
+
+    struct CancelNow;
+
+    impl Reporter for CancelNow {
+        fn update(&self, _: &tenfold_store::Progress) {}
+        fn cancelled(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn update_refuses_cancels_cleanly_and_leaves_out() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("src");
+        game(&src);
+        let store = t.path().join("store");
+        pack(
+            &PackPlan {
+                src: src.clone(),
+                store: store.clone(),
+                preset: Preset::Fast,
+                exclude: vec!["Game/Saved".into()],
+                unreal: false,
+            },
+            Arc::new(NoProgress),
+        )
+        .unwrap();
+        let plan = UpdatePlan {
+            store: store.clone(),
+            src: src.clone(),
+            exclude: vec!["Game/Saved".into()],
+            preset: Preset::Fast,
+        };
+
+        // Nothing changed: nothing to download.
+        let up = update_copy(&plan, Arc::new(NoProgress)).unwrap();
+        assert!(!up.update.committed);
+        assert_eq!((up.fetch_files, up.fetch_bytes), (0, 0));
+
+        // The game folder is gone: refused, in words the window can show.
+        let gone = UpdatePlan {
+            src: t.path().join("nowhere"),
+            ..plan.clone()
+        };
+        let e = update_copy(&gone, Arc::new(NoProgress)).unwrap_err();
+        assert!(e.downcast_ref::<UpdateRefused>().is_some(), "{e:#}");
+
+        // Cancelled: the copy is exactly as before and still shares.
+        fs::write(src.join("readme.txt"), b"patched readme").unwrap();
+        let index = fs::read(store.join("index.bin")).unwrap();
+        let manifest = fs::read(store.join(MANIFEST_NAME)).unwrap();
+        let e = update_copy(&plan, Arc::new(CancelNow)).unwrap_err();
+        assert!(tenfold_store::is_cancelled(&e), "{e:#}");
+        assert_eq!(fs::read(store.join("index.bin")).unwrap(), index);
+        assert_eq!(fs::read(store.join(MANIFEST_NAME)).unwrap(), manifest);
+        assert!(check_store(&store, &NoProgress).unwrap().is_ok());
+
+        // A pattern added later removes the file from the copy.
+        let more = UpdatePlan {
+            exclude: vec!["Game/Saved".into(), "readme.txt".into()],
+            ..plan.clone()
+        };
+        let up = update_copy(&more, Arc::new(NoProgress)).unwrap();
+        assert_eq!((up.update.removed, up.update.added), (1, 0));
+        assert!(store_info(&store)
+            .unwrap()
+            .files
+            .iter()
+            .all(|(p, _)| p != "readme.txt"));
+        assert!(check_store(&store, &NoProgress).unwrap().is_ok());
+
+        // A slim copy (made by the command line) is refused.
+        tenfold_store::slim::make_slim(&store, false).unwrap();
+        tenfold_share::refresh_index_entry(&store, &NoProgress).unwrap();
+        let e = update_copy(&plan, Arc::new(NoProgress)).unwrap_err();
+        assert!(e.downcast_ref::<UpdateRefused>().is_some(), "{e:#}");
+        assert!(crate::errors::explain_update(&e)
+            .next
+            .contains("slim index"));
     }
 
     #[test]

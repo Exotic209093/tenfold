@@ -236,14 +236,141 @@ workspace checks pass there; the window code, fonts and theme are Windows-only.
 
 ## Settings and test overrides
 
-Settings (a download in progress, the last copies, the chosen compression) live in
-`%APPDATA%\tenfold\app.json`. Environment variables override what the app finds:
+Settings (a download in progress, the last copies, the chosen compression, the
+Settings screen's preferences and the library's records) live in
+`%APPDATA%\tenfold\app.json` (see [Interfaces for the screens](#settings-settingsrs)). Environment variables override what the app finds:
 
 | Variable | Effect |
 | --- | --- |
 | `TENFOLD_APP_SETTINGS` | settings file to use |
 | `TENFOLD_APP_STEAM` | Steam folder to read, or `none` |
 | `TENFOLD_APP_DOWNLOADS` | default folder for downloads |
+
+## Interfaces for the screens
+
+These plain modules hold what the Settings, Library, Update and estimate screens need.
+None of them draws anything; every long call takes a `Reporter` and runs on a `Job`.
+Defaults reproduce what the app did before they existed.
+
+### Speed limits (`tenfold-share::limit`)
+
+`RateLimit` is a token bucket shared by every connection of a download or a share.
+`RateLimit::new(Option<u64>)` (bytes per second; `None` or `Some(0)` is unlimited),
+`set`, `limit`. Clones share the bucket, so the screen keeps one and changes it while
+transfers run. Over `T` seconds at most `rate·T + burst + connections·chunk` bytes pass
+(burst `max(rate/4, 16 KiB)`, chunk `max(rate/20, 1 KiB)`); a change takes effect
+within 0.25 s plus one 50 ms slice. Throttle sleeps are 50 ms slices that check cancel,
+so cancel and pause are as prompt as without a limit (a fetch stops within one network
+read: at most `stall_timeout` on a dead connection). Progress counts bytes received,
+so speed and time left stay true. `FetchOptions::limit`, `ServeOptions::upload_limit`,
+`Server::upload_limit()`; CLI `fetch --limit-kib` and `serve --limit-kib`.
+
+In the app: `ops::DownloadOptions { connections, limit, keep_awake }` with
+`ops::download_with`; `Download::set_options(&DownloadOptions)`,
+`Download::set_download_limit(Option<u64>)` (applies to a running download and restarts
+its time-left estimate, `Job::restart_estimate`), `Download::options()`.
+`ops::ShareOptions { upload_limit, keep_awake }` with `Sharing::start_with`;
+`Sharing::set_upload_limit(Option<u64>)`, `Sharing::upload_limit()`.
+
+### Settings (`settings.rs`)
+
+`Settings::load_checked(&Path) -> Loaded { settings, problem }` never fails.
+`LoadProblem::Corrupt { kept, reason }` (not JSON, not an object, over 4 MiB: the file
+was renamed to `app.json.bad-<secs>`, defaults used), `Unreadable { reason }` (could not
+be read or moved: `Loaded::may_save()` is false, do not save over it),
+`Reset { fields }` (these values were invalid and reset; the rest was kept). Values
+are read one by one; keys from a newer version are kept (`Unknown`) and written back;
+a BOM and CRLF are accepted. `Settings::load` is the same without the report.
+
+`Settings::prefs: Preferences` (file key `preferences`):
+
+| Field | Type | Default (as before) | Allowed |
+| --- | --- | --- | --- |
+| `appearance` | `Appearance::{System, Light, Dark}` | `System` | any |
+| `download_folder` | `Option<PathBuf>` | `None`: `Downloads\tenfold` | absolute, not a file |
+| `connections` | `u32` | 2 | `CONNECTIONS` = 1..=16 |
+| `download_limit_kib` | `Option<u32>` | `None`: unlimited | `LIMIT_KIB` = 16..=1048576 |
+| `upload_limit_kib` | `Option<u32>` | `None`: unlimited | `LIMIT_KIB` |
+| `keep_awake_downloading` | `bool` | false | |
+| `keep_awake_sharing` | `bool` | true | |
+| `cloudflared` | `Option<PathBuf>` | `None`: search as before | absolute; must exist when set |
+| `notify_when_done` | `bool` | false | |
+
+The default compression is the existing `Settings::preset`. Setters validate and
+return `SettingError { field: Field, message }` with a sentence to show:
+`set_connections`, `set_download_limit_kib`, `set_upload_limit_kib` (`Some(0)` means
+none), `set_download_folder`, `set_cloudflared`; `validate()` lists every problem.
+Helpers: `download_limit()` / `upload_limit()` (bytes per second),
+`download_base(default)`, `cloudflared_path()` (the chosen file while it exists, else
+`tunnel::find_cloudflared`), `download_options()`, `share_options()`.
+
+### Installs, opening and the library (`library.rs`)
+
+Record work as it happens (the window calls these, then saves the settings):
+`record_prepared(&PackPlan, &Packed)`, `record_cleaned(&CleanPlan, &Cleaned)`,
+`record_updated(&Path)`, `record_download_started(url, dir)`,
+`record_download_finished(url, dir)`, `record_install_started(store, dest)` and
+`record_install_finished(store, dest, &RestoreReport)`. Records keep the copy's id
+(`copy_id`: its `index.bin` BLAKE3 from the manifest) and are capped at 100 per kind.
+
+`library::opening(&Settings) -> Opening` decides the first screen:
+`ResumeDownload(PendingDownload)` (as before), `ContinueInstall { store, dest }` (an
+install started and never finished), `Install { store }` (downloaded, not installed:
+as before), `Installed(InstallRecord)` (finished and its folder still has files: show
+Home, not Install again), `Home`. A deleted game folder makes the copy installable
+again; a deleted copy no longer opens Install; a new copy in the same folder is not
+taken as installed.
+
+`library::library(&Settings) -> Vec<Entry>`: prepared copies, downloads in progress,
+finished downloads, installed games. `Entry { kind, path, name, bytes, present_bytes,
+health, when, from, url, key }`; `Health::{Ok, Present, Missing, Incomplete { missing,
+wrong_size }, Unreadable(String)}` from presence and sizes against the manifest (or,
+for an installed game, against its copy's index): nothing is hashed.
+`Settings::forget(&EntryKey)` removes an entry and never deletes files; deleting a
+download's files stays `ops::delete_download`.
+
+### Updating a copy after a patch
+
+`ops::update_copy(&UpdatePlan { store, src, exclude, preset }, progress) ->
+UpdatedCopy { update, store_files, store_bytes, fetch_files, fetch_bytes }`.
+`UpdatePlan::from_record(&PreparedRecord)` fills it from the library (it needs the game
+folder and leave-out patterns; without them, ask). Only new data is stored, in new
+packs; the manifest is refreshed reading only new files
+(`tenfold_share::write_manifest_reusing`). `fetch_files`/`fetch_bytes` is what a friend
+with the previous copy downloads. Phases `update`, `verify`, `manifest`; cancel leaves
+the copy as it was. Stop sharing first (a running share serves the old file list).
+Refusals are `ops::UpdateRefused` (slim index, shared dictionaries, game folder
+missing, unreadable entries); explain any error with `errors::explain_update`.
+
+For the friend: `Download::set_reuse_previous(true)` puts an updated copy into the
+folder of the earlier download (`download::previous_copy(base, &Manifest)`, the folder
+sharing the most pack bytes), so only new and changed files are fetched. Off by
+default.
+
+### Time estimates (`estimate.rs`)
+
+`estimate_prepare(src, &files, preset, unreal, budget, progress)` and
+`estimate_install(store, dest, budget, progress)` measure on this PC for about `budget`
+(`DEFAULT_BUDGET` 10 s) and return `Estimate { time: Span { low, high }, size, bytes,
+sample_bytes, samples, measured_for, read_rate, work_rate, write_rate, caveats }`.
+Prepare reads windows spread over the folder and compresses them with the preset's
+codec on every core (and estimates the download size); install decodes blocks spread
+over the copy and writes a flushed test file beside the destination (deleted). The
+range is widened by the spread and number of samples (at least -25%/+30%). Show the
+`Caveat`s: `FewSamples`, `UnrealNotMeasured` (the transform's work is not measured),
+`CacheMayFlatter`, `WriteNotMeasured`. Duplicate data is not measured (a pack with many
+duplicates is faster and smaller).
+
+### Taskbar (`taskbar.rs`, `win_taskbar.rs`)
+
+`taskbar::for_op(&Op<T>, Option<&Progress>)`, `for_download(&Stage, Option<&Progress>)`,
+`running(..)` and `combine(&[TaskbarState])` give a `TaskbarState::{None,
+Indeterminate, Normal(done, total), Paused(..), Error(..)}`; retry waits are yellow
+(paused), failures red. `should_flash(notify_when_done, ran_for, focused)` is true for
+jobs of a minute or more when the window is not in front. On Windows,
+`win_taskbar::Taskbar::new(hwnd)` then `show(state)` every frame (it only calls the
+shell on a change and retries until the button exists), and `flash(hwnd)` /
+`stop_flash(hwnd)`; call them on the UI thread with the window's raw `HWND`.
 
 ## Tests
 

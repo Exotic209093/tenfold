@@ -161,6 +161,7 @@ fn fetch_opts() -> FetchOptions {
         backoff_max: Duration::from_millis(50),
         max_redirects: 3,
         verify: true,
+        ..FetchOptions::default()
     }
 }
 

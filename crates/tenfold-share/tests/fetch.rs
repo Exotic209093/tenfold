@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tenfold_share::{check_store, fetch, write_manifest, FetchOptions};
+use tenfold_share::{check_store, fetch, write_manifest, FetchOptions, RateLimit};
 use tenfold_store::{
     is_cancelled, scan, Codec, NoProgress, Order, Progress, Reporter, Store, WriteOptions, Writer,
 };
@@ -273,6 +273,7 @@ fn opts() -> FetchOptions {
         backoff_max: Duration::from_millis(50),
         max_redirects: 3,
         verify: true,
+        ..FetchOptions::default()
     }
 }
 
@@ -343,6 +344,35 @@ fn dropped_connection_resumes_with_a_range() {
         .collect();
     assert_eq!(starts, [None, Some(50_000), Some(100_000)]);
     assert_same_store(&store, &dst);
+}
+
+#[test]
+fn resume_and_retry_behave_the_same_under_a_speed_limit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = make_store(tmp.path());
+    let srv = Server::start();
+    srv.serve_store(&store);
+    srv.behave("packs/00000.pack", Behavior::DropAfter(50_000, 2));
+    srv.behave("packs/00001.pack", Behavior::Corrupt(1));
+    let dst = tmp.path().join("got");
+    let url = format!("{}manifest.json", srv.base);
+    let o = FetchOptions {
+        limit: RateLimit::new(Some(4 << 20)),
+        ..opts()
+    };
+    let r = fetch(&url, &dst, &o, &NoProgress).unwrap();
+    assert!(r.retries >= 3, "{r:?}");
+    let starts: Vec<Option<u64>> = srv
+        .log()
+        .into_iter()
+        .filter(|(p, _)| p == "packs/00000.pack")
+        .map(|(_, r)| r)
+        .collect();
+    assert_eq!(starts, [None, Some(50_000), Some(100_000)]);
+    assert_same_store(&store, &dst);
+    // A rerun under the limit downloads nothing.
+    let r = fetch(&url, &dst, &o, &NoProgress).unwrap();
+    assert_eq!(r.received_bytes, 0);
 }
 
 #[test]
@@ -682,4 +712,52 @@ fn slim_conversion_refreshes_the_manifest_and_the_store_fetches() {
     // No manifest: nothing to refresh.
     fs::remove_file(dst.join("manifest.json")).unwrap();
     assert!(!tenfold_share::refresh_index_entry(&dst, &NoProgress).unwrap());
+}
+
+#[test]
+fn a_reusing_manifest_rereads_only_what_changed_since() {
+    use tenfold_share::{build_manifest, build_manifest_reusing, read_manifest};
+    let tmp = tempfile::tempdir().unwrap();
+    let store = make_store(tmp.path());
+    let prev = read_manifest(&store).unwrap();
+    let at = fs::metadata(store.join("manifest.json"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    // Nothing changed: the same manifest as a full one.
+    let full = build_manifest(&store, &NoProgress).unwrap();
+    assert_eq!(
+        build_manifest_reusing(&store, &prev, at, &NoProgress).unwrap(),
+        full
+    );
+
+    // A pack rewritten with the same size after the manifest: read again.
+    let p0 = store.join("packs/00000.pack");
+    let mut data = fs::read(&p0).unwrap();
+    data[10] ^= 1;
+    fs::write(&p0, &data).unwrap();
+    let f = fs::File::options().write(true).open(&p0).unwrap();
+    f.set_modified(at + Duration::from_secs(10)).unwrap();
+    drop(f);
+    let m = build_manifest_reusing(&store, &prev, at, &NoProgress).unwrap();
+    assert_eq!(m, build_manifest(&store, &NoProgress).unwrap());
+    assert_ne!(m, prev);
+
+    // The contract: a file that looks untouched (same size, not newer) keeps its hash,
+    // which is why this is only for stores that grew by `update`.
+    let f = fs::File::options().write(true).open(&p0).unwrap();
+    f.set_modified(at - Duration::from_secs(10)).unwrap();
+    drop(f);
+    let m = build_manifest_reusing(&store, &prev, at, &NoProgress).unwrap();
+    let e = m
+        .files
+        .iter()
+        .find(|e| e.path == "packs/00000.pack")
+        .unwrap();
+    let old = prev
+        .files
+        .iter()
+        .find(|e| e.path == "packs/00000.pack")
+        .unwrap();
+    assert_eq!(e.blake3, old.blake3);
 }

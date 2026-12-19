@@ -16,16 +16,19 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{ensure, Context, Result};
 
+use crate::exclude::Exclude;
 use crate::index::FileEntry;
+use crate::progress::{self, Reporter, Tracker};
 use crate::unreal::transform::Choice;
 use crate::write::{
     cut, finish_commit, prepare_data, rollback_commit, Prepared, WriteOptions, Writer,
 };
-use crate::{scan, Order, Store};
+use crate::{scan_excluding, Order, Store};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct UpdateOptions {
@@ -62,10 +65,31 @@ pub struct UpdateReport {
 
 /// Update the store in `store` from the folder `src`. See the module docs.
 pub fn update(store: &Path, src: &Path, opts: UpdateOptions) -> Result<UpdateReport> {
+    update_with(store, src, opts, &Exclude::default(), None)
+}
+
+/// [`update`], leaving out the files `exclude` matches (as `ingest --exclude` did when
+/// the store was made, so personal files stay out; a stored file that is excluded now
+/// is removed from the index like a deleted one), with progress and cancel.
+///
+/// Progress phases: "update" (files read and chunked, as an ingest), then "verify"
+/// (the new and changed files read back from the store). Cancel is checked before each
+/// file in both phases. Cancelled before the commit, the store is untouched (new pack
+/// files may stay behind unreferenced; the next update overwrites them); cancelled
+/// while verifying, the previous index is restored. Either way the error is
+/// [`crate::Cancelled`].
+pub fn update_with(
+    store: &Path,
+    src: &Path,
+    opts: UpdateOptions,
+    exclude: &Exclude,
+    progress: Option<Arc<dyn Reporter>>,
+) -> Result<UpdateReport> {
     let t = Instant::now();
     // `Store::open` validates the index; the maps are dropped before anything is written.
     let before = Store::open(store)?.index().clone();
-    let (scanned, skipped) = scan(src, Order::Path)?;
+    let listing = scan_excluding(src, Order::Path, exclude)?;
+    let (scanned, skipped) = (listing.files, listing.skipped);
     ensure!(
         skipped == 0,
         "{skipped} entries under {} could not be listed; refusing to update, since their files would be dropped",
@@ -74,6 +98,9 @@ pub fn update(store: &Path, src: &Path, opts: UpdateOptions) -> Result<UpdateRep
 
     let (w, old_files) = Writer::open_append(store, opts.write, before.clone())?;
     let mut w = w.with_unreal(opts.unreal);
+    if let Some(p) = &progress {
+        w = w.with_progress(p.clone());
+    }
     let old_pos: HashMap<&str, usize> = old_files
         .iter()
         .enumerate()
@@ -168,7 +195,9 @@ pub fn update(store: &Path, src: &Path, opts: UpdateOptions) -> Result<UpdateRep
     report.new_blocks = done.blocks;
     report.new_pack_bytes = done.pack_bytes;
     report.index_bytes = done.index_bytes;
-    if let Err(e) = verify_changed(store, &to_verify) {
+    let quiet: Arc<dyn Reporter> = Arc::new(progress::NoProgress);
+    let reporter = progress.unwrap_or(quiet);
+    if let Err(e) = verify_changed(store, &to_verify, &*reporter) {
         rollback_commit(store)?;
         return Err(e.context("update rolled back to the previous index"));
     }
@@ -190,15 +219,30 @@ fn reuse(entry: &FileEntry, mtime: u64) -> Prepared {
     }
 }
 
-/// Open the updated store and check that each of `paths` reads back to its hash.
-fn verify_changed(store: &Path, paths: &HashSet<String>) -> Result<()> {
+/// Open the updated store and check that each of `paths` reads back to its hash
+/// (progress phase "verify", cancel checked before each file).
+fn verify_changed(store: &Path, paths: &HashSet<String>, reporter: &dyn Reporter) -> Result<()> {
     let s = Store::open(store)?;
+    let found: Vec<usize> = paths
+        .iter()
+        .map(|p| {
+            s.find(p)
+                .with_context(|| format!("{p} missing after update"))
+        })
+        .collect::<Result<_>>()?;
+    let total = found.iter().map(|&i| s.index().files[i].size).sum();
+    let tracker = Tracker::new(reporter, "verify", total, found.len() as u64);
     let mut buf = Vec::new();
-    for p in paths {
-        let i = s
-            .find(p)
-            .with_context(|| format!("{p} missing after update"))?;
-        ensure!(s.verify_file(i, &mut buf)?, "{p} failed BLAKE3 check");
+    for i in found {
+        tracker.check()?;
+        let f = &s.index().files[i];
+        ensure!(
+            s.verify_file(i, &mut buf)?,
+            "{} failed BLAKE3 check",
+            f.path
+        );
+        tracker.add(f.size, 1, Some(&f.path));
     }
+    tracker.report(None);
     Ok(())
 }

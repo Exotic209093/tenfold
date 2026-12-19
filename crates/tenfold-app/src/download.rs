@@ -24,7 +24,7 @@ use crate::errors::{explain, Activity, Explained, Kind};
 use crate::format;
 use crate::job::{Job, Outcome};
 use crate::link;
-use crate::ops::{self, Downloaded, FolderState};
+use crate::ops::{self, DownloadOptions, Downloaded, FolderState};
 use crate::settings::PendingDownload;
 use crate::space::{self, Need};
 
@@ -122,6 +122,8 @@ pub struct Download {
     pub base_dir: PathBuf,
     /// Go on to download once the link is checked (resuming after a restart).
     auto_start: bool,
+    /// Put an updated copy into the folder of an earlier download of the same game.
+    reuse_previous: bool,
     /// The user asked to pause (so a cancel ends in Paused, not Failed).
     pausing: bool,
     /// Link whose check is under way (normalised).
@@ -129,6 +131,8 @@ pub struct Download {
     /// The saved download being picked up after a restart, until it runs again (so
     /// it stays saved while its link cannot be reached yet).
     resuming: Option<PendingDownload>,
+    /// Connections, speed limit and keep-awake for downloads (default: as before).
+    options: DownloadOptions,
 }
 
 impl Download {
@@ -139,9 +143,38 @@ impl Download {
             dir: String::new(),
             base_dir,
             auto_start: false,
+            reuse_previous: false,
             pausing: false,
             checking_url: String::new(),
             resuming: None,
+            options: DownloadOptions::default(),
+        }
+    }
+
+    /// The options the next start uses (the limit is the live one).
+    pub fn options(&self) -> &DownloadOptions {
+        &self.options
+    }
+
+    /// Use these connections and keep-awake choice from the next start on, and their
+    /// speed limit at once (a running download slows down or speeds up within about
+    /// 0.3 s; see [`Download::set_download_limit`]).
+    pub fn set_options(&mut self, opts: &DownloadOptions) {
+        self.options.connections = opts.connections;
+        self.options.keep_awake = opts.keep_awake;
+        self.set_download_limit(opts.limit.limit());
+    }
+
+    /// Change the download speed limit, also of a download that is running (bytes per
+    /// second; `None` or `Some(0)` removes it). The time-left estimate starts over, so
+    /// it is not mixed from two speeds.
+    pub fn set_download_limit(&mut self, bytes_per_sec: Option<u64>) {
+        let before = self.options.limit.limit();
+        self.options.limit.set(bytes_per_sec);
+        if self.options.limit.limit() != before {
+            if let Stage::Running { job, .. } = &mut self.stage {
+                job.restart_estimate();
+            }
         }
     }
 
@@ -192,16 +225,36 @@ impl Download {
     /// The folder for `m`: the one typed, else `<base>/game-<id>` with an id from the
     /// store's index, so the same store (even under a new link) goes to the same
     /// folder and resumes there.
+    ///
+    /// With [`Download::set_reuse_previous`] on, an updated copy of a game downloaded
+    /// before goes into that earlier folder instead (when its own folder does not exist
+    /// yet), so only the new and changed files are downloaded.
     pub fn folder_for(&self, m: &Manifest) -> PathBuf {
-        folder_for(&self.dir, &self.base_dir, m)
+        let own = folder_for(&self.dir, &self.base_dir, m);
+        if self.reuse_previous && self.dir.trim().is_empty() && !own.exists() {
+            if let Some(prev) = previous_copy(&self.base_dir, m) {
+                return prev;
+            }
+        }
+        own
+    }
+
+    /// Download an updated copy of a game into the folder of its earlier download
+    /// (see [`previous_copy`]). Off by default (as before: every copy gets its own
+    /// folder).
+    pub fn set_reuse_previous(&mut self, on: bool) {
+        self.reuse_previous = on;
     }
 
     /// Recompute the folder checks (after the folder changed, or space was freed).
     pub fn refresh(&mut self) {
-        let (typed, base) = (&self.dir, &self.base_dir);
+        let dir = match &self.stage {
+            Stage::Ready(p) | Stage::Paused(p) => Some(self.folder_for(&p.manifest)),
+            _ => None,
+        };
         match &mut self.stage {
             Stage::Ready(p) | Stage::Paused(p) => {
-                let dir = folder_for(typed, base, &p.manifest);
+                let dir = dir.unwrap_or_else(|| p.dir.clone());
                 *p = Prepared::new(p.url.clone(), dir, p.manifest.clone());
             }
             Stage::Failed {
@@ -258,8 +311,11 @@ impl Download {
         self.pausing = false;
         self.resuming = None;
         let (url, dir) = (p.url.clone(), p.dir.clone());
+        let options = self.options.clone();
         self.stage = Stage::Running {
-            job: Job::spawn("download", move |s| ops::download(&url, &dir, &*s)),
+            job: Job::spawn("download", move |s| {
+                ops::download_with(&url, &dir, &options, &*s)
+            }),
             prepared: p,
             attempt,
         };
@@ -432,6 +488,43 @@ pub fn folder_for(typed: &str, base: &Path, m: &Manifest) -> PathBuf {
         .find(|e| e.path == "index.bin")
         .map_or("store", |e| &e.blake3[..e.blake3.len().min(8)]);
     base.join(format!("game-{id}"))
+}
+
+/// Folders looked at by [`previous_copy`] (the first ones in directory order).
+const MAX_PREVIOUS_SCAN: usize = 1000;
+
+/// An earlier download of the same game under `base`: the folder directly under it
+/// whose saved manifest shares the most bytes of pack files (same path and BLAKE3)
+/// with `m`, or `None` if none shares any. An updated copy (see
+/// [`crate::ops::update_copy`]) keeps every pack of the copy before it, so its
+/// earlier download shares nearly all of them, while another game shares none. Only
+/// the manifests are read.
+pub fn previous_copy(base: &Path, m: &Manifest) -> Option<PathBuf> {
+    let rd = std::fs::read_dir(base).ok()?;
+    let mut best: Option<(u64, PathBuf)> = None;
+    for e in rd.flatten().take(MAX_PREVIOUS_SCAN) {
+        let dir = e.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let Ok(have) = tenfold_share::read_manifest(&dir) else {
+            continue;
+        };
+        let shared: u64 = m
+            .files
+            .iter()
+            .filter(|f| f.path != "index.bin")
+            .filter(|f| {
+                have.files
+                    .iter()
+                    .any(|h| h.path == f.path && h.blake3 == f.blake3)
+            })
+            .fold(0u64, |a, f| a.saturating_add(f.size));
+        if shared > 0 && best.as_ref().is_none_or(|(b, _)| shared > *b) {
+            best = Some((shared, dir));
+        }
+    }
+    best.map(|(_, d)| d)
 }
 
 /// `%USERPROFILE%\Downloads\tenfold` (or `~/Downloads/tenfold`).
