@@ -81,8 +81,14 @@ health and one main action: **View download** (the download on the Download scre
 **Resume download** (an unfinished one: its saved link is checked again, or the folder
 is kept and the link asked for), **Choose install folder**, **Share this copy** (Share's
 setup) or **Open game folder** (Explorer). **More options** has **Check this copy**
-(copies) and **Forget entry**. Actions that would clash with work under way are off,
-with the reason.
+(copies), **Review game update** (prepared copies: see Prepare) and **Forget entry**.
+Actions that would clash with work under way are off, with the reason. **Review game
+update** is always shown on a prepared copy and is off, with the reason, when the
+copy's record doesn't know its game folder or every rule it was made with (a copy known
+only as the last one prepared, or prepared before tenfold kept that history: "tenfold
+doesn't know exactly how this copy was made, so updating it could share files you left
+out. Prepare a new copy."), when its folder is gone, or while another copy is being
+updated. A copy being updated can't be shared or forgotten until the update ends.
 
 Health, from presence and sizes only: **File sizes match** ("Check files reads the
 whole copy."; never called verified), **Folder found** (nothing to compare with, for
@@ -142,7 +148,7 @@ work of unknown size; sharing shows nothing. On Windows 11 (seen in a real windo
 the bar runs under the icon in the system's accent colour while downloading, turns
 yellow at the same amount while a retry waits or the download is paused, and goes once
 the download is complete. With **Flash the
-taskbar when a long job finishes** on, a successful prepare, download, install or check
+taskbar when a long job finishes** on, a successful prepare, download, install, update or check
 that ran a minute or more flashes the button once if the window is not in front
 (`attention::FinishWatch`); the flash stops when the window comes to the front. No
 sound, no pop-up, no flash after a cancel, a failure or a retry.
@@ -198,6 +204,19 @@ the default.
   space verdict: **Enough space on D:**, **Not enough space to download** (with how much
   to free, **Change folder** and **Check space again**; the download cannot start), or
   **Couldn't check free space** (a caution; starting stays possible).
+- After a patch, when the link's copy is a proven update of a copy you downloaded
+  earlier (see *Reusing an earlier download* below), **Earlier download found** shows
+  that folder, how much of the new copy is already there (*2.48 MB of the new 3.15 MB is
+  already there.*) and an unticked **Use earlier download · About 687 KB left to
+  download**, with *This replaces the earlier downloaded copy. Your installed game stays
+  as it is until you install again.* and *Missing or damaged files may need downloading
+  again.* Ticking it puts the download in that folder and measures the space for what is
+  left; unticking goes back to the new folder. Nothing appears while a saved download is
+  being resumed, for a folder typed before or after the check, or when two earlier
+  downloads qualify. If the folder changed before the start, the download goes into the
+  new folder and says why (*The earlier download changed or was removed, so it can't be
+  reused. The download goes into a new folder.*). Once started, pausing, retrying and
+  resuming carry on in the earlier folder.
 - While downloading: the percentage, time left and amount (`18.0 of 48.0 GB`), and
   **Pause download**. The screen, Home and the sidebar tell the same phase and the same
   countdown.
@@ -242,12 +261,21 @@ the default.
   be replaced if they differ* and *Matching files stay as they are. Files outside the
   copy are left alone.* So a stopped install continues where it left off (**Continue
   installing**). If the drive fills up during an install, the space is measured again.
+  An update downloaded into the earlier download's folder says instead *Matching files
+  stay. Different game files will be replaced. Other files stay.*
+- Under that folder, **Estimate installation time** (never automatic: *Takes about 10
+  seconds and can slow this PC. Writes and removes a small test file beside the game
+  folder.*) measures for about 10 seconds (**Measuring on this PC…**, **Stop estimate**)
+  and shows a time range only, rounded outward (*About 3–6 min*), with its notes. Another
+  copy or folder drops the estimate; the space verdict and **Install now** do not depend
+  on it.
 - While installing, the destination cannot be changed. **Stop installation** keeps what
   is installed.
 - **Game installed** then **Finish in Steam** (Properties → Installed Files → Verify
   integrity of game files) or in the game's launcher. **Done** goes back to Home.
 - **Free up space**: **Delete downloaded copy…** asks first (**Keep download** is the
-  default, and Escape keeps it); only **Delete download** deletes.
+  default, and Escape keeps it; *Keep this download to save time on future updates.*);
+  only **Delete download** deletes.
 
 ### Prepare (owner)
 
@@ -279,12 +307,63 @@ the default.
   All three use 16 MiB blocks. If the game has Unreal Engine packages (`.uasset`,
   `.umap`), **Optimise Unreal Engine textures** (the Unreal texture transform) is
   offered there and on by default.
+- **Estimate preparation time** (never automatic: *Takes about 10 seconds and can slow
+  this PC.*) reads and compresses a sample of the files the copy will hold, for about
+  10 seconds (**Measuring on this PC…**, **Stop estimate**), and shows a range rounded
+  outward with the download size (*About 35–55 min · Estimated download 12–16 GB*), each
+  caveat (*Only a few files were sampled.* or *Only a few samples were measured.*,
+  *Texture processing may add time.*, *Recently used files may read faster.*) and
+  *Repeated data can make this faster and smaller.* Changing the folder, the exclusions,
+  the compression or the texture choice drops the estimate, also one still being
+  measured (a late result is never shown). If measuring fails: **Couldn't estimate the
+  time** *You can still continue.* Stop or failure leaves the form as it was.
 - **Prepare game**. The file list (`manifest.json`) is written at the end, so the copy
   is ready to share: **Ready to share** shows the game files, the download size (and how
   much smaller, when it is) and what was left out. **Create sharing link** goes on.
 - **Prepare from an existing copy** makes a new copy of a prepared one, leaving out
   patterns, without the original game (a store repacked into a new folder). It keeps the
   Unreal transform when the copy has transformed files.
+
+**Update a prepared copy** (after the launcher patched the game) is part of Prepare: it
+opens from the Library's **Review game update**, keeps **Prepare** marked in the
+navigation and adds no menu entry.
+
+- The review lists the patched game folder again with the copy's own rules and
+  compression: **Game folder**, **Prepared copy**, **Protect your personal files · {n}
+  rules kept** with each kept rule ("Left out before. They stay left out."), *Check for
+  new saves, logs and personal files. tenfold can miss some.*, fresh suggestions with
+  **Leave out**, **In the copy** and **Left out** counts, and the room the update may
+  need on the copy's drive (or the not-enough-space message, which blocks).
+- **I reviewed what my friend will receive** must be ticked before **Update copy**.
+- Leaving out anything new can't be done in place (older pack files keep the data):
+  **New files to leave out need a new copy** with **Prepare a new copy**, which opens
+  Prepare with the game folder, the old and new rules together and a new folder beside
+  the copy (`<copy> (new)`). **Undo** takes a new rule back.
+- A copy that can't be updated says why, with the refusal's own words, and blocks: a
+  changed copy, unknown history, a slim index or dictionaries (**Prepare a new copy**),
+  a missing game folder or files that couldn't be listed (**Try again**).
+- While the copy is shared (or sharing is starting): **Stop sharing before updating**
+  *Your friend's download will be interrupted.* with **Go to Share**. Sharing is never
+  stopped from here. Another job reading the copy (a check, an install, a new copy made
+  from it) blocks too.
+- **Updating the copy** shows **Updating game files**, **Checking game files**, then
+  **Finishing the game copy**, with **Stop update** until the file list is being
+  written (*Almost done. This step can't be stopped.*). A stop says **Update stopped**
+  *Your previous copy is unchanged.* (new pack files may stay behind, unlisted and never
+  shared; the next update writes over them).
+- **Copy updated**: **Full download** (the whole copy) and **With the previous complete
+  copy** (what a friend who kept the earlier download fetches), *Nothing new to
+  download.* when that is nothing, and, when game files changed or went, *Data from
+  changed or removed game files stays in the copy's older files. To remove anything
+  previously shared, prepare a new copy.* Then *Send your friend the new link.* and
+  **Create sharing link**.
+- If the file list couldn't be written after the copy was updated: **The copy was
+  updated, but its file list needs updating** with **Update file list** here (Share
+  refuses the copy until then).
+- The copy's Library record takes the new copy's identity whenever the update committed,
+  so the next update is allowed. Home shows a running update as its own row (**View
+  update**), the navigation's Prepare entry shows its status, closing asks first, and
+  the taskbar and the finish flash count it like the other long jobs.
 
 ### Share (owner)
 
@@ -347,7 +426,28 @@ open those screens). It checks the copy, not an installed game.
    folder; otherwise choose one. Then **Install now**.
 4. Follow **Finish in Steam** (Verify integrity of game files) or the launcher step, then
    play.
-5. **Delete downloaded copy…** if you do not want to install again.
+5. **Delete downloaded copy…** if you do not want to install again. Keeping it lets a
+   later update download only what changed.
+
+**Owner, after a patch**
+
+1. Let the launcher update the game. If you are sharing the copy, **Stop sharing**.
+2. Library → the prepared copy → **Show details** → **More options** → **Review game
+   update**.
+3. Check the suggestions (a new save or log folder: **Leave out** sends you to prepare a
+   new copy instead), tick **I reviewed what my friend will receive**, press **Update
+   copy**.
+4. **Create sharing link** and send your friend the new link. A friend who kept the
+   earlier download fetches only **With the previous complete copy**.
+
+**Friend, after a patch**
+
+1. Paste the new link and **Check link**. If it is an update of the copy you downloaded
+   before, **Earlier download found** names that folder: tick **Use earlier download**
+   to download only what is left.
+2. **Start download**. Your installed game is not touched yet.
+3. **Choose install folder**, choose the game's folder and **Install now**: matching files
+   stay, different game files are replaced, other files stay.
 
 ## Building
 
@@ -513,6 +613,15 @@ old_data_kept, lineage_written }`.
   differ, at worst stored uncompressed, plus a second index and the margin; lists the
   folder, reads no file) and `ops::update_space_blocker(&Need, Option<u64>) ->
   Option<String>` with `space::free_space(&store)`.
+- The window's side, without egui (`updating.rs`): `updating::prepare(&PreparedRecord)
+  -> Result<Result<(UpdatePlan, Review), Refusal>>` (the plan, the format and game
+  folder checks, then `review`: kept and left-out counts with the copy's rules, fresh
+  `suggest::suggest` over the kept files, `Need` and free space); `record_refusal`
+  (record only, for the Library); `combined_rules`; `new_copy_folder`; `can_stop(phase)`
+  (not in `manifest`). `ui/update.rs` runs `prepare` and `update_copy` on jobs
+  (`Op::tick_with(explain_update)`); the app calls `record_updated` when the index was
+  committed (success, or `StaleManifest`), and sets `ShareScreen::held` to the copy
+  while it is updated.
 
 ### Reusing an earlier download (`reuse.rs`)
 
@@ -529,6 +638,16 @@ pins it (the folder shown becomes the offer's; `None` goes back); `Download::sta
 revalidates (`ReuseOffer::revalidate -> Result<(), ReuseInvalid>`:
 `LinkChanged`, `FolderChanged`, `Redirected`, each with plain words) and falls back to
 the copy's own folder with the reason. A typed folder and a resumed download win.
+Only the first start from the review revalidates: once the download has run, the folder
+holds part of the new copy, and a resume, retry or Try again carries on there.
+
+The window: `DownloadScreen::tick_reuse(&Settings)` (each frame) starts `check_reuse` on
+a job once per checked copy at Ready (not while resuming a saved download or after its
+link changed) and drops a pinned offer when another folder is typed;
+`DownloadScreen::reused()` tells the app, which sets `InstallScreen::after_reuse` when it
+hands the download to Install. `ops::download_need` counts a file of the right size as
+there only if the folder's own `manifest.json` (the earlier copy) lists the same hash for
+it, so a changed file of the same size is counted as still to download.
 
 ### Share links are secrets
 
@@ -553,6 +672,14 @@ range is widened by the spread and number of samples (at least -25%/+30%). Show 
 `Caveat`s: `FewSamples`, `UnrealNotMeasured` (the transform's work is not measured),
 `CacheMayFlatter`, `WriteNotMeasured`. Duplicate data is not measured (a pack with many
 duplicates is faster and smaller).
+
+The window keeps each screen's estimate in `estimating::Estimator<K>`: `start(key, work)`
+refuses while the same inputs (`PrepareKey`: folder, patterns, kept files and bytes,
+preset, transform; `InstallKey`: copy and exact folder) are being measured; `tick(current
+key)` drops an estimate, finished or under way, whose key is no longer the current one;
+`view()` is Ready, Measuring, Done or Failed (a stopped one is Ready again).
+`estimating::shown(estimate, Task)` gives the line and notes in the window's words
+(`time_range`, `size_range` round outward).
 
 ### Taskbar (`taskbar.rs`, `win_taskbar.rs`)
 
@@ -610,8 +737,28 @@ cargo test --release -p tenfold-app
   AccessKit and the keyboard. `expansion_screenshots` (ignored) renders the new screens
   in both modes at 560 by 400, 800 and wide, and the two docs pictures:
   `TENFOLD_SHOTS=<dir> cargo test --release -p tenfold-app --test ui_expansion
-  expansion_screenshots -- --ignored` (writes under `C:\tmp\tenfold-docs` for neutral
-  paths).
+  expansion_screenshots -- --ignored`. Its fixtures go in a temporary folder, removed
+  afterwards; for pictures whose paths should read neutrally, add
+  `TENFOLD_SHOTS_BASE=<short folder>` and they go in a new folder inside it instead.
+- `tests/ui_patch.rs` (Windows): the screens for after a patch. Estimates: never
+  automatic, measuring with Stop estimate, the range with size and notes on Prepare and
+  without a size on Install, a late result dropped after the compression changes, a
+  result dropped after the exclusions, the texture choice or the install folder change,
+  a failure that leaves the form, the keyboard at 560 by 400. Reuse, with two versions
+  of the game shared on 127.0.0.1: the offer unticked with its folder and amounts,
+  ticking and unticking measure folder and space again, only what did not match is
+  received, a same-size changed game file replaced only by Install now, the Install
+  review and deletion sentences, not enough space for what is left blocks the start, a
+  folder changed before the start falls back with its reason, a paused reuse download
+  resumes in the earlier folder, no offer for a saved download being resumed, a typed
+  folder or two candidates, the choice by keyboard at 560 by 400. Owner update: from
+  the Library to both figures and Share, nothing new, a new save in the review routed
+  to a new copy, an active share blocking without being stopped, a stop before the
+  commit keeping every file of the copy and its record, a running update on Home, in
+  the navigation and holding Share, refusals (unknown history, a changed copy, a
+  missing game folder with Try again), the keyboard at 560 by 400. `patch_screenshots`
+  (ignored) renders these states in both modes at 560 by 400 and large
+  (`TENFOLD_SHOTS=<dir>`, fixtures as for `expansion_screenshots`).
 - `tests/icon.rs` (Windows): the committed icon file matches `src/mark.rs`.
 - Screenshots of every screen and state, in dark and light mode, at the normal size,
   narrow (560 points), large, the smallest window (560 by 400, with the menu open) and

@@ -11,6 +11,8 @@ use super::theme::{palette, semibold, size};
 use super::widgets::{self, Field, Look, Picker, Report, Steps, Tone};
 use super::{path_of, Env, Screen};
 use crate::errors::{Activity, Kind};
+use crate::estimate;
+use crate::estimating::{self, Estimator, InstallKey, Task};
 use crate::format;
 use crate::icons::Icon;
 use crate::job::Op;
@@ -81,6 +83,12 @@ pub struct InstallScreen {
     pub continuing: Option<PathBuf>,
     /// Install now was chosen and is about to start.
     requested: Option<(PathBuf, PathBuf)>,
+    /// "Estimate installation time", for the copy and folder it was started for.
+    pub estimate: Estimator<InstallKey>,
+    /// The copy is an update downloaded into an earlier download's folder (the app sets
+    /// it when it hands the download over): the review says what replacing does.
+    pub after_reuse: bool,
+    estimate_detail: bool,
 }
 
 impl InstallScreen {
@@ -94,6 +102,7 @@ impl InstallScreen {
         self.run = Op::Idle;
         self.delete = Op::Idle;
         self.edit_store = false;
+        self.after_reuse = false;
     }
 
     pub fn running(&self) -> bool {
@@ -118,6 +127,8 @@ impl InstallScreen {
     /// Start the install asked for.
     pub fn begin(&mut self) {
         if let Some((store, dest)) = self.requested.take() {
+            // Measuring now would only slow the real work down.
+            self.estimate.discard();
             self.run.start("install", move |s| {
                 let r = ops::install(&store, &dest, &*s)?;
                 Ok((r, dest))
@@ -250,6 +261,9 @@ impl InstallScreen {
                 }
             }
         }
+        // An estimate is for the copy and exact folder it was started for.
+        let key = self.install_key();
+        self.estimate.tick(key.as_ref(), Activity::Install);
         // (Re)check the space when store or destination changed.
         if let (Op::Done(i), Some(dest)) = (&self.inspect, path_of(&self.dest)) {
             let stale = match &self.space {
@@ -272,6 +286,57 @@ impl InstallScreen {
                     })
                 });
             }
+        }
+    }
+
+    /// The copy and exact folder an installation estimate would be for now: the space
+    /// check of the folder as typed, for the copy inspected.
+    pub fn install_key(&self) -> Option<InstallKey> {
+        let (Op::Done(i), Op::Done(s)) = (&self.inspect, &self.space) else {
+            return None;
+        };
+        let current = path_of(&self.store).as_ref() == Some(&i.store)
+            && path_of(&self.dest).as_ref() == Some(&s.dest)
+            && s.store == i.store;
+        current.then(|| InstallKey {
+            store: i.store.clone(),
+            dest: s.dest.clone(),
+        })
+    }
+
+    fn estimate_ui(&mut self, ui: &mut Ui) {
+        let key = self.install_key();
+        let view = self.estimate.view();
+        let shown = match &view {
+            estimating::View::Done(e) => Some(estimating::shown(e, Task::Install)),
+            _ => None,
+        };
+        let click = widgets::estimate_panel(
+            ui,
+            "Estimate installation time",
+            &[
+                "Takes about 10 seconds and can slow this PC.",
+                "Writes and removes a small test file beside the game folder.",
+            ],
+            &view,
+            shown.as_ref(),
+            key.is_some(),
+            &mut self.estimate_detail,
+        );
+        match click {
+            widgets::EstimateClick::Start => {
+                let Some(key) = key else {
+                    return;
+                };
+                let (store, dest) = (key.store.clone(), key.dest.clone());
+                self.estimate_detail = false;
+                self.estimate.start(key, move |s| {
+                    estimate::estimate_install(&store, &dest, estimate::DEFAULT_BUDGET, &*s)
+                });
+                ui.ctx().request_repaint();
+            }
+            widgets::EstimateClick::Stop => self.estimate.stop(),
+            widgets::EstimateClick::None => {}
         }
     }
 
@@ -591,7 +656,15 @@ impl InstallScreen {
                     widgets::inset(ui, |ui| {
                         widgets::inset_note(ui, "Install into this folder", false);
                         widgets::inset_fact(ui, s.dest.display().to_string());
-                        if fits && s.has_files {
+                        if fits && s.has_files && self.after_reuse {
+                            // An update over the earlier install.
+                            widgets::inset_note(
+                                ui,
+                                "Matching files stay. Different game files will be replaced. \
+                                 Other files stay.",
+                                true,
+                            );
+                        } else if fits && s.has_files {
                             widgets::inset_note(
                                 ui,
                                 "Files at the same path will be replaced if they differ.",
@@ -614,9 +687,11 @@ impl InstallScreen {
             }
             _ => {}
         }
-        if !target_shown {
-            ui.add_space(widgets::SMALL_GAP);
+        if target_shown {
+            // Beside the exact folder: how long installing into it may take.
+            self.estimate_ui(ui);
         }
+        ui.add_space(widgets::SMALL_GAP);
         let label = if matches!(self.run, Op::Failed(_) | Op::Cancelled) || self.continues() {
             "Continue installing"
         } else {
@@ -845,6 +920,14 @@ impl InstallScreen {
                          where it is."
                     ))
                         .color(p.text2),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("Keep this download to save time on future updates.")
+                            .color(p.text2),
                     )
                     .wrap(),
                 );

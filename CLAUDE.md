@@ -109,7 +109,8 @@ up to hardware limits. All Rust. Public, MIT. Never commit private measurement d
   a lineage-proven predecessor in a safe folder; `Download::set_reuse` pins, start
   revalidates), `settings::SettingsFile` (the one guarded writer), `estimate.rs`
   (`estimate_prepare` / `estimate_install`: short on-machine sample, a range with
-  caveats), `taskbar.rs` (job state to `TaskbarState`, `should_flash`; Win32 side in
+  caveats; `estimating.rs`: the window's estimate state, stale results dropped, and its
+  words), `taskbar.rs` (job state to `TaskbarState`, `should_flash`; Win32 side in
   `win_taskbar.rs`, `windows` 0.62 `ITaskbarList3` + `FlashWindowEx`), `ops.rs` also has
   `download_with`/`DownloadOptions`, `Sharing::start_with`/`ShareOptions`, `update_copy`
   (`UpdateRefused`). Interfaces for the screens: `docs/app.md`. `presets.rs`, `suggest.rs`, `icons.rs`
@@ -122,12 +123,16 @@ up to hardware limits. All Rust. Public, MIT. Never commit private measurement d
   `library::opening`, record hooks, settings-file status panel; Install now is recorded
   and saved before `InstallScreen::begin`), `ui/settings.rs` (Settings), `ui/prefs.rs`
   (preferences applied to running work, taskbar), `ui/limit.rs` (`LimitEditor`, shared
-  by Settings, Download, Share), `ui/library.rs` (Library, refresh on a job); plain
+  by Settings, Download, Share), `ui/library.rs` (Library, refresh on a job),
+  `ui/update.rs` (owner update after a patch, part of Prepare: `Screen::Update`, entered
+  from Library's Review game update; plain side in `updating.rs`: `prepare`, `review`,
+  `record_refusal`, `combined_rules`, `new_copy_folder`, `can_stop`); plain
   `attention.rs` (`FinishWatch`: when a long job's end flashes) and `drafts.rs` (typed
   limits and connections). Tests:
   `tests/e2e.rs` (127.0.0.1 only), `tests/ui.rs` (egui_kittest; ignored `screenshots`,
   `TENFOLD_SHOTS=<dir>`), `tests/ui_expansion.rs` (the newer screens; ignored
-  `expansion_screenshots`). Env overrides `TENFOLD_APP_SETTINGS|STEAM|DOWNLOADS`. Release exe:
+  `expansion_screenshots`, fixtures in a temp dir or `TENFOLD_SHOTS_BASE`),
+  `tests/ui_patch.rs` (estimates, reuse, owner update; ignored `patch_screenshots`). Env overrides `TENFOLD_APP_SETTINGS|STEAM|DOWNLOADS`. Release exe:
   `tools/dist-app.ps1` (static CRT, baseline x86-64, `dist/`).
 - `crates/tenfold-store/src/reader.rs` – reader-thread pool (`TENFOLD_READERS`, default 16): deep-queue
   unbuffered reads of up to 8 MiB that overlap with decode; used by `ReadMode::Direct`.

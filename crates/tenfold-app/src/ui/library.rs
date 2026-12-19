@@ -35,10 +35,12 @@ pub struct InUse {
     pub checking: Option<PathBuf>,
     /// A copy being prepared.
     pub preparing: Option<PathBuf>,
+    /// A copy being updated after a patch.
+    pub updating: Option<PathBuf>,
 }
 
 impl InUse {
-    fn uses(&self, p: &Path) -> bool {
+    pub(super) fn uses(&self, p: &Path) -> bool {
         let eq = |q: &Option<PathBuf>| q.as_deref().is_some_and(|q| same_path(q, p));
         self.download.as_ref().is_some_and(|(d, _)| same_path(d, p))
             || self
@@ -48,6 +50,7 @@ impl InUse {
             || eq(&self.sharing)
             || eq(&self.checking)
             || eq(&self.preparing)
+            || eq(&self.updating)
     }
 }
 
@@ -63,6 +66,8 @@ pub enum Action {
     ShareCopy(PathBuf),
     OpenFolder(PathBuf),
     CheckCopy(PathBuf),
+    /// Review an update of this prepared copy after a game patch.
+    ReviewUpdate(PathBuf),
     Forget(EntryKey),
     DownloadGame,
     PrepareGame,
@@ -306,7 +311,9 @@ impl LibraryScreen {
                             .filter(|o| o.kind == Kind::Installed && same_path(&o.path, &e.path))
                             .count()
                             > 1;
-                    if let Some(a) = self.entry_ui(ui, e, twin, in_use) {
+                    let update =
+                        (e.kind == Kind::Prepared).then(|| update_offer(e, settings, in_use));
+                    if let Some(a) = self.entry_ui(ui, e, twin, in_use, update) {
                         action = Some(a);
                     }
                 }
@@ -326,7 +333,16 @@ impl LibraryScreen {
         action
     }
 
-    fn entry_ui(&mut self, ui: &mut Ui, e: &Entry, twin: bool, in_use: &InUse) -> Option<Action> {
+    /// `update`: for a prepared copy, whether Review game update can be chosen, and why
+    /// not.
+    fn entry_ui(
+        &mut self,
+        ui: &mut Ui,
+        e: &Entry,
+        twin: bool,
+        in_use: &InUse,
+        update: Option<(bool, Option<String>)>,
+    ) -> Option<Action> {
         let p = palette(ui);
         let mut action = None;
         let open = self.open.as_ref() == Some(&e.key);
@@ -450,6 +466,14 @@ impl LibraryScreen {
                             action = Some(Action::CheckCopy(e.path.clone()));
                         }
                     }
+                    if let Some((ok, _)) = &update {
+                        let words = "Review game update";
+                        let r = widgets::action(ui, Look::Secondary, words, None, None, *ok);
+                        named(&r, words, *ok);
+                        if r.clicked() {
+                            action = Some(Action::ReviewUpdate(e.path.clone()));
+                        }
+                    }
                     let protected = protected(e, in_use);
                     let r = widgets::action(
                         ui,
@@ -468,6 +492,9 @@ impl LibraryScreen {
                         widgets::helper(ui, why);
                     }
                 });
+                if let Some((_, Some(why))) = &update {
+                    widgets::helper(ui, why);
+                }
                 widgets::helper(ui, "Forgetting never deletes files.");
             }
         });
@@ -727,12 +754,18 @@ fn main_action(e: &Entry, in_use: &InUse) -> (&'static str, Action, bool, Option
                 .as_ref()
                 .is_some_and(|s| !same_path(s, &e.path));
             let gone = e.health == Health::Missing;
+            let updating = in_use
+                .updating
+                .as_ref()
+                .is_some_and(|s| same_path(s, &e.path));
             (
                 "Share this copy",
                 Action::ShareCopy(path),
-                !other && !gone,
+                !other && !gone && !updating,
                 if other {
                     Some("You're sharing another copy. Stop sharing it first.")
+                } else if updating {
+                    Some("This copy is being updated.")
                 } else if gone {
                     Some("The folder isn't there.")
                 } else {
@@ -749,6 +782,32 @@ fn main_action(e: &Entry, in_use: &InUse) -> (&'static str, Action, bool, Option
                 gone.then_some("The folder isn't there."),
             )
         }
+    }
+}
+
+/// Whether a prepared copy's Review game update can be chosen, and why not: its record
+/// must know the game folder and every rule ([`crate::updating::record_refusal`]), the
+/// folder must be there, and no other copy may be updating. A copy being shared can be
+/// reviewed (the review says to stop sharing first).
+fn update_offer(e: &Entry, settings: &Settings, in_use: &InUse) -> (bool, Option<String>) {
+    let record = settings
+        .prepared
+        .iter()
+        .rev()
+        .find(|r| same_path(&r.store, &e.path));
+    let refusal = match record {
+        Some(r) => crate::updating::record_refusal(r),
+        None => Some(crate::ops::Refusal::NoGameFolder),
+    };
+    if let Some(r) = refusal {
+        return (false, Some(r.next()));
+    }
+    if e.health == Health::Missing {
+        return (false, Some("The folder isn't there.".into()));
+    }
+    match &in_use.updating {
+        Some(u) if !same_path(u, &e.path) => (false, Some("Another copy is being updated.".into())),
+        _ => (true, None),
     }
 }
 
@@ -771,7 +830,7 @@ fn protected(e: &Entry, in_use: &InUse) -> Option<&'static str> {
 
 impl super::App {
     /// What the other screens are doing with folders.
-    fn in_use(&self) -> InUse {
+    pub(super) fn in_use(&self) -> InUse {
         use crate::download::Stage;
         let flow = &self.download.flow;
         let download = match &flow.stage {
@@ -812,6 +871,11 @@ impl super::App {
                 .pack
                 .running()
                 .then(|| super::path_of(pack_dst))
+                .flatten(),
+            updating: self
+                .update
+                .running()
+                .then(|| self.update.store().map(Path::to_path_buf))
                 .flatten(),
         }
     }
@@ -857,6 +921,21 @@ impl super::App {
                     self.verify.store = store.display().to_string();
                 }
                 self.go(Screen::Verify);
+            }
+            Action::ReviewUpdate(store) => {
+                if !self.update.running() {
+                    let record = self
+                        .settings
+                        .prepared
+                        .iter()
+                        .rev()
+                        .find(|r| same_path(&r.store, &store))
+                        .cloned();
+                    if let Some(r) = record {
+                        self.update.open(r);
+                    }
+                }
+                self.go(Screen::Update);
             }
             Action::OpenFolder(dir) => {
                 self.opened_folder = Some(dir.clone());

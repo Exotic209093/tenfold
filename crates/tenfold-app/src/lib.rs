@@ -11,6 +11,7 @@ pub mod download;
 pub mod drafts;
 pub mod errors;
 pub mod estimate;
+pub mod estimating;
 pub mod eta;
 pub mod format;
 pub mod icons;
@@ -27,6 +28,7 @@ pub mod steam;
 pub mod suggest;
 pub mod taskbar;
 pub mod tunnel;
+pub mod updating;
 
 #[cfg(windows)]
 pub mod ui;

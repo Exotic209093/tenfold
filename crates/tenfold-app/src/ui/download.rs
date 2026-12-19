@@ -5,16 +5,21 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{Key, RichText, Ui};
+use eframe::egui::{Checkbox, Key, RichText, Ui};
 use tenfold_share::Manifest;
 
 use super::limit::{self, Direction, LimitEditor};
 use super::theme::{palette, semibold, size};
 use super::widgets::{self, Field, Look, Picker, Report, Steps, Tone};
-use crate::download::{default_base_dir, Download, Prepared, Stage};
+use crate::download::{default_base_dir, folder_for, Download, Prepared, Stage};
+use crate::errors::Activity;
 use crate::format;
 use crate::icons::Icon;
+use crate::job::Op;
+use crate::library::same_path;
 use crate::ops::FolderState;
+use crate::reuse::{self, ReuseOffer, ReusePreview};
+use crate::settings::Settings;
 
 pub struct DownloadScreen {
     pub flow: Download,
@@ -51,6 +56,10 @@ pub struct DownloadScreen {
     pub remembers: bool,
     /// The download speed limit (the app keeps it in step with Settings).
     pub limit: LimitEditor,
+    /// After Check link: whether an earlier download can hold this copy (asked on a
+    /// job, for the copy `reuse_key` names). Kept while that copy downloads.
+    reuse_check: Op<ReusePreview>,
+    reuse_key: Option<String>,
 }
 
 /// How long a download may receive nothing before the screen says so.
@@ -99,6 +108,78 @@ impl DownloadScreen {
             pinned: None,
             quiet: None,
             remembers: true,
+            reuse_check: Op::Idle,
+            reuse_key: None,
+        }
+    }
+
+    /// After Check link, ask (on a job) whether an earlier download of the same game can
+    /// hold this copy; the app calls it every frame with its settings. Not while a saved
+    /// download is being resumed (its folder wins) or after its link changed. A folder
+    /// typed after pinning the offer wins too: the offer is dropped.
+    pub fn tick_reuse(&mut self, settings: &Settings) {
+        self.reuse_check.tick(Activity::CheckLink);
+        let review = match &self.flow.stage {
+            Stage::Ready(p) if self.flow.resuming().is_none() && !self.flow.link_changed() => {
+                Some(p)
+            }
+            _ => None,
+        };
+        if let Some(p) = review {
+            let key = copy_id(&p.manifest);
+            if self.reuse_key.as_deref() != Some(key.as_str()) {
+                let (url, m, settings) = (p.url.clone(), p.manifest.clone(), settings.clone());
+                self.reuse_check.cancel();
+                self.reuse_check = Op::Idle;
+                self.reuse_key = Some(key);
+                self.reuse_check.start("check-reuse", move |s| {
+                    reuse::check_reuse(&url, &settings, &m, &*s)
+                });
+            }
+            let typed_over = self
+                .flow
+                .reuse()
+                .is_some_and(|o| !same_path(&o.dir, &p.dir));
+            if typed_over {
+                self.flow.set_reuse(None);
+            }
+        } else if matches!(
+            self.flow.stage,
+            Stage::Idle | Stage::Checking(_) | Stage::Failed { prepared: None, .. }
+        ) && self.reuse_key.is_some()
+        {
+            // Back to a link: the next check asks again.
+            self.reuse_check.cancel();
+            self.reuse_check = Op::Idle;
+            self.reuse_key = None;
+        }
+    }
+
+    /// The earlier download offered for the copy under review, if the folder is still
+    /// the suggested one or the offer's (a typed folder wins).
+    fn offer(&self, p: &Prepared) -> Option<&ReuseOffer> {
+        let Op::Done(ReusePreview::Offer(o)) = &self.reuse_check else {
+            return None;
+        };
+        let suggested = folder_for("", &self.flow.base_dir, &p.manifest);
+        let ours = self.reuse_key.as_deref() == Some(copy_id(&p.manifest).as_str());
+        (ours
+            && self.flow.resuming().is_none()
+            && !self.flow.link_changed()
+            && (same_path(&p.dir, &suggested) || same_path(&p.dir, &o.dir)))
+        .then_some(o)
+    }
+
+    /// Whether the reuse check is still under way for the copy under review.
+    pub fn checking_reuse(&self) -> bool {
+        self.reuse_check.running()
+    }
+
+    /// The download in progress or finished went into an earlier download's folder.
+    pub fn reused(&self) -> bool {
+        match (self.flow.reuse(), self.flow.prepared()) {
+            (Some(o), Some(p)) => same_path(&o.dir, &p.dir),
+            _ => false,
         }
     }
 
@@ -460,6 +541,9 @@ impl DownloadScreen {
                 rows.push(("Left to download", format::bytes(p.need.to_write)));
             }
             widgets::facts(ui, &rows);
+            if let Some(o) = self.offer(p).cloned() {
+                self.offer_ui(ui, &o);
+            }
         }
         ui.add_space(widgets::SMALL_GAP);
         let drive = format::drive(&p.dir).unwrap_or_else(|| "this drive".into());
@@ -572,7 +656,9 @@ impl DownloadScreen {
             "Check downloaded files"
         } else if reopened_paused {
             "Resume download"
-        } else if p.need.present > 0 {
+        } else if p.need.present > 0 && !self.reused() {
+            // (Into an earlier download's folder, the files there are the earlier copy:
+            // this download has not started.)
             "Continue download"
         } else {
             "Start download"
@@ -584,6 +670,46 @@ impl DownloadScreen {
             if widgets::secondary(ui, "Use another link", true) {
                 self.another_link();
             }
+        });
+    }
+
+    /// "Earlier download found": the folder, what is already there, and the choice,
+    /// unchecked until chosen. Choosing it (or not) measures the folder and space again.
+    fn offer_ui(&mut self, ui: &mut Ui, o: &ReuseOffer) {
+        let mut on = self.flow.reuse().is_some();
+        widgets::inset(ui, |ui| {
+            widgets::inset_note(ui, "Earlier download found", false);
+            widgets::inset_fact(ui, o.dir.display().to_string());
+            widgets::inset_note(
+                ui,
+                format!(
+                    "{} of the new {} is already there.",
+                    format::bytes(o.reusable_bytes),
+                    format::bytes(o.total_bytes)
+                ),
+                false,
+            );
+            let label = format!(
+                "Use earlier download · About {} left to download",
+                format::bytes(o.remaining_bytes)
+            );
+            if ui.add(Checkbox::new(&mut on, label)).changed() {
+                self.message = None;
+                self.flow.set_reuse(if on { Some(o.clone()) } else { None });
+                self.edit_folder = false;
+                ui.ctx().request_repaint();
+            }
+            widgets::inset_note(
+                ui,
+                "This replaces the earlier downloaded copy. Your installed game stays as it \
+                 is until you install again.",
+                true,
+            );
+            widgets::inset_note(
+                ui,
+                "Missing or damaged files may need downloading again.",
+                false,
+            );
         });
     }
 
@@ -892,7 +1018,13 @@ impl DownloadScreen {
 
     fn start(&mut self) {
         self.show_detail = false;
+        let pinned = self.flow.reuse().is_some();
         self.message = self.flow.start().err();
+        // The offer no longer held: the reason is shown and the offer goes (the
+        // download is back on its own folder).
+        if pinned && self.flow.reuse().is_none() && self.message.is_some() {
+            self.reuse_check = Op::Done(ReusePreview::None);
+        }
     }
 }
 

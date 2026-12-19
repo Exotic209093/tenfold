@@ -2,6 +2,7 @@
 //! quick tunnel when `cloudflared` is installed, and show transfers as they happen.
 //! Once sharing, the link and its Copy button are the screen.
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, RichText, TextEdit, Ui};
@@ -46,6 +47,9 @@ pub struct ShareScreen {
     pub options: ShareOptions,
     /// The upload speed limit (the app keeps it in step with Settings).
     pub limit: LimitEditor,
+    /// A copy being updated (set by the app every frame): it can't be shared until the
+    /// update has finished.
+    pub held: Option<PathBuf>,
 }
 
 impl ShareScreen {
@@ -66,6 +70,7 @@ impl ShareScreen {
             seen: None,
             options: ShareOptions::default(),
             limit: LimitEditor::new(Direction::Upload, "share", None),
+            held: None,
         }
     }
 
@@ -290,6 +295,19 @@ impl ShareScreen {
         }
         widgets::body2(ui, "Keep tenfold open and this PC on while sharing.");
         ui.add_space(widgets::SMALL_GAP);
+        let held = path_of(&self.store).is_some_and(|s| {
+            self.held
+                .as_deref()
+                .is_some_and(|h| crate::library::same_path(h, &s))
+        });
+        if held {
+            widgets::message(
+                ui,
+                Tone::Info,
+                "This copy is being updated. Share it when the update has finished.",
+            );
+            ui.add_space(8.0);
+        }
         let label = match (internet, self.stopped || self.server_error.is_some()) {
             (true, false) => "Start sharing",
             (true, true) => "Start sharing again",
@@ -302,7 +320,8 @@ impl ShareScreen {
             widgets::body2(ui, "Your friend can't use this link on another PC.");
             Look::Secondary
         };
-        if widgets::action(ui, look, label, None, None, path_of(&self.store).is_some()).clicked() {
+        let ready = path_of(&self.store).is_some() && !held;
+        if widgets::action(ui, look, label, None, None, ready).clicked() {
             if let Some(store) = path_of(&self.store) {
                 let exe = env.cloudflared.clone().filter(|_| self.tunnel);
                 self.server_error = None;

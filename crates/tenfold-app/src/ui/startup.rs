@@ -139,6 +139,11 @@ impl App {
                 self.seen.installed = true;
             }
         }
+        // A copy updated after a patch: its record takes the new identity (also when
+        // only its file list failed: the data was committed).
+        if let Some(store) = self.update.take_finished() {
+            self.settings.record_updated(&store);
+        }
         // A copy prepared (from a game folder, or from another copy).
         if let Some(store) = self.pack.finished_store() {
             match (&self.pack.run, self.pack.started.take()) {
