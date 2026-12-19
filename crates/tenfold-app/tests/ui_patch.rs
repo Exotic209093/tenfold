@@ -1094,6 +1094,125 @@ fn stopping_before_the_commit_leaves_the_copy_as_it_was() {
     assert!(has(&h, "Update copy"));
 }
 
+/// Flags shared between a test and a [`Gate`].
+#[derive(Default)]
+struct GateFlags {
+    reached: std::sync::atomic::AtomicBool,
+    open: std::sync::atomic::AtomicBool,
+}
+
+/// Forwards an update's progress, and holds the worker at the first report of `phase`
+/// until the test opens the gate (at most a minute).
+struct Gate {
+    inner: Arc<tenfold_app::job::Shared>,
+    phase: &'static str,
+    flags: Arc<GateFlags>,
+}
+
+impl tenfold_store::Reporter for Gate {
+    fn update(&self, p: &tenfold_store::Progress) {
+        use std::sync::atomic::Ordering::SeqCst;
+        tenfold_store::Reporter::update(&*self.inner, p);
+        if p.phase == self.phase {
+            self.flags.reached.store(true, SeqCst);
+            let end = std::time::Instant::now() + Duration::from_secs(60);
+            while !self.flags.open.load(SeqCst) && std::time::Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    fn cancelled(&self) -> bool {
+        tenfold_store::Reporter::cancelled(&*self.inner)
+    }
+}
+
+#[test]
+fn an_update_committed_before_the_window_closed_stays_in_the_record() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let t = tempfile::tempdir().unwrap();
+    let o = owner(t.path());
+    patch_game(&o.src);
+    let before = tenfold_app::library::index_id(&o.store).unwrap();
+    let mut h = update_review(t.path(), SIZE, egui::Theme::Light);
+    let plan = UpdatePlan::from_record(&h.state().settings.prepared[0]).unwrap();
+    let flags = Arc::new(GateFlags::default());
+    let f = flags.clone();
+    h.state_mut().update.start_with(plan, move |s| {
+        Arc::new(Gate {
+            inner: s,
+            phase: "manifest",
+            flags: f,
+        })
+    });
+    // Held while the file list is written: the index is committed, the list is old.
+    frames_until(&mut h, 120, "the file list phase", |_| {
+        flags.reached.load(SeqCst)
+    });
+    h.run_steps(2);
+    let after = tenfold_app::library::index_id(&o.store).unwrap();
+    assert_ne!(after, before);
+    assert!(!ops::file_list_current(&o.store).unwrap());
+    assert_eq!(
+        copy_id_recorded(h.state()),
+        after,
+        "not recorded at the commit"
+    );
+    // The window closes now (the process would end with the file list unwritten).
+    h.state_mut().shut_down();
+    drop(h);
+    let path = t.path().join("settings").join("app.json");
+    assert_eq!(
+        Settings::load(&path).prepared[0].copy_id,
+        after,
+        "not saved"
+    );
+
+    // Reopened: the review doesn't say the copy changed, and sharing asks for the
+    // file list first.
+    let mut h = update_review(t.path(), SIZE, egui::Theme::Light);
+    assert!(!has(&h, "This copy can't be updated safely"));
+    assert!(has(&h, "Update copy"));
+    h.state_mut().go(Screen::Share);
+    h.state_mut().share.store = o.store.display().to_string();
+    h.run_steps(2);
+    click(&mut h, "Start sharing on this PC only");
+    frames_until(&mut h, 30, "the share refusal", |a| !a.share.working());
+    h.run_steps(3);
+    assert!(has(&h, "Update file list"), "no Update file list");
+    flags.open.store(true, SeqCst);
+    wait(60, "the held update to end", || {
+        ops::file_list_current(&o.store).unwrap().then_some(())
+    });
+}
+
+#[test]
+fn a_copy_changed_outside_this_app_still_refuses() {
+    let t = tempfile::tempdir().unwrap();
+    let o = owner(t.path());
+    patch_game(&o.src);
+    let mut h = update_review(t.path(), SIZE, egui::Theme::Light);
+    tick_reviewed(&mut h);
+    click(&mut h, "Update copy");
+    frames_until(&mut h, 120, "the update", |a| !a.update.working());
+    let record = h.state().settings.prepared[0].clone();
+    assert_eq!(
+        Some(record.copy_id.clone()),
+        tenfold_app::library::index_id(&o.store)
+    );
+    // Something else updates the copy (another tool): the record never adopts it.
+    fs::write(o.src.join("Manual.txt"), b"patched elsewhere").unwrap();
+    let plan = UpdatePlan::from_record(&record).unwrap();
+    ops::update_copy(&plan, Arc::new(NoProgress)).unwrap();
+    h.run_steps(3);
+    assert_eq!(h.state().settings.prepared[0].copy_id, record.copy_id);
+    h.state_mut().update.open(record);
+    frames_until(&mut h, 60, "the review", |a| !a.update.working());
+    h.run_steps(3);
+    assert!(has(&h, "This copy can't be updated safely"));
+    assert!(has_text(&h, "changed outside tenfold"));
+}
+
 #[test]
 fn a_running_update_is_on_home_holds_sharing_and_can_be_stopped() {
     let t = tempfile::tempdir().unwrap();

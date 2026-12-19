@@ -50,6 +50,13 @@ pub fn copy_id(store: &Path) -> Option<String> {
     {
         return Some(id);
     }
+    index_id(store)
+}
+
+/// The BLAKE3 of the copy's `index.bin` itself (64 hex digits), whatever its manifest
+/// lists: what a copy holds now, also while its file list is out of date (an update
+/// committed, its file list not yet written). `None` without a readable index.
+pub fn index_id(store: &Path) -> Option<String> {
     let f = std::fs::File::open(store.join("index.bin")).ok()?;
     if f.metadata().ok()?.len() > MAX_ID_HASH {
         return None;
@@ -286,19 +293,26 @@ impl Settings {
         self.packed_store = Some(plan.dst.clone());
     }
 
-    /// A prepared copy was updated after a game patch (call only when
-    /// [`crate::ops::update_copy`] succeeded): its identity becomes the new copy's.
-    pub fn record_updated(&mut self, store: &Path) {
-        let id = copy_id(store).unwrap_or_default();
-        if let Some(r) = self
+    /// This app's update of a prepared copy committed (reported by
+    /// [`crate::ops::update_copy_with`] as soon as the new index is in place, before the
+    /// file list is written): the record takes the identity the update produced, but
+    /// only if it still holds the identity the update started from. Never the identity
+    /// found on disk. Returns whether the record changed.
+    pub fn record_updated(&mut self, c: &crate::ops::Committed) -> bool {
+        let Some(r) = self
             .prepared
             .iter_mut()
             .rev()
-            .find(|r| same_path(&r.store, store))
-        {
-            r.updated = Some(now_secs());
-            r.copy_id = id;
+            .find(|r| same_path(&r.store, &c.store))
+        else {
+            return false;
+        };
+        if r.copy_id != c.from || c.to.is_empty() {
+            return false;
         }
+        r.updated = Some(now_secs());
+        r.copy_id = c.to.clone();
+        true
     }
 
     /// A download started (or resumed) into `dir`, to hold the copy `copy` (its id

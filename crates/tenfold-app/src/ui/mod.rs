@@ -960,6 +960,9 @@ impl App {
         self.pack.cancel();
         self.verify.cancel();
         self.update.cancel();
+        // An update that committed keeps its record, even if the window closes before
+        // the file list is written (sharing then asks for Update file list).
+        self.record_update_commit();
         // A download running at close resumes by itself next time.
         if resume.is_some() {
             self.settings.download = resume;

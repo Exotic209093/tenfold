@@ -7,6 +7,7 @@
 //! Share, never here). The plain logic is in [`crate::updating`].
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, RichText, Ui};
 
@@ -16,11 +17,12 @@ use super::widgets::{self, Look, Report, Steps, Tone};
 use crate::errors::{explain_update, Activity, Explained, Kind};
 use crate::format;
 use crate::icons::Icon;
-use crate::job::Op;
+use crate::job::{Op, Shared};
 use crate::library::PreparedRecord;
-use crate::ops::{self, Refusal, UpdatePlan, UpdatedCopy};
+use crate::ops::{self, Committed, Refusal, UpdatePlan, UpdatedCopy};
 use crate::presets::Preset;
 use crate::updating::{self, Review};
+use tenfold_store::Reporter;
 
 /// What the screen asks the app to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,8 +68,9 @@ pub struct UpdateScreen {
     progress: Option<Report>,
     show_detail: bool,
     fix_detail: bool,
-    /// The copy whose index the update committed (reported once, for its record).
-    finished: Option<PathBuf>,
+    /// A commit the running update reported from its worker (taken once, for the
+    /// record): filled the moment the new index is in place, before the file list.
+    committed: Arc<Mutex<Option<Committed>>>,
 }
 
 impl UpdateScreen {
@@ -76,8 +79,11 @@ impl UpdateScreen {
         if self.run.running() || self.fix.running() {
             return false;
         }
+        // A commit not yet taken stays with the screen.
+        let committed = self.committed.clone();
         *self = Self {
             record: Some(record),
+            committed,
             ..Self::default()
         };
         self.look_again();
@@ -117,9 +123,29 @@ impl UpdateScreen {
         self.progress.as_ref().map(|(p, _, _)| p)
     }
 
-    /// The copy whose data was just updated (once): its record takes the new identity.
-    pub fn take_finished(&mut self) -> Option<PathBuf> {
-        self.finished.take()
+    /// The commit of this screen's update, once: the record takes the new identity
+    /// ([`crate::settings::Settings::record_updated`]). Ready as soon as the index is
+    /// committed, also while the file list is still being written.
+    pub fn take_committed(&self) -> Option<Committed> {
+        self.committed.lock().ok()?.take()
+    }
+
+    /// Start the update of `plan`. `progress` wraps the job's reporter (tests hold the
+    /// update at a phase with it; the window passes it through).
+    pub fn start_with(
+        &mut self,
+        plan: UpdatePlan,
+        progress: impl FnOnce(Arc<Shared>) -> Arc<dyn Reporter> + Send + 'static,
+    ) -> bool {
+        let slot = self.committed.clone();
+        self.show_detail = false;
+        self.run.start("update", move |s| {
+            ops::update_copy_with(&plan, progress(s), &|c| {
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(c.clone());
+                }
+            })
+        })
     }
 
     /// A number for the state (the window scrolls to the top when it changes).
@@ -156,16 +182,7 @@ impl UpdateScreen {
 
     pub fn tick(&mut self) {
         self.review.tick_with(explain_update);
-        if self.run.tick_with(explain_update) {
-            let committed = match &self.run {
-                Op::Done(_) => true,
-                Op::Failed(e) => e.kind == Kind::StaleManifest,
-                _ => false,
-            };
-            if committed {
-                self.finished = self.store().map(Path::to_path_buf);
-            }
-        }
+        self.run.tick_with(explain_update);
         self.fix.tick(Activity::Share);
         self.progress = match &mut self.run {
             Op::Running(job) => job.progress(),
@@ -467,10 +484,7 @@ impl UpdateScreen {
         let ready =
             self.reviewed && self.leave_out.is_empty() && blocked.is_none() && space.is_none();
         if widgets::primary(ui, "Update copy", ready) {
-            let plan = plan.clone();
-            self.show_detail = false;
-            self.run
-                .start("update", move |s| ops::update_copy(&plan, s));
+            self.start_with(plan.clone(), |s| s);
         }
         go
     }

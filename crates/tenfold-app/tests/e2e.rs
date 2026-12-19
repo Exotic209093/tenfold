@@ -352,7 +352,10 @@ fn patch(src: &Path, seed: u64) -> &'static str {
 fn update(owner: &mut Settings, store: &Path) -> ops::UpdatedCopy {
     let plan = UpdatePlan::from_record(&owner.prepared[0]).unwrap();
     let up = ops::update_copy(&plan, Arc::new(NoProgress)).unwrap();
-    owner.record_updated(store);
+    if let Some(c) = &up.committed {
+        assert_eq!(c.store, store);
+        assert!(owner.record_updated(c));
+    }
     up
 }
 

@@ -360,8 +360,14 @@ navigation and adds no menu entry.
 - If the file list couldn't be written after the copy was updated: **The copy was
   updated, but its file list needs updating** with **Update file list** here (Share
   refuses the copy until then).
-- The copy's Library record takes the new copy's identity whenever the update committed,
-  so the next update is allowed. Home shows a running update as its own row (**View
+- The copy's Library record takes the new copy's identity the moment the update commits
+  its new index, before the file list is written, and is saved then: closing the window
+  during **Finishing the game copy** doesn't lose it. The record only ever takes an
+  identity this app's own update of that record produced (`Committed { from, to }`,
+  applied only while the record still holds `from`), never one found on disk, and the
+  check before updating compares it with the hash of `index.bin` itself, so a file list
+  left out of date doesn't count as a changed copy. Sharing such a copy asks for
+  **Update file list**; a copy changed by anything else is still refused. Home shows a running update as its own row (**View
   update**), the navigation's Prepare entry shows its status, closing asks first, and
   the taskbar and the finish flash count it like the other long jobs.
 
@@ -543,7 +549,7 @@ writer below):
 | --- | --- |
 | `record_prepared(&PackPlan, &Packed)` | a pack succeeded (history complete) |
 | `record_cleaned(&CleanPlan, &Cleaned)` | a copy was made from a copy (inherits a known, unchanged parent's history; else unknown) |
-| `record_updated(&Path)` | `update_copy` succeeded (identity becomes the new copy's) |
+| `record_updated(&Committed) -> bool` | an update committed (`ops::update_copy_with`): identity becomes the one it produced, only while the record holds the one it started from |
 | `record_download_started(&Path, Option<&str>)` | before starting or resuming; the second argument is the checked copy's id (`tenfold_share::lineage::manifest_copy_id`) |
 | `record_download_finished(&Path)` | download done and checked |
 | `record_install_started(store, dest)` | before an install writes anything, from any screen; also makes `store` the copy opened on |
@@ -619,8 +625,10 @@ old_data_kept, lineage_written }`.
   `suggest::suggest` over the kept files, `Need` and free space); `record_refusal`
   (record only, for the Library); `combined_rules`; `new_copy_folder`; `can_stop(phase)`
   (not in `manifest`). `ui/update.rs` runs `prepare` and `update_copy` on jobs
-  (`Op::tick_with(explain_update)`); the app calls `record_updated` when the index was
-  committed (success, or `StaleManifest`), and sets `ShareScreen::held` to the copy
+  (`Op::tick_with(explain_update)`); `ops::update_copy_with(plan, progress,
+  on_commit)` reports `Committed { store, from, to }` as soon as the index is
+  committed; the app passes it to `Settings::record_updated(&Committed)` on the next
+  frame and on close (`library::index_id` is the identity checked), and sets `ShareScreen::held` to the copy
   while it is updated.
 
 ### Reusing an earlier download (`reuse.rs`)
