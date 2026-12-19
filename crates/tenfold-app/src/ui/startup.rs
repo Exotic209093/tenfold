@@ -109,6 +109,9 @@ impl App {
                 let id = manifest_copy_id(&p.manifest);
                 let dir = p.dir.clone();
                 self.settings.record_download_started(&dir, id.as_deref());
+                if let Some(bytes) = self.download.flow.reused_bytes() {
+                    self.settings.record_download_reused(&dir, bytes);
+                }
                 self.seen.running_download = Some(dir);
             }
             Some(_) => {}
@@ -139,11 +142,7 @@ impl App {
                 self.seen.installed = true;
             }
         }
-        // A copy updated after a patch: its record takes the new identity (also when
-        // only its file list failed: the data was committed).
-        if let Some(store) = self.update.take_finished() {
-            self.settings.record_updated(&store);
-        }
+        self.record_update_commit();
         // A copy prepared (from a game folder, or from another copy).
         if let Some(store) = self.pack.finished_store() {
             match (&self.pack.run, self.pack.started.take()) {
@@ -155,6 +154,14 @@ impl App {
                 }
                 _ => self.settings.packed_store = Some(store),
             }
+        }
+    }
+
+    /// An update committed (also while its file list is still being written, or if
+    /// that fails): the copy's record takes the identity this update produced.
+    pub(super) fn record_update_commit(&mut self) {
+        if let Some(c) = self.update.take_committed() {
+            self.settings.record_updated(&c);
         }
     }
 

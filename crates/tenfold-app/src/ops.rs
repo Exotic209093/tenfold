@@ -277,7 +277,7 @@ impl UpdatePlan {
         if !r.exclusions_complete || r.copy_id.is_empty() {
             return Err(UpdateRefused(Refusal::HistoryUnknown));
         }
-        if crate::library::copy_id(&r.store).as_deref() != Some(r.copy_id.as_str()) {
+        if crate::library::index_id(&r.store).as_deref() != Some(r.copy_id.as_str()) {
             return Err(UpdateRefused(Refusal::CopyChanged));
         }
         Ok(Self {
@@ -312,6 +312,18 @@ pub struct UpdatedCopy {
     /// A lineage was written, so friends with the previous copy can reuse it
     /// ([`crate::reuse`]). False when nothing changed or it could not be written.
     pub lineage_written: bool,
+    /// The identities before and after, when the update committed a new index.
+    pub committed: Option<Committed>,
+}
+
+/// An update of a recorded copy committed a new index: the copy's identity before (the
+/// plan's provenance) and after (the new `index.bin`'s BLAKE3). Give it to
+/// [`crate::settings::Settings::record_updated`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Committed {
+    pub store: PathBuf,
+    pub from: String,
+    pub to: String,
 }
 
 /// Why a copy cannot be updated in place. Each has plain words for the window:
@@ -448,7 +460,7 @@ fn check_plan(plan: &UpdatePlan, store: &Store) -> Result<(), UpdateRefused> {
         .provenance
         .as_ref()
         .ok_or(UpdateRefused(Refusal::HistoryUnknown))?;
-    if crate::library::copy_id(&plan.store).as_deref() != Some(prov.copy_id.as_str()) {
+    if crate::library::index_id(&plan.store).as_deref() != Some(prov.copy_id.as_str()) {
         return Err(UpdateRefused(Refusal::CopyChanged));
     }
     let added: Vec<String> = plan
@@ -492,6 +504,17 @@ fn check_plan(plan: &UpdatePlan, store: &Store) -> Result<(), UpdateRefused> {
 /// error carries [`FileListStale`]: the copy is updated but must not be shared until
 /// [`update_manifest`] has run.
 pub fn update_copy(plan: &UpdatePlan, progress: Arc<dyn Reporter>) -> Result<UpdatedCopy> {
+    update_copy_with(plan, progress, &|_| {})
+}
+
+/// [`update_copy`], calling `on_commit` as soon as the new index is committed (after
+/// the check of the new files, before the file list is written), so the caller can
+/// record the new identity even if the file list never finishes (the app closed).
+pub fn update_copy_with(
+    plan: &UpdatePlan,
+    progress: Arc<dyn Reporter>,
+    on_commit: &dyn Fn(&Committed),
+) -> Result<UpdatedCopy> {
     let store = open_store(&plan.store)?;
     check_plan(plan, &store)?;
     let unreal = store_transform(&store);
@@ -518,6 +541,18 @@ pub fn update_copy(plan: &UpdatePlan, progress: Arc<dyn Reporter>) -> Result<Upd
             e
         }
     })?;
+    // The new index is in place: say so before anything else can stop.
+    let committed = match (update.committed, &plan.provenance) {
+        (true, Some(prov)) => crate::library::index_id(&plan.store).map(|to| Committed {
+            store: plan.store.clone(),
+            from: prov.copy_id.clone(),
+            to,
+        }),
+        _ => None,
+    };
+    if let Some(c) = &committed {
+        on_commit(c);
+    }
     // From here the index may be committed: finish the file list whatever happens.
     let finishing = NoCancel(progress);
     let refreshed = match (&previous, written_at) {
@@ -550,6 +585,7 @@ pub fn update_copy(plan: &UpdatePlan, progress: Arc<dyn Reporter>) -> Result<Upd
         fetch_files,
         fetch_bytes,
         lineage_written,
+        committed,
     })
 }
 
@@ -1318,6 +1354,7 @@ mod tests {
         let up = update_copy(&plan, Arc::new(NoProgress)).unwrap();
         assert!(!up.update.committed && !up.lineage_written && !up.old_data_kept);
         assert_eq!((up.fetch_files, up.fetch_bytes), (0, 0));
+        assert_eq!(up.committed, None);
 
         // Unknown history, a missing game folder, added or dropped patterns: refused.
         let unknown = UpdatePlan {
@@ -1409,7 +1446,18 @@ mod tests {
                 .0,
             Refusal::CopyChanged
         );
-        settings.record_updated(&store);
+        let c = up.committed.clone().unwrap();
+        assert_eq!(
+            (c.from.as_str(), c.store.as_path()),
+            (record.copy_id.as_str(), store.as_path())
+        );
+        assert_eq!(Some(c.to.clone()), crate::library::index_id(&store));
+        // Only from the identity the update started from.
+        let mut other = c.clone();
+        other.from = "0".repeat(64);
+        assert!(!settings.record_updated(&other));
+        assert!(settings.record_updated(&c));
+        assert_eq!(settings.prepared[0].copy_id, c.to);
         let plan = UpdatePlan::from_record(&settings.prepared[0]).unwrap();
 
         // The file list cannot be written after the commit: the copy is updated, the
@@ -1429,7 +1477,13 @@ mod tests {
         fs::remove_file(store.join(MANIFEST_NAME)).unwrap();
         fs::create_dir(store.join(MANIFEST_NAME)).unwrap();
         // Without a readable manifest the identity falls back to the index's own hash.
-        let e = update_copy(&plan, Arc::new(NoProgress)).unwrap_err();
+        // The commit is reported before the file list fails.
+        let seen = std::sync::Mutex::new(None);
+        let e = update_copy_with(&plan, Arc::new(NoProgress), &|c| {
+            *seen.lock().unwrap() = Some(c.clone());
+        })
+        .unwrap_err();
+        let stale_commit = seen.into_inner().unwrap().expect("commit reported");
         assert!(e.downcast_ref::<FileListStale>().is_some(), "{e:#}");
         assert_eq!(
             crate::errors::explain_update(&e).kind,
@@ -1450,7 +1504,7 @@ mod tests {
         Sharing::start(&store, None).unwrap().stop();
 
         // A slim copy (made by the command line) is refused, in plain words.
-        settings.record_updated(&store);
+        assert!(settings.record_updated(&stale_commit));
         let plan = UpdatePlan::from_record(&settings.prepared[0]).unwrap();
         tenfold_store::slim::make_slim(&store, false).unwrap();
         tenfold_share::refresh_index_entry(&store, &NoProgress).unwrap();
@@ -1459,6 +1513,64 @@ mod tests {
         assert!(crate::errors::explain_update(&e)
             .next
             .contains("can't be updated"));
+    }
+
+    /// A large game's index is larger than the limit [`crate::library::copy_id`] hashes
+    /// without a manifest. Here that limit is set to 16 bytes on this thread: the update
+    /// path still identifies the copy, updates it, and the record follows it.
+    #[test]
+    fn an_index_larger_than_the_id_hash_limit_still_updates() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("src");
+        game(&src);
+        let store = t.path().join("store");
+        let pack_plan = PackPlan {
+            src: src.clone(),
+            store: store.clone(),
+            preset: Preset::Fast,
+            exclude: vec![],
+            unreal: false,
+        };
+        let packed = pack(&pack_plan, Arc::new(NoProgress)).unwrap();
+        let mut settings = crate::settings::Settings::default();
+        settings.record_prepared(&pack_plan, &packed);
+        let record = settings.prepared[0].clone();
+        assert!(!record.copy_id.is_empty());
+
+        crate::library::with_id_hash_cap(16, || {
+            // The limit is in force: without its manifest the copy has no cheap id.
+            assert!(fs::metadata(store.join("index.bin")).unwrap().len() > 16);
+            let aside = t.path().join("manifest-aside");
+            fs::rename(store.join(MANIFEST_NAME), &aside).unwrap();
+            assert_eq!(crate::library::copy_id(&store), None);
+            fs::rename(&aside, store.join(MANIFEST_NAME)).unwrap();
+
+            // Reviewed, updated and committed; the record follows the new copy.
+            let plan = UpdatePlan::from_record(&settings.prepared[0]).unwrap();
+            fs::write(src.join("readme.txt"), b"patched readme").unwrap();
+            let up = update_copy(&plan, Arc::new(NoProgress)).unwrap();
+            assert!(up.update.committed);
+            let c = up.committed.clone().expect("commit reported");
+            assert_eq!(c.from, record.copy_id);
+            assert_eq!(Some(c.to.clone()), crate::library::index_id(&store));
+            assert!(settings.record_updated(&c));
+            assert_eq!(settings.prepared[0].copy_id, c.to);
+            let plan = UpdatePlan::from_record(&settings.prepared[0]).unwrap();
+
+            // Changed by something else (an update this record never heard of): refused.
+            fs::write(src.join("readme.txt"), b"patched elsewhere").unwrap();
+            let elsewhere = update_copy(&plan, Arc::new(NoProgress)).unwrap();
+            assert!(elsewhere.update.committed);
+            assert_eq!(
+                UpdatePlan::from_record(&settings.prepared[0])
+                    .unwrap_err()
+                    .0,
+                Refusal::CopyChanged
+            );
+            fs::write(src.join("readme.txt"), b"patched a third time").unwrap();
+            let e = update_copy(&plan, Arc::new(NoProgress)).unwrap_err();
+            assert_eq!(refusal(&e), Refusal::CopyChanged);
+        });
     }
 
     #[test]

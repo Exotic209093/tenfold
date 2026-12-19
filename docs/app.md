@@ -240,7 +240,9 @@ the default.
 - When all files are in, it checks them against the list: the amount reads `… checked`,
   and **Pause check** stops it (resuming checks the files again). Then **Download
   complete** with the total (`48.0 GB downloaded.`) and *All downloaded files passed the
-  check.* **Choose install folder** goes on to Install; nothing is written yet.
+  check.* After **Use earlier download** the line says what came over the link and what
+  the earlier download already had (`10.6 MB downloaded. 47.6 MB was already there.`:
+  the copy less the bytes found by hash at the first start). **Choose install folder** goes on to Install; nothing is written yet.
 
 ### Install (friend)
 
@@ -360,8 +362,14 @@ navigation and adds no menu entry.
 - If the file list couldn't be written after the copy was updated: **The copy was
   updated, but its file list needs updating** with **Update file list** here (Share
   refuses the copy until then).
-- The copy's Library record takes the new copy's identity whenever the update committed,
-  so the next update is allowed. Home shows a running update as its own row (**View
+- The copy's Library record takes the new copy's identity the moment the update commits
+  its new index, before the file list is written, and is saved then: closing the window
+  during **Finishing the game copy** doesn't lose it. The record only ever takes an
+  identity this app's own update of that record produced (`Committed { from, to }`,
+  applied only while the record still holds `from`), never one found on disk, and the
+  check before updating compares it with the hash of `index.bin` itself, so a file list
+  left out of date doesn't count as a changed copy. Sharing such a copy asks for
+  **Update file list**; a copy changed by anything else is still refused. Home shows a running update as its own row (**View
   update**), the navigation's Prepare entry shows its status, closing asks first, and
   the taskbar and the finish flash count it like the other long jobs.
 
@@ -543,14 +551,19 @@ writer below):
 | --- | --- |
 | `record_prepared(&PackPlan, &Packed)` | a pack succeeded (history complete) |
 | `record_cleaned(&CleanPlan, &Cleaned)` | a copy was made from a copy (inherits a known, unchanged parent's history; else unknown) |
-| `record_updated(&Path)` | `update_copy` succeeded (identity becomes the new copy's) |
+| `record_updated(&Committed) -> bool` | an update committed (`ops::update_copy_with`): identity becomes the one it produced, only while the record holds the one it started from |
 | `record_download_started(&Path, Option<&str>)` | before starting or resuming; the second argument is the checked copy's id (`tenfold_share::lineage::manifest_copy_id`) |
+| `record_download_reused(&Path, u64)` | after it, for a download started from an earlier download's files (bytes already there) |
 | `record_download_finished(&Path)` | download done and checked |
 | `record_install_started(store, dest)` | before an install writes anything, from any screen; also makes `store` the copy opened on |
 | `record_install_finished(store, dest, &RestoreReport)` | only after success |
 
 `copy_id(&Path) -> Option<String>` is a copy's identity: the BLAKE3 of `index.bin`
-from the manifest, or hashed from the file when there is none. `PreparedRecord` has
+from the manifest, or hashed from the file when there is none and it is at most
+256 MiB (cheap enough for listings; larger gives `None`). `index_id(&Path)` hashes
+`index.bin` itself whatever its size and manifest (a large game's index is hundreds of
+megabytes): the update path uses it (`from_record`, the checks in `update_copy`, the
+committed id) and runs it only on jobs, never on the window thread. `PreparedRecord` has
 `copy_id` (as tenfold last made or updated it) and `exclusions_complete`.
 `DownloadRecord` holds `dir`, `copy_id` (the copy held, or being downloaded), `started`,
 `finished`: no link. `Settings::expected_copy(&Path)` gives the copy a pending
@@ -619,8 +632,10 @@ old_data_kept, lineage_written }`.
   `suggest::suggest` over the kept files, `Need` and free space); `record_refusal`
   (record only, for the Library); `combined_rules`; `new_copy_folder`; `can_stop(phase)`
   (not in `manifest`). `ui/update.rs` runs `prepare` and `update_copy` on jobs
-  (`Op::tick_with(explain_update)`); the app calls `record_updated` when the index was
-  committed (success, or `StaleManifest`), and sets `ShareScreen::held` to the copy
+  (`Op::tick_with(explain_update)`); `ops::update_copy_with(plan, progress,
+  on_commit)` reports `Committed { store, from, to }` as soon as the index is
+  committed; the app passes it to `Settings::record_updated(&Committed)` on the next
+  frame and on close (`library::index_id` is the identity checked), and sets `ShareScreen::held` to the copy
   while it is updated.
 
 ### Reusing an earlier download (`reuse.rs`)
@@ -644,8 +659,14 @@ holds part of the new copy, and a resume, retry or Try again carries on there.
 The window: `DownloadScreen::tick_reuse(&Settings)` (each frame) starts `check_reuse` on
 a job once per checked copy at Ready (not while resuming a saved download or after its
 link changed) and drops a pinned offer when another folder is typed;
-`DownloadScreen::reused()` tells the app, which sets `InstallScreen::after_reuse` when it
-hands the download to Install. `ops::download_need` counts a file of the right size as
+at the first start of a pinned reuse, `Download::reused_bytes()` keeps the bytes found
+there, which the app saves with the folder's record
+(`Settings::record_download_reused(&Path, u64)`, field `reused_bytes`, written only for
+a reuse; `record_download_started` clears it when another copy starts there without
+one; a missing or non-number value loads as `None` and keeps the record). The finished
+line and `InstallScreen::after_reuse` (set every frame from
+`Settings::download_reused(&store)`) read it, so Install says the same after a
+restart. `ops::download_need` counts a file of the right size as
 there only if the folder's own `manifest.json` (the earlier copy) lists the same hash for
 it, so a changed file of the same size is counted as still to download.
 

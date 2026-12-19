@@ -36,12 +36,39 @@ pub fn now_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Largest `index.bin` hashed to identify a copy that has no manifest.
+/// Largest `index.bin` [`copy_id`] hashes to identify a copy that has no manifest, so
+/// that a listing stays cheap. [`index_id`] has no such limit.
 const MAX_ID_HASH: u64 = 256 << 20;
 
+#[cfg(test)]
+thread_local! {
+    static TEST_ID_HASH_CAP: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// The limit [`copy_id`] hashes up to: [`MAX_ID_HASH`], or a smaller one a test set on
+/// its own thread ([`with_id_hash_cap`]), so an index "larger than the cap" needs no
+/// hundreds of megabytes.
+fn id_hash_cap() -> u64 {
+    #[cfg(test)]
+    if let Some(cap) = TEST_ID_HASH_CAP.with(std::cell::Cell::get) {
+        return cap;
+    }
+    MAX_ID_HASH
+}
+
+/// Run `f` with [`copy_id`]'s hash limit set to `cap` on this thread.
+#[cfg(test)]
+pub(crate) fn with_id_hash_cap<T>(cap: u64, f: impl FnOnce() -> T) -> T {
+    let before = TEST_ID_HASH_CAP.with(|c| c.replace(Some(cap)));
+    let out = f();
+    TEST_ID_HASH_CAP.with(|c| c.set(before));
+    out
+}
+
 /// Identity of a copy: the BLAKE3 of its `index.bin` (64 hex digits), as its manifest
-/// lists it, or computed from the file when there is no readable manifest. `None` when
-/// the folder holds no readable index. Two folders with the same id hold the same game
+/// lists it, or computed from the file when there is no readable manifest and the
+/// index is at most 256 MiB (a cheap check; larger gives `None`). `None` when the
+/// folder holds no readable index. Two folders with the same id hold the same game
 /// copy; a folder whose id changed holds another one.
 pub fn copy_id(store: &Path) -> Option<String> {
     if let Some(id) = read_manifest(store)
@@ -50,19 +77,41 @@ pub fn copy_id(store: &Path) -> Option<String> {
     {
         return Some(id);
     }
-    let f = std::fs::File::open(store.join("index.bin")).ok()?;
-    if f.metadata().ok()?.len() > MAX_ID_HASH {
-        return None;
+    hash_index(store, Some(id_hash_cap()))
+}
+
+/// The BLAKE3 of the copy's `index.bin` itself (64 hex digits), whatever its manifest
+/// lists: what a copy holds now, also while its file list is out of date (an update
+/// committed, its file list not yet written). Hashes the whole file, whatever its
+/// size (a large game's index is hundreds of megabytes): call it on a job, never on
+/// the window thread. `None` without a readable index.
+pub fn index_id(store: &Path) -> Option<String> {
+    hash_index(store, None)
+}
+
+/// BLAKE3 of `index.bin`, streamed; `None` when unreadable or larger than `cap`.
+fn hash_index(store: &Path, cap: Option<u64>) -> Option<String> {
+    let mut f = std::fs::File::open(store.join("index.bin")).ok()?;
+    if let Some(cap) = cap {
+        if f.metadata().ok()?.len() > cap {
+            return None;
+        }
     }
     let mut h = blake3::Hasher::new();
     let mut buf = vec![0u8; 1 << 20];
-    let mut f = f.take(MAX_ID_HASH);
+    let mut read = 0u64;
     loop {
         match f.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
+                read += n as u64;
+                if cap.is_some_and(|cap| read > cap) {
+                    // It grew past the limit while being read.
+                    return None;
+                }
                 h.update(&buf[..n]);
             }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => return None,
         }
     }
@@ -131,8 +180,24 @@ pub struct DownloadRecord {
     /// When all files were in and checked; `None` while unfinished.
     #[serde(default)]
     pub finished: Option<u64>,
+    /// Started in an earlier download's folder (**Use earlier download**): the bytes of
+    /// this copy that were already there. `None` for an ordinary download, and when an
+    /// older settings file has no value or one that isn't a number (lenient: the record
+    /// stays).
+    #[serde(
+        default,
+        deserialize_with = "lenient_bytes",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reused_bytes: Option<u64>,
     #[serde(flatten)]
     pub unknown: Unknown,
+}
+
+/// A byte count, or `None` for anything that isn't one.
+fn lenient_bytes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    let v = <serde_json::Value as serde::Deserialize>::deserialize(d)?;
+    Ok(v.as_u64())
 }
 
 impl DownloadRecord {
@@ -286,19 +351,26 @@ impl Settings {
         self.packed_store = Some(plan.dst.clone());
     }
 
-    /// A prepared copy was updated after a game patch (call only when
-    /// [`crate::ops::update_copy`] succeeded): its identity becomes the new copy's.
-    pub fn record_updated(&mut self, store: &Path) {
-        let id = copy_id(store).unwrap_or_default();
-        if let Some(r) = self
+    /// This app's update of a prepared copy committed (reported by
+    /// [`crate::ops::update_copy_with`] as soon as the new index is in place, before the
+    /// file list is written): the record takes the identity the update produced, but
+    /// only if it still holds the identity the update started from. Never the identity
+    /// found on disk. Returns whether the record changed.
+    pub fn record_updated(&mut self, c: &crate::ops::Committed) -> bool {
+        let Some(r) = self
             .prepared
             .iter_mut()
             .rev()
-            .find(|r| same_path(&r.store, store))
-        {
-            r.updated = Some(now_secs());
-            r.copy_id = id;
+            .find(|r| same_path(&r.store, &c.store))
+        else {
+            return false;
+        };
+        if r.copy_id != c.from || c.to.is_empty() {
+            return false;
         }
+        r.updated = Some(now_secs());
+        r.copy_id = c.to.clone();
+        true
     }
 
     /// A download started (or resumed) into `dir`, to hold the copy `copy` (its id
@@ -312,6 +384,10 @@ impl Settings {
             .rev()
             .find(|r| same_path(&r.dir, dir))
         {
+            // Another copy started here without reusing: no longer a reuse download.
+            if r.copy_id != copy {
+                r.reused_bytes = None;
+            }
             r.copy_id = copy;
             r.finished = None;
             return;
@@ -323,9 +399,34 @@ impl Settings {
                 copy_id: copy,
                 started: now_secs(),
                 finished: None,
+                reused_bytes: None,
                 unknown: Unknown::default(),
             },
         );
+    }
+
+    /// The download recorded in `dir` started from an earlier download's files:
+    /// `bytes` of its copy were already there (call after
+    /// [`Settings::record_download_started`]). Kept with the record, so Install and the
+    /// finished line say so after a restart too.
+    pub fn record_download_reused(&mut self, dir: &Path, bytes: u64) {
+        if let Some(r) = self
+            .downloads
+            .iter_mut()
+            .rev()
+            .find(|r| same_path(&r.dir, dir))
+        {
+            r.reused_bytes = Some(bytes);
+        }
+    }
+
+    /// Bytes an earlier download had of the copy in `dir`, if it was a reuse download.
+    pub fn download_reused(&self, dir: &Path) -> Option<u64> {
+        self.downloads
+            .iter()
+            .rev()
+            .find(|r| same_path(&r.dir, dir))
+            .and_then(|r| r.reused_bytes)
     }
 
     /// A download finished and checked (its folder now holds the copy's manifest).
@@ -652,6 +753,7 @@ pub fn library(settings: &Settings) -> Vec<Entry> {
                 copy_id: String::new(),
                 started: 0,
                 finished: None,
+                reused_bytes: None,
                 unknown: Unknown::default(),
             });
         }
@@ -1098,6 +1200,43 @@ mod tests {
         // The same id: the index's own hash, which is what the manifest lists.
         assert_eq!(copy_id(&plan.store).unwrap(), with);
         assert_eq!(copy_id(t.path()), None);
+    }
+
+    #[test]
+    fn a_reuse_download_is_kept_with_its_record_and_old_files_load_without_it() {
+        let t = tempfile::tempdir().unwrap();
+        let dl = t.path().join("dl");
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let mut s = Settings::default();
+        s.record_download_started(&dl, Some(&a));
+        assert_eq!(s.download_reused(&dl), None);
+        // An update downloaded into this folder from its earlier files.
+        s.record_download_started(&dl, Some(&b));
+        s.record_download_reused(&dl, 4096);
+        // Resumed (after a restart, without the offer pinned): still a reuse.
+        s.record_download_started(&dl, Some(&b));
+        assert_eq!(s.download_reused(&dl), Some(4096));
+        let p = t.path().join("app.json");
+        s.save(&p).unwrap();
+        assert_eq!(Settings::load(&p).download_reused(&dl), Some(4096));
+        // Another copy downloaded here in full: no longer a reuse.
+        s.record_download_started(&dl, Some(&a));
+        assert_eq!(s.download_reused(&dl), None);
+        // Not written at all for an ordinary download (older files look the same).
+        s.save(&p).unwrap();
+        let text = fs::read_to_string(&p).unwrap();
+        assert!(!text.contains("reused_bytes"), "{text}");
+
+        // An older file without the value, and a value that isn't a number: the record
+        // loads, as not a reuse, and nothing is reported as reset.
+        let mut v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        v["downloads"][0]["reused_bytes"] = serde_json::json!("lots");
+        fs::write(&p, serde_json::to_vec(&v).unwrap()).unwrap();
+        let l = Settings::load_checked(&p);
+        assert_eq!(l.problem, None);
+        assert_eq!(l.settings.downloads.len(), 1);
+        assert_eq!(l.settings.download_reused(&dl), None);
     }
 
     #[test]

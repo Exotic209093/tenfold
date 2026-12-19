@@ -86,7 +86,8 @@ pub struct InstallScreen {
     /// "Estimate installation time", for the copy and folder it was started for.
     pub estimate: Estimator<InstallKey>,
     /// The copy is an update downloaded into an earlier download's folder (the app sets
-    /// it when it hands the download over): the review says what replacing does.
+    /// it every frame from that download's record, so it holds after a restart): the
+    /// review says what replacing does.
     pub after_reuse: bool,
     estimate_detail: bool,
 }

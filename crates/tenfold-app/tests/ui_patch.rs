@@ -597,9 +597,10 @@ fn an_earlier_download_is_offered_unchecked_and_reused_only_where_it_matches() {
     // The Install review says what replacing does; nothing changes until Install now.
     click(&mut h, "Choose install folder");
     h.state_mut().install.set_dest(&p.dest);
-    h.state_mut().install.after_reuse = true;
     frames_until(&mut h, 60, "the install checks", |a| !a.install.working());
     h.run_steps(4);
+    // Known from the download's record.
+    assert!(h.state().install.after_reuse);
     assert!(has(
         &h,
         "Matching files stay. Different game files will be replaced. Other files stay."
@@ -642,6 +643,103 @@ fn the_handoff_says_the_copy_went_into_the_earlier_folder() {
     click(&mut h, "Choose install folder");
     h.run_steps(2);
     assert!(h.state().install.after_reuse);
+}
+
+/// Body bytes the server sent of the copy's files (not its file list or lineage),
+/// from transfer `from` on.
+fn served_copy_bytes(p: &Patched, from: usize) -> u64 {
+    p.sharing.log.snapshot().transfers[from..]
+        .iter()
+        .filter(|t| t.path != "manifest.json" && t.path != "lineage.json")
+        .map(|t| t.sent)
+        .sum()
+}
+
+fn finished(h: &mut Harness<'static, App>) -> u64 {
+    frames_until(h, 120, "the download", |a| {
+        matches!(a.download.flow.stage, DlStage::Done { .. })
+    });
+    h.run_steps(3);
+    let DlStage::Done { result, .. } = &h.state().download.flow.stage else {
+        unreachable!()
+    };
+    result.check.bytes
+}
+
+#[test]
+fn the_finished_line_after_a_reuse_says_what_was_received() {
+    use tenfold_app::format::bytes;
+    let t = tempfile::tempdir().unwrap();
+    let p = patched(t.path());
+    let mut h = friend_app(t.path(), &p.friend, &p.url(), SIZE, egui::Theme::Light);
+    toggle_use(&mut h);
+    let from = p.sharing.log.snapshot().transfers.len();
+    click(&mut h, "Start download");
+    let total = finished(&mut h);
+    let served = served_copy_bytes(&p, from);
+    let reused = h.state().download.flow.reused_bytes().unwrap();
+    assert!(served > 0 && reused > 0);
+    // What arrived is what the server sent; the rest was already there.
+    assert_eq!(total - reused, served);
+    let line = format!(
+        "{} downloaded. {} was already there.",
+        bytes(served),
+        bytes(reused)
+    );
+    assert!(has(&h, &line), "no line {line}");
+    assert!(!has(&h, &format!("{} downloaded.", bytes(total))));
+}
+
+#[test]
+fn the_finished_line_of_an_ordinary_download_is_unchanged() {
+    let t = tempfile::tempdir().unwrap();
+    let p = patched(t.path());
+    let mut h = friend_app(t.path(), &p.friend, &p.url(), SIZE, egui::Theme::Light);
+    // Not ticked: the new copy goes to its own folder, in full.
+    let from = p.sharing.log.snapshot().transfers.len();
+    click(&mut h, "Start download");
+    let total = finished(&mut h);
+    assert_eq!(h.state().download.flow.reused_bytes(), None);
+    assert_eq!(served_copy_bytes(&p, from), total);
+    // Its record says it isn't a reuse, so Install won't either.
+    let dir = ready_dir(h.state());
+    assert_eq!(h.state().settings.download_reused(&dir), None);
+    let line = format!("{} downloaded.", tenfold_app::format::bytes(total));
+    assert!(has(&h, &line), "no line {line}");
+    assert!(!has_text(&h, "was already there"));
+}
+
+#[test]
+fn after_a_restart_install_still_knows_the_copy_came_from_a_reuse() {
+    let t = tempfile::tempdir().unwrap();
+    let p = patched(t.path());
+    let mut h = friend_app(t.path(), &p.friend, &p.url(), SIZE, egui::Theme::Light);
+    toggle_use(&mut h);
+    click(&mut h, "Start download");
+    finished(&mut h);
+    let reused = h.state().download.flow.reused_bytes().unwrap();
+    assert_eq!(h.state().settings.download_reused(&p.earlier), Some(reused));
+    h.state_mut().shut_down();
+    drop(h);
+    let path = t.path().join("settings").join("app.json");
+    assert_eq!(
+        Settings::load(&path).download_reused(&p.earlier),
+        Some(reused)
+    );
+
+    // Reopened: Install offers the downloaded copy, and says what replacing does.
+    let mut h = harness_with(App::new(env(t.path(), None)), SIZE, egui::Theme::Light);
+    h.run_steps(2);
+    h.state_mut().go(Screen::Install);
+    h.state_mut().install.set_store(&p.earlier);
+    h.state_mut().install.set_dest(&p.dest);
+    frames_until(&mut h, 60, "the install checks", |a| !a.install.working());
+    h.run_steps(4);
+    assert!(h.state().install.after_reuse);
+    assert!(has(
+        &h,
+        "Matching files stay. Different game files will be replaced. Other files stay."
+    ));
 }
 
 #[test]
@@ -1094,6 +1192,125 @@ fn stopping_before_the_commit_leaves_the_copy_as_it_was() {
     assert!(has(&h, "Update copy"));
 }
 
+/// Flags shared between a test and a [`Gate`].
+#[derive(Default)]
+struct GateFlags {
+    reached: std::sync::atomic::AtomicBool,
+    open: std::sync::atomic::AtomicBool,
+}
+
+/// Forwards an update's progress, and holds the worker at the first report of `phase`
+/// until the test opens the gate (at most a minute).
+struct Gate {
+    inner: Arc<tenfold_app::job::Shared>,
+    phase: &'static str,
+    flags: Arc<GateFlags>,
+}
+
+impl tenfold_store::Reporter for Gate {
+    fn update(&self, p: &tenfold_store::Progress) {
+        use std::sync::atomic::Ordering::SeqCst;
+        tenfold_store::Reporter::update(&*self.inner, p);
+        if p.phase == self.phase {
+            self.flags.reached.store(true, SeqCst);
+            let end = std::time::Instant::now() + Duration::from_secs(60);
+            while !self.flags.open.load(SeqCst) && std::time::Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    fn cancelled(&self) -> bool {
+        tenfold_store::Reporter::cancelled(&*self.inner)
+    }
+}
+
+#[test]
+fn an_update_committed_before_the_window_closed_stays_in_the_record() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let t = tempfile::tempdir().unwrap();
+    let o = owner(t.path());
+    patch_game(&o.src);
+    let before = tenfold_app::library::index_id(&o.store).unwrap();
+    let mut h = update_review(t.path(), SIZE, egui::Theme::Light);
+    let plan = UpdatePlan::from_record(&h.state().settings.prepared[0]).unwrap();
+    let flags = Arc::new(GateFlags::default());
+    let f = flags.clone();
+    h.state_mut().update.start_with(plan, move |s| {
+        Arc::new(Gate {
+            inner: s,
+            phase: "manifest",
+            flags: f,
+        })
+    });
+    // Held while the file list is written: the index is committed, the list is old.
+    frames_until(&mut h, 120, "the file list phase", |_| {
+        flags.reached.load(SeqCst)
+    });
+    h.run_steps(2);
+    let after = tenfold_app::library::index_id(&o.store).unwrap();
+    assert_ne!(after, before);
+    assert!(!ops::file_list_current(&o.store).unwrap());
+    assert_eq!(
+        copy_id_recorded(h.state()),
+        after,
+        "not recorded at the commit"
+    );
+    // The window closes now (the process would end with the file list unwritten).
+    h.state_mut().shut_down();
+    drop(h);
+    let path = t.path().join("settings").join("app.json");
+    assert_eq!(
+        Settings::load(&path).prepared[0].copy_id,
+        after,
+        "not saved"
+    );
+
+    // Reopened: the review doesn't say the copy changed, and sharing asks for the
+    // file list first.
+    let mut h = update_review(t.path(), SIZE, egui::Theme::Light);
+    assert!(!has(&h, "This copy can't be updated safely"));
+    assert!(has(&h, "Update copy"));
+    h.state_mut().go(Screen::Share);
+    h.state_mut().share.store = o.store.display().to_string();
+    h.run_steps(2);
+    click(&mut h, "Start sharing on this PC only");
+    frames_until(&mut h, 30, "the share refusal", |a| !a.share.working());
+    h.run_steps(3);
+    assert!(has(&h, "Update file list"), "no Update file list");
+    flags.open.store(true, SeqCst);
+    wait(60, "the held update to end", || {
+        ops::file_list_current(&o.store).unwrap().then_some(())
+    });
+}
+
+#[test]
+fn a_copy_changed_outside_this_app_still_refuses() {
+    let t = tempfile::tempdir().unwrap();
+    let o = owner(t.path());
+    patch_game(&o.src);
+    let mut h = update_review(t.path(), SIZE, egui::Theme::Light);
+    tick_reviewed(&mut h);
+    click(&mut h, "Update copy");
+    frames_until(&mut h, 120, "the update", |a| !a.update.working());
+    let record = h.state().settings.prepared[0].clone();
+    assert_eq!(
+        Some(record.copy_id.clone()),
+        tenfold_app::library::index_id(&o.store)
+    );
+    // Something else updates the copy (another tool): the record never adopts it.
+    fs::write(o.src.join("Manual.txt"), b"patched elsewhere").unwrap();
+    let plan = UpdatePlan::from_record(&record).unwrap();
+    ops::update_copy(&plan, Arc::new(NoProgress)).unwrap();
+    h.run_steps(3);
+    assert_eq!(h.state().settings.prepared[0].copy_id, record.copy_id);
+    h.state_mut().update.open(record);
+    frames_until(&mut h, 60, "the review", |a| !a.update.working());
+    h.run_steps(3);
+    assert!(has(&h, "This copy can't be updated safely"));
+    assert!(has_text(&h, "changed outside tenfold"));
+}
+
 #[test]
 fn a_running_update_is_on_home_holds_sharing_and_can_be_stopped() {
     let t = tempfile::tempdir().unwrap();
@@ -1447,7 +1664,11 @@ fn patch_screenshots() {
         h.run_steps(2);
         h.state_mut().go(Screen::Install);
         h.state_mut().install.set_store(&p.earlier);
-        h.state_mut().install.after_reuse = true;
+        // As the app records a reuse download.
+        let reused = 1 << 20;
+        h.state_mut()
+            .settings
+            .record_download_reused(&p.earlier, reused);
         h.state_mut().install.set_dest(&p.dest);
         frames_until(&mut h, 60, "the install checks", |a| !a.install.working());
         h.run_steps(4);
