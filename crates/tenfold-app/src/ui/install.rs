@@ -56,7 +56,8 @@ pub struct InstallScreen {
     pub store: String,
     pub dest: String,
     inspect: Op<Inspected>,
-    space: Op<SpaceCheck>,
+    /// The free-space check of the chosen folder (tests set it for low or unknown space).
+    pub space: Op<SpaceCheck>,
     pub run: Op<(RestoreReport, PathBuf)>,
     delete: Op<(Deleted, PathBuf)>,
     confirm_delete: bool,
@@ -271,7 +272,7 @@ impl InstallScreen {
             Op::Done(_) => ("Install a game", "One last step in your game launcher."),
             _ => (
                 "Choose where to install",
-                "Choose the folder where the game should be installed.",
+                "Choose the game's own folder, not the folder that holds all your games.",
             ),
         };
         widgets::header(ui, title, about);
@@ -362,7 +363,13 @@ impl InstallScreen {
         ui.add_space(4.0);
         let mut dest_changed = false;
         if let Op::Done(i) = &self.inspect {
-            if let Some((li, ai)) = i.best {
+            // The claim holds only while the folder is the matching game's own folder: a
+            // name match says nothing about a folder chosen by hand.
+            let matched = i.best.filter(|&(li, ai)| {
+                let lib = &i.libraries[li];
+                path_of(&self.dest).is_some_and(|d| d == lib.game_dir(&lib.apps[ai]))
+            });
+            if let Some((li, ai)) = matched {
                 ui.horizontal_wrapped(|ui| {
                     widgets::icon(ui, Icon::CircleCheck, 20.0, pal.success);
                     ui.label(
@@ -377,6 +384,8 @@ impl InstallScreen {
                             .color(pal.text),
                     );
                 });
+            } else if i.best.is_some() {
+                // A Steam match exists, but another folder is chosen: no claim.
             } else if env.steam_root.is_none() {
                 widgets::body2(ui, "Steam wasn't found. Choose the game's folder below.");
             } else if !i.libraries.is_empty() {
@@ -387,12 +396,18 @@ impl InstallScreen {
             }
             ui.add_space(4.0);
         }
+        let steam = matches!(&self.inspect, Op::Done(i) if !i.libraries.is_empty());
+        let example = if steam {
+            r"for example D:\SteamLibrary\steamapps\common\TheGame"
+        } else {
+            r"for example D:\Games\TheGame"
+        };
         if widgets::folder_row(
             ui,
             picker,
             Field::InstallDest,
             "Game folder",
-            r"for example D:\SteamLibrary\steamapps\common\TheGame",
+            example,
             &mut self.dest,
             true,
         ) {
@@ -436,11 +451,14 @@ impl InstallScreen {
         if dest_changed {
             self.dest_auto = false;
             self.space = Op::Idle;
+            // The Steam claim above was drawn for the old folder: draw again at once.
+            ui.ctx().request_repaint();
         }
         ui.add_space(widgets::SMALL_GAP);
 
-        // Room for it, and the go button.
+        // Room for it, the exact folder, and the go button.
         let mut can_start = false;
+        let mut target_shown = false;
         match &self.space {
             Op::Running(_) => widgets::working(ui, "Checking space on this drive…"),
             Op::Done(s) => {
@@ -513,13 +531,29 @@ impl InstallScreen {
                         });
                     }
                 }
-                if fits && s.has_files {
-                    ui.add_space(4.0);
-                    widgets::helper(
-                        ui,
-                        "Matching files will be kept. Different game files will be replaced. \
-                         Other files will be left alone.",
-                    );
+                // The folder exactly as it will be used (never with a name added), for
+                // the space check of this folder and copy only.
+                let current = path_of(&self.dest).is_some_and(|d| d == s.dest)
+                    && matches!(&self.inspect, Op::Done(i) if i.store == s.store);
+                if current {
+                    target_shown = true;
+                    widgets::inset(ui, |ui| {
+                        widgets::inset_note(ui, "Install into this folder", false);
+                        widgets::inset_fact(ui, s.dest.display().to_string());
+                        if fits && s.has_files {
+                            widgets::inset_note(
+                                ui,
+                                "Files at the same path will be replaced if they differ.",
+                                true,
+                            );
+                            widgets::inset_note(
+                                ui,
+                                "Matching files stay as they are. Files outside the copy are \
+                                 left alone.",
+                                false,
+                            );
+                        }
+                    });
                 }
                 can_start = fits;
             }
@@ -529,7 +563,9 @@ impl InstallScreen {
             }
             _ => {}
         }
-        ui.add_space(widgets::SMALL_GAP);
+        if !target_shown {
+            ui.add_space(widgets::SMALL_GAP);
+        }
         let label = if matches!(self.run, Op::Failed(_) | Op::Cancelled) {
             "Continue installing"
         } else {
