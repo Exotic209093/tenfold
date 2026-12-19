@@ -134,6 +134,17 @@ pub fn excluded(files: &[(String, u64)], patterns: &[String]) -> anyhow::Result<
         .fold((0, 0), |(n, b), (_, s)| (n + 1, b + s)))
 }
 
+/// What `patterns` keep of `files` (the files the copy will hold). Err for a bad
+/// pattern.
+pub fn kept(files: &[(String, u64)], patterns: &[String]) -> anyhow::Result<Vec<(String, u64)>> {
+    let ex = Exclude::new(patterns)?;
+    Ok(files
+        .iter()
+        .filter(|(p, _)| !ex.is_excluded(p))
+        .cloned()
+        .collect())
+}
+
 /// Add `pattern` as a new line of `text` (keeping what is there).
 pub fn add_pattern(text: &mut String, pattern: &str) {
     if !text.is_empty() && !text.ends_with('\n') {
@@ -248,5 +259,16 @@ mod tests {
         assert_eq!(excluded(&files, &[]).unwrap(), (0, 0));
         assert!(excluded(&files, &["a/../b".into()]).is_err());
         assert!(excluded(&files, &["a**/b".into()]).is_err());
+    }
+
+    #[test]
+    fn kept_is_what_excluded_leaves() {
+        let files = vec![f("a/x.log", 10), f("b/y.bin", 20), f("c/z.bin", 5)];
+        assert_eq!(
+            kept(&files, &["**/*.log".into()]).unwrap(),
+            vec![f("b/y.bin", 20), f("c/z.bin", 5)]
+        );
+        assert_eq!(kept(&files, &[]).unwrap(), files);
+        assert!(kept(&files, &["a/../b".into()]).is_err());
     }
 }

@@ -11,6 +11,7 @@ pub mod download;
 pub mod drafts;
 pub mod errors;
 pub mod estimate;
+pub mod estimating;
 pub mod eta;
 pub mod format;
 pub mod icons;

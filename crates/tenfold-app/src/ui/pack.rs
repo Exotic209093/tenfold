@@ -13,6 +13,8 @@ use super::path_of;
 use super::theme::{palette, semibold, size};
 use super::widgets::{self, Field, Look, Picker, Report, Steps, Tone};
 use crate::errors::Activity;
+use crate::estimate;
+use crate::estimating::{self, Estimator, PrepareKey, Task};
 use crate::format;
 use crate::icons::Icon;
 use crate::job::Op;
@@ -67,6 +69,9 @@ pub struct PackScreen {
     progress: Option<Report>,
     /// The plan of the run last started (taken by the app when it finishes).
     pub started: Option<StartedPlan>,
+    /// "Estimate preparation time", for the inputs it was started for.
+    pub estimate: Estimator<PrepareKey>,
+    estimate_detail: bool,
 }
 
 impl PackScreen {
@@ -87,6 +92,8 @@ impl PackScreen {
             excluded: None,
             progress: None,
             started: None,
+            estimate: Estimator::default(),
+            estimate_detail: false,
         }
     }
 
@@ -194,6 +201,9 @@ impl PackScreen {
                 Ok((s, info))
             });
         }
+        // An estimate is for the inputs it was started for: a change drops it.
+        let key = self.prepare_key();
+        self.estimate.tick(key.as_ref(), Activity::Pack);
         // A new game folder: suggest where the store goes, and the Unreal transform.
         if scanned {
             if let Op::Done((p, info)) = &self.scan {
@@ -350,7 +360,84 @@ impl PackScreen {
             );
         }
         ui.add_space(widgets::GAP);
+        if self.mode == Mode::Pack && matches!(self.scan, Op::Done(_)) {
+            self.estimate_ui(ui);
+            ui.add_space(widgets::SMALL_GAP);
+        }
         self.start_button(ui);
+    }
+
+    /// What a preparation estimate would be for now: the scanned game folder, the files
+    /// the exclusions keep, compression and the texture choice. None when there is
+    /// nothing to estimate (no scan, a bad pattern, everything left out).
+    pub fn prepare_key(&mut self) -> Option<PrepareKey> {
+        if self.mode != Mode::Pack {
+            return None;
+        }
+        let (n, b) = self.excluded_now()?.ok()?;
+        let Op::Done((src, info)) = &self.scan else {
+            return None;
+        };
+        if path_of(&self.src).as_ref() != Some(src) {
+            return None;
+        }
+        let files = info.files.len().saturating_sub(n as usize);
+        (files > 0).then(|| PrepareKey {
+            src: src.clone(),
+            exclude: suggest::patterns(&self.exclude),
+            files,
+            bytes: info.bytes.saturating_sub(b),
+            preset: self.preset,
+            unreal: self.unreal,
+        })
+    }
+
+    fn estimate_ui(&mut self, ui: &mut Ui) {
+        let key = self.prepare_key();
+        let task = Task::Prepare {
+            few_files: key
+                .as_ref()
+                .is_some_and(|k| k.files < estimating::FEW_FILES),
+        };
+        let view = self.estimate.view();
+        let shown = match &view {
+            estimating::View::Done(e) => Some(estimating::shown(e, task)),
+            _ => None,
+        };
+        let click = widgets::estimate_panel(
+            ui,
+            "Estimate preparation time",
+            &["Takes about 10 seconds and can slow this PC."],
+            &view,
+            shown.as_ref(),
+            key.is_some(),
+            &mut self.estimate_detail,
+        );
+        match click {
+            widgets::EstimateClick::Start => {
+                let (Some(key), Op::Done((_, info))) = (key, &self.scan) else {
+                    return;
+                };
+                let Ok(files) = suggest::kept(&info.files, &key.exclude) else {
+                    return;
+                };
+                let (src, preset, unreal) = (key.src.clone(), key.preset, key.unreal);
+                self.estimate_detail = false;
+                self.estimate.start(key, move |s| {
+                    estimate::estimate_prepare(
+                        &src,
+                        &files,
+                        preset,
+                        unreal,
+                        estimate::DEFAULT_BUDGET,
+                        &*s,
+                    )
+                });
+                ui.ctx().request_repaint();
+            }
+            widgets::EstimateClick::Stop => self.estimate.stop(),
+            widgets::EstimateClick::None => {}
+        }
     }
 
     fn switch(&mut self, m: Mode) {
@@ -618,6 +705,8 @@ impl PackScreen {
                             unreal: self.unreal,
                         };
                         self.show_detail = false;
+                        // Measuring now would only slow the real work down.
+                        self.estimate.discard();
                         self.started = Some(StartedPlan::Pack(plan.clone()));
                         self.run.start("pack", move |s| {
                             Ok((Made::Packed(ops::pack(&plan, s)?), store))

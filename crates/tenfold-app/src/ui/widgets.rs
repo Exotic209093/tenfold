@@ -808,6 +808,67 @@ pub fn phase_label(phase: &str) -> &'static str {
     }
 }
 
+/// What was chosen in an estimate panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EstimateClick {
+    None,
+    Start,
+    Stop,
+}
+
+/// A time estimate on demand: the button with what measuring costs (`about`), then
+/// "Measuring on this PC…" with Stop estimate, then the range with its notes or the
+/// failure. `enabled`: the inputs allow an estimate now.
+pub fn estimate_panel(
+    ui: &mut Ui,
+    label: &str,
+    about: &[&str],
+    view: &crate::estimating::View<'_>,
+    shown: Option<&crate::estimating::Shown>,
+    enabled: bool,
+    show_detail: &mut bool,
+) -> EstimateClick {
+    use crate::estimating::View;
+    let mut click = EstimateClick::None;
+    match view {
+        View::Measuring { stopping } => {
+            working(ui, "Measuring on this PC…");
+            if secondary(ui, "Stop estimate", !stopping) {
+                click = EstimateClick::Stop;
+            }
+        }
+        View::Done(_) => {
+            if let Some(s) = shown {
+                inset(ui, |ui| {
+                    inset_note(ui, "Estimate", false);
+                    inset_fact(ui, &s.line);
+                    for n in &s.notes {
+                        inset_note(ui, *n, false);
+                    }
+                });
+            }
+            if text_button(ui, "Estimate again") && enabled {
+                click = EstimateClick::Start;
+            }
+        }
+        View::Ready | View::Failed(_) => {
+            if let View::Failed(e) = view {
+                status(ui, Tone::Warning, "Couldn't estimate the time", |ui| {
+                    body2(ui, "You can still continue.");
+                    technical(ui, &e.detail, show_detail);
+                });
+                ui.add_space(4.0);
+            }
+            if secondary(ui, label, enabled) {
+                click = EstimateClick::Start;
+            }
+            // One wrapping line, so the main action below stays close.
+            helper(ui, about.join(" "));
+        }
+    }
+    click
+}
+
 /// Something under way without a measure yet: a spinner and what it is doing.
 pub fn working(ui: &mut Ui, text: &str) {
     let p = palette(ui);

@@ -208,7 +208,8 @@ fn reopening_after_a_finished_install_opens_home() {
         !a.install.working() && a.install.dest.contains("Example Game")
     });
     h.run_steps(2);
-    h.get_by_label("Install now").click();
+    // Below the estimate, maybe out of view: invoked as UI Automation would.
+    h.get_by_label("Install now").click_accesskit();
     h.run_steps(2);
     // Recorded and saved as it started: the copy and the folder, not finished.
     let saved = Settings::load(&settings_path(t.path()));
@@ -272,7 +273,8 @@ fn reopening_after_a_stopped_install_opens_the_review() {
     nav(&h, "Home");
     h.run_steps(2);
     assert!(has(&h, "Installation unfinished · Example"));
-    h.get_by_label("Continue installing").click();
+    // Below the estimate, maybe out of view: invoked as UI Automation would.
+    h.get_by_label("Continue installing").click_accesskit();
     h.run_steps(2);
     assert_eq!(h.state().screen, Screen::Install);
     settle_install(&mut h);
@@ -1292,6 +1294,28 @@ fn shots(
     }
 }
 
+/// Where the pictures' fixtures go: a temporary folder, removed afterwards. Paths in
+/// it show in the pictures, so `TENFOLD_SHOTS_BASE=<dir>` puts them in a new
+/// `tenfold-shots…` folder inside a chosen (short, neutral) folder instead, also
+/// removed afterwards.
+fn shots_base() -> (tempfile::TempDir, PathBuf) {
+    match std::env::var_os("TENFOLD_SHOTS_BASE") {
+        Some(dir) => {
+            let tmp = tempfile::Builder::new()
+                .prefix("tenfold-shots")
+                .tempdir_in(dir)
+                .unwrap();
+            let base = tmp.path().to_path_buf();
+            (tmp, base)
+        }
+        None => {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = tmp.path().to_path_buf();
+            (tmp, base)
+        }
+    }
+}
+
 #[test]
 #[ignore = "writes PNG files; run with TENFOLD_SHOTS=<dir>"]
 fn expansion_screenshots() {
@@ -1299,10 +1323,7 @@ fn expansion_screenshots() {
         return;
     };
     fs::create_dir_all(&dir).unwrap();
-    // A short, neutral base, so the paths in the pictures say nothing about this PC.
-    let base = PathBuf::from(r"C:\tmp\tenfold-docs");
-    let _ = fs::remove_dir_all(&base);
-    fs::create_dir_all(&base).unwrap();
+    let (_tmp, base) = shots_base();
     let s = shelf(&base);
     let settings_at = |name: &str, settings: &Settings| {
         let root = base.join("settings").join(name);
@@ -1447,7 +1468,8 @@ fn expansion_screenshots() {
         click(h, &row("Forget entry", "Prepared copy", &s.prepared));
     });
     let mut gone = s.settings.clone();
-    let unplugged = PathBuf::from(r"C:\tmp\tenfold-docs\Unplugged\game-3333cccc");
+    // Never created: the copy is missing.
+    let unplugged = base.join("Unplugged").join("game-3333cccc");
     gone.record_download_finished(&unplugged);
     let gone = settings_at("gone", &gone);
     shots(&dir, "library-missing", &|| app_at(&gone), &|h| {

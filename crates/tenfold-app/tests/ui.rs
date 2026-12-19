@@ -231,7 +231,8 @@ fn friend_downloads_and_installs() {
     assert!(has(&h, "Choose another Steam game"));
     assert!(has(&h, "Space needed"));
     assert!(has(&h, "Enough space"));
-    h.get_by_label("Install now").click();
+    // Below the estimate, maybe out of view: invoked as UI Automation would.
+    h.get_by_label("Install now").click_accesskit();
     h.run_steps(2);
     // While installing, the destination cannot be changed under it.
     if h.state().install.running() {
@@ -322,7 +323,8 @@ fn reopening_resumes_the_download_then_installs_into_a_chosen_folder() {
         .set_dest(&t.path().join("Games").join("Example"));
     frames_until(&mut h, 60, "the new space check", |a| !a.install.working());
     h.run_steps(2);
-    h.get_by_label("Install now").click();
+    // Below the estimate, maybe out of view: invoked as UI Automation would.
+    h.get_by_label("Install now").click_accesskit();
     frames_until(&mut h, 120, "the install", |a| !a.install.running());
     h.run_steps(1);
     assert_installed(&shared.src, &t.path().join("Games").join("Example"));
@@ -1903,7 +1905,8 @@ fn main_set(out: &Path, th: egui::Theme) {
     shot(&mut h, out, "install-3-error");
     h.state_mut().install.run = Op::Idle;
     h.run_steps(2);
-    h.get_by_label("Install now").click();
+    // Below the estimate, maybe out of view: invoked as UI Automation would.
+    h.get_by_label("Install now").click_accesskit();
     frames_until(&mut h, 120, "install", |a| !a.install.running());
     shot(&mut h, out, "install-4-done");
     assert_installed(&shared.src, &dest);
