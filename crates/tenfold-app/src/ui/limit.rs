@@ -185,14 +185,7 @@ impl LimitEditor {
                 ui.add(egui::Label::new(RichText::new(e).color(p.danger)).wrap());
             }
             None => {
-                let preview = limit_preview(&self.draft);
-                widgets::helper(
-                    ui,
-                    match preview {
-                        Some(m) => format!("{m} · 1,024 KiB/s = 1 MiB/s"),
-                        None => "1,024 KiB/s = 1 MiB/s".to_string(),
-                    },
-                );
+                widgets::helper(ui, limit_preview(&self.draft));
             }
         }
         if self.working.is_none() {

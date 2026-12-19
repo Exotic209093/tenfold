@@ -73,10 +73,13 @@ fn mib(kib: u32) -> String {
     }
 }
 
-/// The converted value of a draft, for the line under the field (`= 2 MiB/s`); `None`
-/// when the draft is not a valid limit.
-pub fn limit_preview(text: &str) -> Option<String> {
-    parse_limit_kib(text).ok().map(|k| format!("= {}", mib(k)))
+/// The line under the limit field: the draft converted (`2,048 KiB/s = 2 MiB/s`), or
+/// the conversion itself while the draft is not a valid limit of a MiB/s or more.
+pub fn limit_preview(text: &str) -> String {
+    match parse_limit_kib(text) {
+        Ok(k) if k >= 1024 => format!("{} KiB/s = {}", format::count(u64::from(k)), mib(k)),
+        _ => "1,024 KiB/s = 1 MiB/s".to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -120,7 +123,8 @@ mod tests {
         assert_eq!(limit_text(Some(2048)), "2,048 KiB/s (2 MiB/s)");
         assert_eq!(limit_text(Some(1536)), "1,536 KiB/s (1.5 MiB/s)");
         assert_eq!(limit_text(Some(512)), "512 KiB/s");
-        assert_eq!(limit_preview("2048").as_deref(), Some("= 2 MiB/s"));
-        assert_eq!(limit_preview("0"), None);
+        assert_eq!(limit_preview("2048"), "2,048 KiB/s = 2 MiB/s");
+        assert_eq!(limit_preview("0"), "1,024 KiB/s = 1 MiB/s");
+        assert_eq!(limit_preview("16"), "1,024 KiB/s = 1 MiB/s");
     }
 }

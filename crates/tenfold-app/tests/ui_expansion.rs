@@ -717,7 +717,7 @@ fn a_limit_set_in_settings_reaches_every_view() {
         assert_eq!(h.state().settings.prefs.download_limit_kib, None);
     }
     fill(&mut h, "Download limit in KiB/s", "2048");
-    assert!(has_text(&h, "= 2 MiB/s"));
+    assert!(has(&h, "2,048 KiB/s = 2 MiB/s"));
     click(&mut h, "Apply download limit");
     assert_eq!(h.state().settings.prefs.download_limit_kib, Some(2048));
     assert_eq!(
@@ -943,7 +943,11 @@ fn shelf(base: &Path) -> Shelf {
     settings.record_install_finished(
         &downloaded,
         &installed,
-        &tenfold_store::RestoreReport::default(),
+        &tenfold_store::RestoreReport {
+            files: 6,
+            bytes: 5_116_928,
+            ..Default::default()
+        },
     );
     settings.packed_store = Some(prepared.clone());
     Shelf {
@@ -1246,4 +1250,265 @@ fn show_row(h: &mut Harness<'static, App>, kind: &str, path: &Path) {
     if has(h, &row("Show details", kind, path)) {
         click(h, &row("Show details", kind, path));
     }
+}
+
+// ------------------------------------------------------------------------ Screenshots
+
+/// The sizes rendered: the smallest window, the narrow breakpoint and wide.
+const SHOT_SIZES: [(&str, [f32; 2]); 3] = [
+    ("560x400", [560.0, 400.0]),
+    ("800", [800.0, 720.0]),
+    ("wide", [1280.0, 860.0]),
+];
+
+fn shot(h: &mut Harness<'static, App>, dir: &Path, name: &str) {
+    h.remove_cursor();
+    h.run_steps(12);
+    let img = h.render().expect("render");
+    let path = dir.join(format!("{name}.png"));
+    img.save(&path).unwrap();
+    eprintln!("wrote {}", path.display());
+}
+
+/// Render `name` at every size in both modes: `set_up` builds the app for a harness
+/// and brings it to the state shown.
+fn shots(
+    dir: &Path,
+    name: &str,
+    make: &dyn Fn() -> App,
+    set_up: &dyn Fn(&mut Harness<'static, App>),
+) {
+    for (theme, mode) in [(egui::Theme::Light, "light"), (egui::Theme::Dark, "dark")] {
+        for (size_name, size) in SHOT_SIZES {
+            let mut h = harness_with(make(), size, theme);
+            h.run_steps(2);
+            set_up(&mut h);
+            let sub = dir.join(mode);
+            fs::create_dir_all(&sub).unwrap();
+            shot(&mut h, &sub, &format!("{name}-{size_name}"));
+        }
+    }
+}
+
+#[test]
+#[ignore = "writes PNG files; run with TENFOLD_SHOTS=<dir>"]
+fn expansion_screenshots() {
+    let Some(dir) = std::env::var_os("TENFOLD_SHOTS").map(PathBuf::from) else {
+        return;
+    };
+    fs::create_dir_all(&dir).unwrap();
+    // A short, neutral base, so the paths in the pictures say nothing about this PC.
+    let base = PathBuf::from(r"C:\tmp\tenfold-docs");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let s = shelf(&base);
+    let settings_at = |name: &str, settings: &Settings| {
+        let root = base.join("settings").join(name);
+        let path = root.join("app.json");
+        fs::create_dir_all(&root).unwrap();
+        settings.save(&path).unwrap();
+        path
+    };
+    let app_at = |path: &Path| {
+        let mut e = env_at(&base, path.to_path_buf());
+        e.download_base = base.join("Downloads");
+        // Folder buttons as in the real window (nothing here clicks them).
+        e.dialogs = true;
+        App::new(e)
+    };
+
+    // Settings: defaults, Advanced open with an invalid draft, limits on.
+    let plain = settings_at("plain", &Settings::default());
+    let go_settings = |h: &mut Harness<'static, App>| {
+        h.state_mut().go(Screen::Settings);
+        h.run_steps(2);
+    };
+    shots(&dir, "settings", &|| app_at(&plain), &go_settings);
+    shots(&dir, "settings-advanced", &|| app_at(&plain), &|h| {
+        go_settings(h);
+        click(h, "Advanced settings");
+        fill(h, "Download connections", "40");
+        click(h, "Apply connections");
+        h.get_by_label("Download connections").scroll_to_me();
+        h.run_steps(4);
+    });
+    let mut limited = Settings::default();
+    limited.prefs.set_download_limit_kib(Some(2048)).unwrap();
+    let limited = settings_at("limited", &limited);
+    shots(&dir, "settings-limits", &|| app_at(&limited), &|h| {
+        go_settings(h);
+        click(h, "Limit upload speed");
+        fill(h, "Upload limit in KiB/s", "8");
+        click(h, "Apply upload limit");
+        h.get_by_label("Download limit in KiB/s").scroll_to_me();
+        h.run_steps(4);
+    });
+
+    // The settings file's panels.
+    let corrupt_dir = base.join("settings").join("corrupt");
+    shots(
+        &dir,
+        "settings-corrupt",
+        &|| {
+            fs::create_dir_all(&corrupt_dir).unwrap();
+            fs::write(corrupt_dir.join("app.json"), b"{ not json").unwrap();
+            app_at(&corrupt_dir.join("app.json"))
+        },
+        &|_| {},
+    );
+    let reset_dir = base.join("settings").join("reset");
+    shots(
+        &dir,
+        "settings-reset",
+        &|| {
+            fs::create_dir_all(&reset_dir).unwrap();
+            fs::write(
+                reset_dir.join("app.json"),
+                r#"{"preferences":{"connections":99},"installs":[{"store":1}]}"#,
+            )
+            .unwrap();
+            app_at(&reset_dir.join("app.json"))
+        },
+        &go_settings,
+    );
+    let unreadable = base.join("settings").join("unreadable").join("app.json");
+    fs::create_dir_all(&unreadable).unwrap();
+    shots(
+        &dir,
+        "settings-unreadable",
+        &|| app_at(&unreadable),
+        &|_| {},
+    );
+    let blocked = base.join("settings").join("blocked");
+    fs::write(&blocked, b"not a folder").unwrap();
+    shots(
+        &dir,
+        "settings-save-failed",
+        &|| app_at(&blocked.join("app.json")),
+        &|h| {
+            h.state_mut().pack.preset = Preset::Fast;
+            h.run_steps(2);
+            go_settings(h);
+        },
+    );
+
+    // Opening: Home's line and the unfinished install's review.
+    let shelf_settings = settings_at("shelf", &s.settings);
+    shots(&dir, "home-installed", &|| app_at(&shelf_settings), &|_| {});
+    let ready = settings_at(
+        "ready",
+        &Settings {
+            downloaded_store: Some(s.downloaded.clone()),
+            ..Settings::default()
+        },
+    );
+    shots(&dir, "home-ready", &|| app_at(&ready), &|h| {
+        h.state_mut().go(Screen::Home);
+        h.run_steps(2);
+    });
+    let mut unfinished = Settings {
+        downloaded_store: Some(s.downloaded.clone()),
+        ..Settings::default()
+    };
+    unfinished.record_install_started(&s.downloaded, &s.installed);
+    let unfinished = settings_at("unfinished", &unfinished);
+    shots(&dir, "install-unfinished", &|| app_at(&unfinished), &|h| {
+        settle_install(h);
+    });
+    shots(&dir, "home-unfinished", &|| app_at(&unfinished), &|h| {
+        settle_install(h);
+        h.state_mut().go(Screen::Home);
+        h.run_steps(2);
+    });
+
+    // Library: empty, the shelf, an entry open with More options, the confirmation,
+    // and the health states.
+    shots(&dir, "library-empty", &|| app_at(&plain), &|h| {
+        go_library(h)
+    });
+    shots(&dir, "library", &|| app_at(&shelf_settings), &|h| {
+        go_library(h);
+        show_row(h, "Downloaded copy", &s.downloaded);
+    });
+    shots(&dir, "library-more", &|| app_at(&shelf_settings), &|h| {
+        go_library(h);
+        show_row(h, "Prepared copy", &s.prepared);
+        click(h, &row("More options", "Prepared copy", &s.prepared));
+        h.get_by_label(&row("Forget entry", "Prepared copy", &s.prepared))
+            .scroll_to_me();
+        h.run_steps(4);
+    });
+    shots(&dir, "library-forget", &|| app_at(&shelf_settings), &|h| {
+        go_library(h);
+        show_row(h, "Prepared copy", &s.prepared);
+        click(h, &row("More options", "Prepared copy", &s.prepared));
+        click(h, &row("Forget entry", "Prepared copy", &s.prepared));
+    });
+    let mut gone = s.settings.clone();
+    let unplugged = PathBuf::from(r"C:\tmp\tenfold-docs\Unplugged\game-3333cccc");
+    gone.record_download_finished(&unplugged);
+    let gone = settings_at("gone", &gone);
+    shots(&dir, "library-missing", &|| app_at(&gone), &|h| {
+        go_library(h);
+        show_row(h, "Downloaded copy", &unplugged);
+        h.get_by_label(&row("Hide details", "Downloaded copy", &unplugged))
+            .scroll_to_me();
+        h.run_steps(4);
+    });
+
+    // Live limits: a download running slowly with the disclosure open, and sharing.
+    let (_, store) = packed(&base, "Shared Copy");
+    let sharing = ops::Sharing::start(&store, None).unwrap();
+    let mut slow = Settings::default();
+    slow.prefs.set_download_limit_kib(Some(16)).unwrap();
+    let slow_path = settings_at("slow", &slow);
+    let url = sharing.local_url.clone();
+    shots(
+        &dir,
+        "download-limit",
+        &|| {
+            slow.save(&slow_path).unwrap();
+            app_at(&slow_path)
+        },
+        &|h| {
+            h.state_mut().go(Screen::Download);
+            static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            h.state_mut().download.flow.dir = base.join(format!("dl{n}")).display().to_string();
+            h.state_mut().download.flow.link = url.clone();
+            h.run_steps(1);
+            h.state_mut().download.flow.check().unwrap();
+            frames_until(h, 60, "the link check", |a| {
+                matches!(
+                    a.download.flow.stage,
+                    tenfold_app::download::Stage::Ready(_)
+                )
+            });
+            h.state_mut().download.flow.start().unwrap();
+            frames_until(h, 60, "some bytes", |a| {
+                a.download.progress().is_some_and(|p| p.bytes_done > 0)
+            });
+            click(h, "Download speed limit");
+            h.get_by_label("Apply download limit").scroll_to_me();
+            h.run_steps(4);
+        },
+    );
+    shots(&dir, "share-limit", &|| app_at(&plain), &|h| {
+        h.state_mut().go(Screen::Share);
+        h.state_mut().share.store = store.display().to_string();
+        h.run_steps(2);
+        click(h, "Start sharing on this PC only");
+        frames_until(h, 30, "sharing", |a| a.share.active());
+        click(h, "Upload speed limit");
+        h.get_by_label("Limit upload speed").scroll_to_me();
+        h.run_steps(4);
+    });
+}
+
+/// Show the Library (from code: the narrow window has a menu, not links) and wait
+/// for its list.
+fn go_library(h: &mut Harness<'static, App>) {
+    h.state_mut().go(Screen::Library);
+    frames_until(h, 30, "the library list", |a| !a.library.refreshing());
+    h.run_steps(2);
 }
