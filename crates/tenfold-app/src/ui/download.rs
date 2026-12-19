@@ -127,6 +127,20 @@ impl DownloadScreen {
         self.progress.as_ref().map(|(p, _, _)| p)
     }
 
+    /// The taskbar's state for the download. While a retry waits, the bar stays at the
+    /// last progress the panel shows (the copy's figures predate the attempt).
+    pub fn taskbar(&self) -> crate::taskbar::TaskbarState {
+        if let Stage::Waiting {
+            prepared: Some(p), ..
+        } = &self.flow.stage
+        {
+            if let Some(l) = self.last.as_ref().filter(|l| l.of(p) && l.total > 0) {
+                return crate::taskbar::TaskbarState::Paused(l.done.min(l.total), l.total);
+            }
+        }
+        crate::taskbar::for_download(&self.flow.stage, self.progress())
+    }
+
     /// Downloading, checking, or waiting to retry.
     pub fn active(&self) -> bool {
         self.flow.busy() || matches!(self.flow.stage, Stage::Waiting { .. })
