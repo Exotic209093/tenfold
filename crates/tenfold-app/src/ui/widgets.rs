@@ -277,6 +277,32 @@ pub fn text_button(ui: &mut Ui, label: &str) -> bool {
     action(ui, Look::Text, label, None, None, true).clicked()
 }
 
+/// A shortcut on Home: words only, 15-point semibold in the action colour, at least 36
+/// points high, underlined on hover, with the focus ring.
+pub fn shortcut(ui: &mut Ui, label: &str) -> bool {
+    let p = palette(ui);
+    let b = Button::new(
+        RichText::new(label)
+            .font(semibold(size::NAV))
+            .color(p.primary),
+    )
+    .frame(false)
+    .min_size(vec2(0.0, 36.0));
+    let r = ui.add(b);
+    if r.hovered() {
+        let y = r.rect.bottom() - 8.0;
+        ui.painter().line_segment(
+            [
+                Pos2::new(r.rect.left() + 4.0, y),
+                Pos2::new(r.rect.right() - 4.0, y),
+            ],
+            Stroke::new(1.0, p.primary),
+        );
+    }
+    focus_ring(ui, &r, 8.0);
+    r.clicked()
+}
+
 /// A row of actions that wraps onto more lines when narrow.
 pub fn actions<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     ui.horizontal_wrapped(|ui| {
@@ -407,6 +433,25 @@ pub fn result_heading(ui: &mut Ui, icon_kind: Icon, color: Color32, title: &str)
 pub fn helper(ui: &mut Ui, text: impl Into<String>) -> Response {
     let p = palette(ui);
     ui.label(RichText::new(text.into()).size(size::HELPER).color(p.text2))
+}
+
+/// The explanation under a radio button or checkbox: 14-point secondary text, 26
+/// points in (in line with the control's words), 4 below the control, wrapping in the
+/// width that is left.
+pub fn indented_note(ui: &mut Ui, text: &str) -> Response {
+    let p = palette(ui);
+    ui.add_space(4.0 - ui.spacing().item_spacing.y);
+    let w = (ui.available_width() - 26.0).max(40.0);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(26.0);
+        ui.allocate_ui_with_layout(vec2(w, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(w);
+            ui.add(egui::Label::new(RichText::new(text).size(size::HELPER).color(p.text2)).wrap())
+        })
+        .inner
+    })
+    .inner
 }
 
 /// Body text in the secondary colour.
@@ -829,11 +874,13 @@ pub fn progress(ui: &mut Ui, title: Option<&str>, p: Option<&Report>, waiting: &
     );
     ui.horizontal(|ui| {
         if p.bytes_total > 0 {
+            // The download's check reads files already saved: what it counts is checked,
+            // not downloaded.
+            let checked = if p.phase == "check" { " checked" } else { "" };
             ui.label(
                 RichText::new(format!(
-                    "{} of {}",
-                    format::bytes(p.bytes_done),
-                    format::bytes(p.bytes_total)
+                    "{}{checked}",
+                    format::bytes_of(p.bytes_done, p.bytes_total)
                 ))
                 .color(pal.text),
             );
@@ -1190,13 +1237,35 @@ pub fn folder_summary(ui: &mut Ui, label: &str, path: &str, enabled: bool) -> bo
 /// Not `WidgetInfo::selected`: egui turns that into a toggled state, and AccessKit
 /// offers no Invoke action for anything toggled, so Windows UI Automation (and with
 /// it screen readers) could not follow the link.
-pub fn nav_access(r: &Response, label: &str, current: bool) {
+pub fn nav_access(r: &Response, label: &str, current: bool, status: Option<&str>) {
     r.widget_info(|| WidgetInfo::labeled(Role::Link, true, label));
-    if current {
-        r.ctx.accesskit_node_builder(r.id, |node| {
+    r.ctx.accesskit_node_builder(r.id, |node| {
+        if current {
             node.set_aria_current(egui::accesskit::AriaCurrent::Page);
-        });
+        }
+        // The full status, whatever fits on screen.
+        if let Some(s) = status {
+            node.set_description(s.to_string());
+        }
+    });
+    // Tab into a row the sidebar or the menu has scrolled away: bring it into view.
+    if r.gained_focus() {
+        r.scroll_to_me(None);
     }
+}
+
+/// The longest form of a navigation status that fits `width`: the whole status, then
+/// without " left" ("37% · 4 h 16 min"), then its first part ("37%").
+pub fn compact_status(status: &str, fits: impl Fn(&str) -> bool) -> String {
+    let shorter = status.strip_suffix(" left");
+    let first = status.split(" · ").next();
+    [Some(status), shorter, first]
+        .into_iter()
+        .flatten()
+        .find(|s| fits(s))
+        .or(first)
+        .unwrap_or(status)
+        .to_string()
 }
 
 /// An entry of the narrow window's menu, marked like the sidebar: the current screen
@@ -1204,6 +1273,7 @@ pub fn nav_access(r: &Response, label: &str, current: bool) {
 /// focus gets the violet outline. A status wraps under the name.
 pub fn menu_item(ui: &mut Ui, label: &str, selected: bool, status: Option<&str>) -> Response {
     let p = palette(ui);
+    let status_text = status;
     let w = ui.available_width();
     let font = if selected {
         semibold(size::NAV)
@@ -1223,7 +1293,7 @@ pub fn menu_item(ui: &mut Ui, label: &str, selected: bool, status: Option<&str>)
     let text_h = name.size().y + status.as_ref().map_or(0.0, |g| 2.0 + g.size().y);
     let h = (text_h + 12.0).max(32.0);
     let (rect, r) = ui.allocate_exact_size(vec2(w, h), Sense::click());
-    nav_access(&r, label, selected);
+    nav_access(&r, label, selected, status_text);
     let painter = ui.painter();
     if selected {
         painter.rect_filled(rect, CornerRadius::same(8), p.inset);
@@ -1268,7 +1338,7 @@ pub fn nav_item(
     let p = palette(ui);
     let h = if status.is_some() { 56.0 } else { 44.0 };
     let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
-    nav_access(&r, label, selected);
+    nav_access(&r, label, selected, status);
     let painter = ui.painter();
     if selected || r.hovered() {
         painter.rect_filled(rect, CornerRadius::same(8), p.inset);
@@ -1301,13 +1371,20 @@ pub fn nav_item(
         color,
     );
     if let Some(s) = status {
-        // One line, cut short with an ellipsis rather than running into the next entry.
-        let mut job = egui::text::LayoutJob::simple_singleline(
-            s.to_string(),
-            FontId::proportional(size::HELPER),
-            p.primary,
-        );
-        job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - 52.0);
+        // One line: the longest form that fits (see `compact_status`), and only then
+        // cut short with an ellipsis rather than running into the next entry.
+        let room = rect.width() - 52.0;
+        let font = FontId::proportional(size::HELPER);
+        let fits = |t: &str| {
+            painter
+                .layout_no_wrap(t.to_string(), font.clone(), p.primary)
+                .size()
+                .x
+                <= room
+        };
+        let shown = compact_status(s, fits);
+        let mut job = egui::text::LayoutJob::simple_singleline(shown, font.clone(), p.primary);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(room);
         let galley = painter.layout_job(job);
         painter.galley(
             Pos2::new(rect.left() + 44.0, rect.top() + 32.0),

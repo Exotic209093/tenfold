@@ -26,7 +26,7 @@ pub struct ShareScreen {
     /// Make a public link (only offered with cloudflared installed).
     pub tunnel: bool,
     start: Op<Sharing>,
-    update: Op<tenfold_share::Manifest>,
+    pub update: Op<tenfold_share::Manifest>,
     /// The server stopped by itself.
     server_error: Option<Explained>,
     show_detail: bool,

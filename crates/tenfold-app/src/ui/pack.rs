@@ -541,7 +541,10 @@ impl PackScreen {
         let preset = self.preset;
         let (_, open) = widgets::disclosure_state(ui, "pack-compression", &title, |ui| {
             let pal = palette(ui);
-            for p in Preset::ALL {
+            for (i, p) in Preset::ALL.into_iter().enumerate() {
+                if i > 0 {
+                    ui.add_space(8.0 - ui.spacing().item_spacing.y);
+                }
                 ui.radio_value(
                     &mut self.preset,
                     p,
@@ -549,26 +552,20 @@ impl PackScreen {
                         .font(semibold(size::BODY))
                         .color(pal.text),
                 );
-                ui.horizontal(|ui| {
-                    ui.add_space(26.0);
-                    widgets::helper(ui, p.cost());
-                });
+                widgets::indented_note(ui, p.cost());
             }
             if unreal_found {
-                ui.add_space(8.0);
+                ui.add_space(8.0 - ui.spacing().item_spacing.y);
                 match mode {
                     Mode::Pack => {
                         ui.add(Checkbox::new(
                             &mut self.unreal,
                             "Optimise Unreal Engine textures",
                         ));
-                        ui.horizontal(|ui| {
-                            ui.add_space(26.0);
-                            widgets::helper(
-                                ui,
-                                "This game uses Unreal Engine. The optimisation makes the copy smaller.",
-                            );
-                        });
+                        widgets::indented_note(
+                            ui,
+                            "This game uses Unreal Engine. The optimisation makes the copy smaller.",
+                        );
                     }
                     Mode::Clean => {
                         widgets::helper(
