@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
 
+use crate::limit::RateLimit;
 use crate::manifest::{read_manifest, to_hex, Manifest, MANIFEST_NAME};
 
 /// Longest request line accepted (414 past it).
@@ -63,6 +64,9 @@ pub struct ServeOptions {
     pub idle_timeout: Duration,
     /// Time allowed for one write to the client to make progress.
     pub write_timeout: Duration,
+    /// Upload speed limit shared by all connections (unlimited by default). Keep a
+    /// clone, or use [`Server::upload_limit`], to change it while serving.
+    pub upload_limit: RateLimit,
 }
 
 impl Default for ServeOptions {
@@ -76,6 +80,7 @@ impl Default for ServeOptions {
             header_timeout: Duration::from_secs(10),
             idle_timeout: Duration::from_secs(30),
             write_timeout: Duration::from_secs(60),
+            upload_limit: RateLimit::unlimited(),
         }
     }
 }
@@ -265,6 +270,12 @@ impl Server {
         })
     }
 
+    /// The upload limit every connection shares: [`RateLimit::set`] on it changes the
+    /// speed of the transfers under way within a fraction of a second.
+    pub fn upload_limit(&self) -> &RateLimit {
+        &self.opts.upload_limit
+    }
+
     pub fn stats(&self) -> ServeStats {
         ServeStats {
             bytes_sent: self.bytes_sent.load(Ordering::Relaxed),
@@ -448,12 +459,13 @@ impl Server {
                 let mut sent = 0u64;
                 let mut out = vec![0u8; SEND_BUF];
                 let mut result = Ok(());
+                let limit = &self.opts.upload_limit;
                 while start + sent < end {
                     if cx.stop.load(Ordering::Relaxed) {
                         result = Err(std::io::Error::other("server stopping"));
                         break;
                     }
-                    let want = (end - start - sent).min(SEND_BUF as u64) as usize;
+                    let want = (end - start - sent).min(limit.chunk(SEND_BUF) as u64) as usize;
                     if let Err(e) = file.read_exact(&mut out[..want]) {
                         result = Err(e);
                         break;
@@ -464,6 +476,10 @@ impl Server {
                     }
                     sent += want as u64;
                     self.bytes_sent.fetch_add(want as u64, Ordering::Relaxed);
+                    if !limit.consume(want as u64, &|| cx.stop.load(Ordering::Relaxed)) {
+                        result = Err(std::io::Error::other("server stopping"));
+                        break;
+                    }
                 }
                 cx.events.transfer(&Transfer {
                     path: rel.to_string(),
@@ -502,10 +518,25 @@ impl Server {
             return Ok(());
         }
         let t0 = Instant::now();
-        let body = &data[start as usize..end as usize];
-        let r = conn.write_all(body);
-        let sent = if r.is_ok() { body.len() as u64 } else { 0 };
-        self.bytes_sent.fetch_add(sent, Ordering::Relaxed);
+        let mut body = &data[start as usize..end as usize];
+        let limit = &self.opts.upload_limit;
+        let mut sent = 0u64;
+        let mut r = Ok(());
+        while !body.is_empty() {
+            let (now, rest) = body.split_at(limit.chunk(SEND_BUF).min(body.len()));
+            if let Err(e) = conn.write_all(now) {
+                r = Err(e);
+                break;
+            }
+            sent += now.len() as u64;
+            self.bytes_sent
+                .fetch_add(now.len() as u64, Ordering::Relaxed);
+            body = rest;
+            if !limit.consume(now.len() as u64, &|| cx.stop.load(Ordering::Relaxed)) {
+                r = Err(std::io::Error::other("server stopping"));
+                break;
+            }
+        }
         if !rel.is_empty() {
             events.transfer(&Transfer {
                 path: rel.to_string(),
