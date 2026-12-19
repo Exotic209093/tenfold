@@ -86,7 +86,10 @@ up to hardware limits. All Rust. Public, MIT. Never commit private measurement d
   (download flow: check, pause, auto-retry, resume after restart), `ops.rs` (pack, clean,
   `Sharing` server + tunnel, download, install, delete, verify), `steam.rs` (KeyValues,
   libraries, best match), `tunnel.rs` (cloudflared quick tunnel), `link.rs`, `space.rs`,
-  `errors.rs` (`explain`: plain-language errors), `presets.rs`, `suggest.rs`. Tests:
+  `errors.rs` (`explain`: plain-language errors), `presets.rs`, `suggest.rs`, `icons.rs`
+  (Tabler outline paths flattened to polylines). Window look: `ui/theme.rs` (light/dark
+  palettes, Source Sans 3 from `assets/fonts/`), `ui/widgets.rs` (card, steps, status,
+  progress, nav item); licences in `THIRD-PARTY-NOTICES.md`, shown under About. Tests:
   `tests/e2e.rs` (127.0.0.1 only), `tests/ui.rs` (egui_kittest; ignored `screenshots`,
   `TENFOLD_SHOTS=<dir>`). Env overrides `TENFOLD_APP_SETTINGS|STEAM|DOWNLOADS`. Release exe:
   `tools/dist-app.ps1` (static CRT, baseline x86-64, `dist/`).

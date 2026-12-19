@@ -1,16 +1,19 @@
 //! The app's window, driven headlessly with egui_kittest: the friend's Download and
 //! Install flows by clicking and typing as a person would, against a store shared on
-//! 127.0.0.1 and a synthetic Steam library.
+//! 127.0.0.1 and a synthetic Steam library; Home, navigation, the step indicator,
+//! advanced options, sharing without a public link, the check results, both colour
+//! modes and the narrow layout.
 //!
-//! `screenshots` (ignored by default) renders every screen in its main states to PNG
-//! files: `TENFOLD_SHOTS=<dir> cargo test --release -p tenfold-app --test ui -- --ignored`.
+//! `screenshots` (ignored by default) renders every screen in its states to PNG files,
+//! in dark and light mode, at the normal size, narrow and large:
+//! `TENFOLD_SHOTS=<dir> cargo test --release -p tenfold-app --test ui screenshots -- --ignored`.
 #![cfg(windows)]
 
 mod common;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
 use common::{assert_installed, make_game, make_steam, wait};
@@ -19,10 +22,13 @@ use egui_kittest::Harness;
 use tenfold_app::download::Stage;
 use tenfold_app::errors::{explain, Activity};
 use tenfold_app::job::{Job, Op};
-use tenfold_app::ops::{self, PackPlan, Sharing};
+use tenfold_app::ops::{self, PackPlan, Sharing, Verified};
 use tenfold_app::presets::Preset;
-use tenfold_app::ui::{App, Env, Screen};
+use tenfold_app::settings::{PendingDownload, Settings};
+use tenfold_app::ui::{theme, App, Env, Screen};
 use tenfold_store::{NoProgress, Progress, Reporter};
+
+use eframe::egui;
 
 const SIZE: [f32; 2] = [1000.0, 820.0];
 
@@ -36,10 +42,15 @@ fn env(base: &Path, steam: Option<PathBuf>, cloudflared: Option<PathBuf>) -> Env
     }
 }
 
-fn harness(app: App) -> Harness<'static, App> {
+fn harness_with(app: App, size: [f32; 2], theme: egui::Theme) -> Harness<'static, App> {
     Harness::builder()
-        .with_size(SIZE)
+        .with_size(size)
+        .with_theme(theme)
         .build_ui_state(|ui, app: &mut App| app.show(ui), app)
+}
+
+fn harness(app: App) -> Harness<'static, App> {
+    harness_with(app, SIZE, egui::Theme::Dark)
 }
 
 /// Draw frames until `done` holds for the app.
@@ -50,9 +61,36 @@ fn frames_until(h: &mut Harness<'static, App>, secs: u64, what: &str, done: impl
     });
 }
 
+fn has(h: &Harness<'static, App>, label: &str) -> bool {
+    h.query_by_label(label).is_some()
+}
+
+fn has_text(h: &Harness<'static, App>, part: &str) -> bool {
+    h.query_by_label_contains(part).is_some()
+}
+
+/// Click a control wherever it is on the page (through the accessibility tree, as a
+/// screen reader would), once a disclosure that just opened has finished opening.
+fn click(h: &mut Harness<'static, App>, label: &str) {
+    h.run_steps(12);
+    h.get_by_label(label).click_accesskit();
+    h.run_steps(2);
+}
+
+/// Click a navigation entry.
+fn nav(h: &Harness<'static, App>, label: &str) {
+    h.get_by_role_and_label(egui::Role::Link, label).click();
+}
+
+/// Click a button (where a navigation entry has the same name).
+fn button(h: &Harness<'static, App>, label: &str) {
+    h.get_by_role_and_label(egui::Role::Button, label).click();
+}
+
 /// A packed synthetic game, shared on 127.0.0.1.
 struct Shared {
     src: PathBuf,
+    store: PathBuf,
     sharing: Sharing,
 }
 
@@ -72,7 +110,22 @@ fn shared_game(base: &Path) -> Shared {
     )
     .unwrap();
     let sharing = Sharing::start(&store, None).unwrap();
-    Shared { src, sharing }
+    Shared {
+        src,
+        store,
+        sharing,
+    }
+}
+
+/// Paste `link` on the Download screen and wait for the check.
+fn check_link(h: &mut Harness<'static, App>, link: &str) {
+    h.state_mut().download.flow.link = link.to_string();
+    h.run_steps(1);
+    h.get_by_label("Check link").click();
+    frames_until(h, 60, "the link check", |a| {
+        matches!(a.download.flow.stage, Stage::Ready(_))
+    });
+    h.run_steps(1);
 }
 
 #[test]
@@ -82,19 +135,22 @@ fn friend_downloads_and_installs() {
     let steam = make_steam(t.path());
     let mut h = harness(App::new(env(t.path(), Some(steam.root.clone()), None)));
     h.run_steps(2);
+    // A fresh start offers the choice; the download is one click away.
+    assert_eq!(h.state().screen, Screen::Home);
+    h.get_by_label("Download a game").click();
+    h.run_steps(2);
     assert_eq!(h.state().screen, Screen::Download);
+    assert!(has(&h, "Step 1 of 4: Link"));
+    // The link field has the keyboard.
+    assert!(h.get_by_label("Download link").is_focused());
 
     // A wrong paste first: a plain message, nothing starts.
-    h.get_by_label("Link you were sent").click();
-    h.run_steps(1);
-    h.get_by_label("Link you were sent")
+    h.get_by_label("Download link")
         .type_text("my friend's game");
     h.run_steps(2);
     h.get_by_label("Check link").click();
     h.run_steps(2);
-    assert!(h
-        .query_by_label_contains("does not look like a link")
-        .is_some());
+    assert!(has_text(&h, "doesn't look like a download link"));
     assert!(matches!(h.state().download.flow.stage, Stage::Idle));
 
     // The real link.
@@ -104,7 +160,9 @@ fn friend_downloads_and_installs() {
     frames_until(&mut h, 60, "the link check", |a| {
         matches!(a.download.flow.stage, Stage::Ready(_))
     });
-    assert!(h.query_by_label_contains("Free on that drive").is_some());
+    h.run_steps(1);
+    assert!(has(&h, "Step 2 of 4: Download"));
+    assert!(has_text(&h, "Enough space on"));
     h.get_by_label("Start download").click();
     frames_until(&mut h, 120, "the download", |a| {
         matches!(
@@ -112,49 +170,78 @@ fn friend_downloads_and_installs() {
             Stage::Done { .. } | Stage::Failed { .. }
         )
     });
-    assert!(
-        h.query_by_label("Download complete and checked").is_some(),
-        "download did not complete"
-    );
+    h.run_steps(1);
+    assert!(has(&h, "Download complete"), "download did not complete");
+    assert!(has(&h, "All downloaded files passed the check."));
+    assert!(has(&h, "Step 2 of 4 done: Download. Next: Install"));
     // Saved for next time: nothing pending, the store to install.
-    let saved = tenfold_app::settings::Settings::load(&t.path().join("settings/app.json"));
+    let saved = Settings::load(&t.path().join("settings/app.json"));
     assert_eq!(saved.download, None);
     let store = saved.downloaded_store.clone().unwrap();
 
-    // Install: the Steam game's folder is found and filled in.
-    h.get_by_label("Next: Install").click();
+    // Install: the Steam game's folder is found and filled in. Nothing is written yet.
+    h.get_by_label("Choose install folder").click();
     frames_until(&mut h, 60, "the space check", |a| {
         a.screen == Screen::Install
             && !a.install.working()
             && a.install.dest.contains("Example Game")
     });
+    h.run_steps(1);
+    assert!(!h.state().install.running());
     assert_eq!(PathBuf::from(&h.state().install.dest), steam.game_dir);
-    assert!(h
-        .query_by_label_contains("This looks like Example Game")
-        .is_some());
-    assert!(h.query_by_label_contains("Space needed").is_some());
+    assert!(has(&h, "Step 3 of 4: Install"));
+    assert!(has(&h, "Steam found a matching game"));
+    assert!(has(&h, "Choose another Steam game"));
+    assert!(has(&h, "Space needed"));
+    assert!(has(&h, "Enough space"));
     h.get_by_label("Install now").click();
+    h.run_steps(2);
+    // While installing, the destination cannot be changed under it.
+    if h.state().install.running() {
+        assert!(!has(&h, "Choose another Steam game"));
+        assert!(!has(&h, "Browse for game folder"));
+    }
     frames_until(&mut h, 120, "the install", |a| !a.install.running());
-    assert!(h.query_by_label("The game is installed").is_some());
-    assert!(h
-        .query_by_label_contains("Verify integrity of game files")
-        .is_some());
+    h.run_steps(1);
+    assert!(has(&h, "Game installed"));
+    assert!(has(&h, "Finish in Steam"));
+    assert!(has_text(&h, "Verify integrity of game files"));
+    assert!(has(&h, "Step 4 of 4: Done"));
     assert_installed(&shared.src, &steam.game_dir);
 
-    // Deleting the download is offered, asks first, and only then deletes.
+    // Deleting the download asks first; keeping it (the default) deletes nothing.
     assert!(store.exists());
-    h.get_by_label("Delete the downloaded copy…").click();
+    h.get_by_label("Delete downloaded copy…").click();
     h.run_steps(2);
+    assert!(has(&h, "Delete this download?"));
+    assert!(h.get_by_label("Keep download").is_focused());
     assert!(store.exists());
-    h.get_by_label("Yes, delete it").click();
+    h.get_by_label("Keep download").click();
+    h.run_steps(2);
+    assert!(!has(&h, "Delete this download?"));
+    assert!(store.exists());
+    // Escape keeps it too.
+    h.get_by_label("Delete downloaded copy…").click();
+    h.run_steps(2);
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+    assert!(!has(&h, "Delete this download?"));
+    assert!(store.exists());
+    // Only a confirmed delete deletes.
+    h.get_by_label("Delete downloaded copy…").click();
+    h.run_steps(2);
+    h.get_by_label("Delete download").click();
     frames_until(&mut h, 30, "the delete", |a| !a.install.working());
     h.run_steps(2);
     assert!(!store.exists());
-    assert!(h
-        .query_by_label_contains("Deleted the downloaded copy")
-        .is_some());
-    let saved = tenfold_app::settings::Settings::load(&t.path().join("settings/app.json"));
+    assert!(has_text(&h, "Download deleted"));
+    let saved = Settings::load(&t.path().join("settings/app.json"));
     assert_eq!(saved.downloaded_store, None);
+
+    // Done goes back to Home.
+    h.get_by_label("Done").click();
+    h.run_steps(2);
+    assert_eq!(h.state().screen, Screen::Home);
 }
 
 #[test]
@@ -166,8 +253,8 @@ fn reopening_resumes_the_download_then_installs_into_a_chosen_folder() {
 
     // A download recorded as running when the app was closed.
     let dir = t.path().join("dl");
-    let pending = tenfold_app::settings::Settings {
-        download: Some(tenfold_app::settings::PendingDownload {
+    let pending = Settings {
+        download: Some(PendingDownload {
             url: format!("{}manifest.json", shared.sharing.local_url),
             dir: dir.clone(),
             paused: false,
@@ -176,20 +263,22 @@ fn reopening_resumes_the_download_then_installs_into_a_chosen_folder() {
     };
     pending.save(&settings).unwrap();
     let mut h = harness(App::new(env(t.path(), Some(steam.root.clone()), None)));
+    assert_eq!(h.state().screen, Screen::Download);
     frames_until(&mut h, 120, "the resumed download", |a| {
         matches!(
             a.download.flow.stage,
             Stage::Done { .. } | Stage::Failed { .. }
         )
     });
-    assert!(h.query_by_label("Download complete and checked").is_some());
+    h.run_steps(1);
+    assert!(has(&h, "Download complete"));
 
     // Install into a folder: the check shows the space, and the button needs room.
-    h.get_by_label("Next: Install").click();
+    h.get_by_label("Choose install folder").click();
     frames_until(&mut h, 60, "the space check", |a| {
         !a.install.working() && !a.install.dest.is_empty()
     });
-    assert!(h.query_by_label("Install now").is_some());
+    assert!(has(&h, "Install now"));
     // With no Steam match the folder can be typed.
     h.state_mut()
         .install
@@ -198,23 +287,648 @@ fn reopening_resumes_the_download_then_installs_into_a_chosen_folder() {
     h.run_steps(2);
     h.get_by_label("Install now").click();
     frames_until(&mut h, 120, "the install", |a| !a.install.running());
+    h.run_steps(1);
     assert_installed(&shared.src, &t.path().join("Games").join("Example"));
-    assert!(h.query_by_label_contains("launcher").is_some());
+    assert!(has(&h, "Finish in your game launcher"));
+}
+
+#[test]
+fn reopening_a_paused_download_waits_for_the_user() {
+    let t = tempfile::tempdir().unwrap();
+    let shared = shared_game(t.path());
+    let settings = t.path().join("settings").join("app.json");
+    Settings {
+        download: Some(PendingDownload {
+            url: format!("{}manifest.json", shared.sharing.local_url),
+            dir: t.path().join("dl"),
+            paused: true,
+        }),
+        ..Default::default()
+    }
+    .save(&settings)
+    .unwrap();
+    let mut h = harness(App::new(env(t.path(), None, None)));
+    assert_eq!(h.state().screen, Screen::Download);
+    h.run_steps(1);
+    if matches!(h.state().download.flow.stage, Stage::Checking(_)) {
+        assert!(has(&h, "Checking your saved download…"));
+        assert!(has(&h, "It stays paused until you resume it."));
+    }
+    frames_until(&mut h, 60, "the link check", |a| {
+        !matches!(a.download.flow.stage, Stage::Checking(_))
+    });
+    for _ in 0..20 {
+        h.step();
+        assert!(
+            !matches!(h.state().download.flow.stage, Stage::Running { .. }),
+            "a paused download started by itself"
+        );
+    }
+    assert!(matches!(h.state().download.flow.stage, Stage::Ready(_)));
+    assert!(has(&h, "Download paused"));
+    assert!(has(&h, "Start download"));
+    // Still saved as paused.
+    let saved = Settings::load(&settings);
+    assert!(saved.download.is_some_and(|d| d.paused));
+}
+
+#[test]
+fn a_finished_download_opens_install() {
+    let t = tempfile::tempdir().unwrap();
+    let shared = shared_game(t.path());
+    let steam = make_steam(t.path());
+    Settings {
+        downloaded_store: Some(shared.store.clone()),
+        ..Default::default()
+    }
+    .save(&t.path().join("settings").join("app.json"))
+    .unwrap();
+    let mut h = harness(App::new(env(t.path(), Some(steam.root.clone()), None)));
+    assert_eq!(h.state().screen, Screen::Install);
+    frames_until(&mut h, 60, "the space check", |a| {
+        !a.install.working() && !a.install.dest.is_empty()
+    });
+    h.run_steps(1);
+    assert!(has(&h, "Step 3 of 4: Install"));
+    assert!(has(&h, "Install now"));
+    // Opened from the saved download: its folder is summarised, and can be changed.
+    assert!(has(&h, "Change downloaded copy"));
+    h.get_by_label("Change downloaded copy").click();
+    h.run_steps(2);
+    assert!(has(&h, "Downloaded copy"));
+    assert!(has(&h, "Browse for downloaded copy"));
+}
+
+#[test]
+fn home_offers_the_tasks_and_every_screen_stays_reachable() {
+    let t = tempfile::tempdir().unwrap();
+    let mut h = harness(App::new(env(t.path(), None, None)));
+    h.run_steps(2);
+    assert_eq!(h.state().screen, Screen::Home);
+    assert!(has(&h, "What would you like to do?"));
+    for (label, screen) in [
+        ("Download a game", Screen::Download),
+        ("Prepare a game", Screen::Pack),
+        ("Install a downloaded game", Screen::Install),
+        ("Share a prepared game", Screen::Share),
+        ("Check a downloaded or prepared copy", Screen::Verify),
+    ] {
+        nav(&h, "Home");
+        h.run_steps(2);
+        assert_eq!(h.state().screen, Screen::Home);
+        h.get_by_label(label).click();
+        h.run_steps(2);
+        assert_eq!(h.state().screen, screen, "{label}");
+    }
+    // The navigation reaches every screen directly.
+    for s in [
+        Screen::Download,
+        Screen::Install,
+        Screen::Pack,
+        Screen::Share,
+        Screen::Verify,
+        Screen::Home,
+    ] {
+        nav(&h, s.label());
+        h.run_steps(2);
+        assert_eq!(h.state().screen, s);
+    }
+    // Old names are gone from the navigation.
+    assert!(!has(&h, "Pack"));
+    assert!(!has(&h, "Verify"));
+}
+
+#[test]
+fn keyboard_reaches_the_main_actions() {
+    let t = tempfile::tempdir().unwrap();
+    let mut h = harness(App::new(env(t.path(), None, None)));
+    h.run_steps(2);
+    // Tab through the window until the Home screen's main action has the keyboard.
+    let mut reached = false;
+    for _ in 0..30 {
+        h.key_press(egui::Key::Tab);
+        h.run_steps(1);
+        if h.get_by_label("Download a game").is_focused() {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "Tab never reached Download a game");
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert_eq!(h.state().screen, Screen::Download);
+    // On Download the link field takes the keyboard and Enter checks the link.
+    assert!(h.get_by_label("Download link").is_focused());
+    h.get_by_label("Download link").type_text("not a link");
+    h.run_steps(1);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(2);
+    assert!(has_text(&h, "doesn't look like a download link"));
+}
+
+#[test]
+fn the_friends_steps_follow_the_download() {
+    let t = tempfile::tempdir().unwrap();
+    let shared = shared_game(t.path());
+    let mut h = harness(App::new(env(t.path(), None, None)));
+    h.state_mut().go(Screen::Download);
+    h.run_steps(2);
+    assert!(has(&h, "Step 1 of 4: Link"));
+    check_link(&mut h, &shared.sharing.local_url);
+    assert!(has(&h, "Step 2 of 4: Download"));
+    let prepared = h.state().download.flow.prepared().unwrap().clone();
+    let cases: Vec<(Stage, &str)> = vec![
+        (
+            Stage::Running {
+                job: fake_job("fetch", 1 << 30, 10),
+                prepared: prepared.clone(),
+                attempt: 0,
+            },
+            "Step 2 of 4: Download",
+        ),
+        (Stage::Paused(prepared.clone()), "Step 2 of 4: Download"),
+        (
+            Stage::Waiting {
+                until: Instant::now() + Duration::from_secs(30),
+                attempt: 1,
+                error: explain(
+                    &anyhow!("reset").context(tenfold_share::GaveUp("x".into())),
+                    Activity::Download,
+                ),
+                prepared: Some(prepared.clone()),
+            },
+            "Step 2 of 4: Download",
+        ),
+        (
+            Stage::Failed {
+                error: explain(&anyhow!("status 404"), Activity::CheckLink),
+                prepared: None,
+            },
+            "Step 1 of 4: Link",
+        ),
+    ];
+    for (stage, want) in cases {
+        h.state_mut().download.flow.stage = stage;
+        h.run_steps(2);
+        assert!(has(&h, want), "{want}");
+    }
+}
+
+#[test]
+fn space_verdicts_and_a_blocked_download() {
+    let t = tempfile::tempdir().unwrap();
+    let shared = shared_game(t.path());
+    let mut h = harness(App::new(env(t.path(), None, None)));
+    h.state_mut().go(Screen::Download);
+    check_link(&mut h, &shared.sharing.local_url);
+    let mut p = h.state().download.flow.prepared().unwrap().clone();
+    assert!(has_text(&h, "Enough space on"));
+
+    // Not enough room: said plainly, and the download cannot start.
+    p.free = Some(1024);
+    h.state_mut().download.flow.stage = Stage::Ready(p.clone());
+    h.run_steps(2);
+    assert!(has(&h, "Not enough space to download"));
+    assert!(!has_text(&h, "Enough space on"));
+    assert!(has(&h, "Check space again"));
+    h.get_by_label("Start download").click();
+    h.run_steps(2);
+    assert!(matches!(h.state().download.flow.stage, Stage::Ready(_)));
+
+    // Unknown free space: a caution, not a verdict, and starting stays possible.
+    p.free = None;
+    h.state_mut().download.flow.stage = Stage::Ready(p.clone());
+    h.run_steps(2);
+    assert!(has(&h, "Couldn't check free space"));
+    assert!(!has_text(&h, "Enough space on"));
+    assert!(!has(&h, "Not enough space to download"));
+}
+
+#[test]
+fn an_interrupted_download_counts_down_calmly() {
+    let t = tempfile::tempdir().unwrap();
+    let shared = shared_game(t.path());
+    let mut h = harness(App::new(env(t.path(), None, None)));
+    h.state_mut().go(Screen::Download);
+    check_link(&mut h, &shared.sharing.local_url);
+    let p = h.state().download.flow.prepared().unwrap().clone();
+    let net = anyhow!("connection reset").context(tenfold_share::GaveUp("packs/0.pack".into()));
+    h.state_mut().download.flow.stage = Stage::Waiting {
+        until: Instant::now() + Duration::from_secs(29),
+        attempt: 2,
+        error: explain(&net, Activity::Download),
+        prepared: Some(p),
+    };
+    h.run_steps(2);
+    assert!(has(&h, "Connection interrupted"));
+    assert!(has_text(&h, "Trying again in"));
+    assert!(has(&h, "Try now"));
+    assert!(has(&h, "Pause download"));
+    // The attempt number is in the details, not the headline.
+    assert!(!has_text(&h, "Attempt 2"));
+    h.get_by_label("Technical details").click();
+    h.run_steps(2);
+    assert!(has_text(&h, "Attempt 2"));
+    assert!(h
+        .state()
+        .status(Screen::Download)
+        .is_some_and(|s| s.starts_with("Retrying in")));
+    h.get_by_label("Pause download").click();
+    h.run_steps(2);
+    assert!(matches!(h.state().download.flow.stage, Stage::Paused(_)));
+    assert!(has(&h, "Download paused"));
+    assert_eq!(
+        h.state().status(Screen::Download).as_deref(),
+        Some("Paused")
+    );
+}
+
+#[test]
+fn a_pause_counts_what_arrived_since_the_start() {
+    let t = tempfile::tempdir().unwrap();
+    let shared = shared_game(t.path());
+    let mut h = harness(App::new(env(t.path(), None, None)));
+    h.state_mut().go(Screen::Download);
+    check_link(&mut h, &shared.sharing.local_url);
+    // Figures from before anything was downloaded.
+    let before = h.state().download.flow.prepared().unwrap().clone();
+    assert_eq!(before.need.present, 0);
+    h.get_by_label("Start download").click();
+    frames_until(&mut h, 120, "the download", |a| {
+        matches!(a.download.flow.stage, Stage::Done { .. })
+    });
+    // A pause shown with those old figures is read again: everything is here now.
+    h.state_mut().download.flow.stage = Stage::Paused(before.clone());
+    h.run_steps(2);
+    let now = h.state().download.flow.prepared().unwrap().clone();
+    assert_eq!(now.need.present, now.need.total);
+    assert!(has_text(
+        &h,
+        &format!(
+            "{} of {} downloaded",
+            tenfold_app::format::bytes(now.need.total),
+            tenfold_app::format::bytes(now.need.total)
+        )
+    ));
+}
+
+#[test]
+fn navigation_says_what_each_job_is_doing() {
+    let t = tempfile::tempdir().unwrap();
+    let shared = shared_game(t.path());
+    let mut h = harness(App::new(env(t.path(), None, None)));
+    h.state_mut().go(Screen::Download);
+    check_link(&mut h, &shared.sharing.local_url);
+    let p = h.state().download.flow.prepared().unwrap().clone();
+    h.state_mut().download.flow.stage = Stage::Running {
+        job: fake_job("fetch", 1 << 30, 40),
+        prepared: p,
+        attempt: 0,
+    };
+    h.state_mut().install.run = Op::Running(fake_job("restore", 1 << 30, 40));
+    h.state_mut().verify.run = Op::Running(fake_job("verify", 1 << 30, 40));
+    frames_until(&mut h, 10, "progress", |a| {
+        [Screen::Download, Screen::Install, Screen::Verify]
+            .iter()
+            .all(|&s| a.status(s).is_some_and(|s| s.contains('%')))
+    });
+    let s = |h: &Harness<'static, App>, screen| h.state().status(screen).unwrap_or_default();
+    assert!(s(&h, Screen::Install).starts_with("Installing · "));
+    assert!(s(&h, Screen::Verify).starts_with("Checking · "));
+    assert_eq!(h.state().status(Screen::Pack), None);
+    assert_eq!(h.state().status(Screen::Share), None);
+    // Home lists the work under way, with a way back to it that restarts nothing.
+    nav(&h, "Home");
+    h.run_steps(2);
+    assert!(has(&h, "View download"));
+    assert!(has(&h, "View installation"));
+    assert!(has(&h, "View check"));
+    h.get_by_label("View download").click();
+    h.run_steps(2);
+    assert_eq!(h.state().screen, Screen::Download);
+    assert!(matches!(
+        h.state().download.flow.stage,
+        Stage::Running { .. }
+    ));
+    // Closing names every consequence; keeping it open is the default.
+    assert!(h.state_mut().ask_to_close());
+    h.run_steps(2);
+    assert!(has(&h, "Close tenfold?"));
+    assert!(has(
+        &h,
+        "Your download will pause and continue when you reopen tenfold."
+    ));
+    assert!(has(
+        &h,
+        "Installation will stop. Continue later to reuse matching files."
+    ));
+    assert!(has(&h, "The check will stop. You'll need to run it again."));
+    h.get_by_label("Keep tenfold open").click();
+    h.run_steps(2);
+    assert!(!h.state().confirming_close());
+    h.state_mut().download.flow.pause();
+    h.state_mut().install.cancel();
+    h.state_mut().verify.cancel();
+}
+
+#[test]
+fn prepare_keeps_privacy_in_view_and_advanced_options_folded() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("game");
+    make_game(&src);
+    // An Unreal package, so the texture option is offered.
+    std::fs::write(
+        src.join("ExampleGame/Content/Map.umap"),
+        b"not really unreal",
+    )
+    .unwrap();
+    let mut h = harness(App::new(env(t.path(), None, None)));
+    h.state_mut().go(Screen::Pack);
+    h.state_mut().pack.src = src.display().to_string();
+    frames_until(&mut h, 60, "the scan", |a| !a.pack.working());
+    h.run_steps(2);
+    assert!(has(&h, "Step 1 of 2: Prepare a copy"));
+    // The suggestion is visible without opening anything.
+    assert!(has(&h, "Protect your personal files"));
+    assert!(has(&h, "Leave out ExampleGame/Saved"));
+    // Pattern editing and compression are folded, and named.
+    assert!(!has(&h, "Files and folders to exclude"));
+    assert!(!has(&h, "Fast"));
+    assert!(has(&h, "Compression · Balanced (recommended)"));
+    h.get_by_label("Leave out ExampleGame/Saved").click();
+    h.run_steps(2);
+    assert!(h.state().pack.exclude.contains("ExampleGame/Saved"));
+    assert!(has(&h, "Undo leaving out ExampleGame/Saved"));
+    assert!(has_text(&h, "Excluding 2 files"));
+    h.get_by_label("Undo leaving out ExampleGame/Saved").click();
+    h.run_steps(2);
+    assert!(!h.state().pack.exclude.contains("ExampleGame/Saved"));
+    // Both still reachable.
+    h.get_by_label("Edit exclusions").click();
+    h.run_steps(2);
+    assert!(has(&h, "Files and folders to exclude"));
+    h.get_by_label("Compression · Balanced (recommended)")
+        .click();
+    h.run_steps(2);
+    assert!(has(&h, "Fast"));
+    assert!(has(&h, "Smallest"));
+    // The Unreal option stays after it is turned off.
+    assert!(h.state().pack.unreal);
+    click(&mut h, "Optimise Unreal Engine textures");
+    h.run_steps(2);
+    assert!(!h.state().pack.unreal);
+    assert!(has(&h, "Optimise Unreal Engine textures"));
+    // A bad pattern opens the editor and blocks starting.
+    h.state_mut().pack.exclude = "a/../b\n".into();
+    h.run_steps(3);
+    assert!(has(&h, "This exclusion isn't valid"));
+    assert!(has(&h, "Files and folders to exclude"));
+    // The existing-copy mode is reachable, and back.
+    click(&mut h, "Prepare from an existing copy");
+    click(&mut h, "Use an existing copy");
+    h.run_steps(2);
+    assert!(has(&h, "Existing game copy"));
+    assert!(has(&h, "Create new copy"));
+    click(&mut h, "Use a game folder instead");
+    h.run_steps(2);
+    assert!(has(&h, "Game folder"));
+}
+
+#[test]
+fn sharing_without_cloudflared_is_plainly_local() {
+    let t = tempfile::tempdir().unwrap();
+    let shared = shared_game(t.path());
+    let mut h = harness(App::new(env(t.path(), None, None)));
+    h.state_mut().go(Screen::Share);
+    h.state_mut().share.store = shared.store.display().to_string();
+    h.run_steps(2);
+    assert!(has(&h, "Step 2 of 2: Share a link"));
+    assert!(has(&h, "Internet sharing needs cloudflared"));
+    assert!(!has(&h, "Start sharing"));
+    h.get_by_label("Start local sharing").click();
+    frames_until(&mut h, 30, "sharing", |a| a.share.active());
+    h.run_steps(2);
+    assert!(has(&h, "This link works on this PC only"));
+    assert!(has(&h, "Copy local link"));
+    assert!(!has(&h, "Your link is ready"));
+    assert!(has(&h, "Waiting for your friend to connect"));
+    h.get_by_label("Copy local link").click();
+    h.run_steps(2);
+    assert!(has(&h, "Link copied"));
+    h.get_by_label("Stop sharing").click();
+    h.run_steps(2);
+    assert!(has(&h, "Sharing stopped"));
+    assert!(has(&h, "The old link no longer works."));
+}
+
+#[test]
+fn a_failed_public_link_does_not_look_shared() {
+    let t = tempfile::tempdir().unwrap();
+    let shared = shared_game(t.path());
+    // A cloudflared that gives no link.
+    let cf = t.path().join("cloudflared.cmd");
+    std::fs::write(
+        &cf,
+        "@echo off\r\necho no tunnel today 1>&2\r\nexit /b 1\r\n",
+    )
+    .unwrap();
+    let mut h = harness(App::new(env(t.path(), None, Some(cf))));
+    h.state_mut().go(Screen::Share);
+    h.state_mut().share.store = shared.store.display().to_string();
+    h.run_steps(2);
+    assert!(has(&h, "Create an internet link"));
+    h.get_by_label("Start sharing").click();
+    frames_until(&mut h, 60, "the tunnel to fail", |a| {
+        a.status(Screen::Share).as_deref() == Some("No internet link")
+    });
+    h.run_steps(2);
+    assert!(has(&h, "Couldn't create an internet link"));
+    assert!(!has(&h, "Your link is ready"));
+    assert!(!has(&h, "Copy link"));
+    assert!(!has(&h, "Copy local link"));
+    h.get_by_label("Stop sharing").click();
+    h.run_steps(2);
+}
+
+#[test]
+fn a_failed_file_list_update_is_shown() {
+    let t = tempfile::tempdir().unwrap();
+    let broken = t.path().join("broken");
+    std::fs::create_dir_all(&broken).unwrap();
+    // No manifest and no index: sharing asks for the list, and updating it fails.
+    let mut h = harness(App::new(env(t.path(), None, None)));
+    h.state_mut().go(Screen::Share);
+    h.state_mut().share.store = broken.display().to_string();
+    h.run_steps(2);
+    h.get_by_label("Start local sharing").click();
+    frames_until(&mut h, 30, "the start to fail", |a| !a.share.working());
+    h.run_steps(2);
+    assert!(has(&h, "The file list needs updating"));
+    h.get_by_label("Update file list").click();
+    frames_until(&mut h, 30, "the update to fail", |a| !a.share.working());
+    h.run_steps(2);
+    assert!(has(&h, "Couldn't update the file list"));
+    assert!(has(&h, "Update file list"));
+}
+
+#[test]
+fn checking_says_which_checks_passed() {
+    let t = tempfile::tempdir().unwrap();
+    let shared = shared_game(t.path());
+    drop(shared.sharing);
+    let mut h = harness(App::new(env(t.path(), None, None)));
+    h.state_mut().go(Screen::Verify);
+    h.state_mut().verify.store = shared.store.display().to_string();
+    h.run_steps(2);
+    button(&h, "Check files");
+    frames_until(&mut h, 60, "the check", |a| !a.verify.running());
+    h.run_steps(2);
+    assert!(has(&h, "All checks passed"));
+
+    // Without its file list the game data still passes, but the result says what
+    // was not checked.
+    std::fs::remove_file(shared.store.join("manifest.json")).unwrap();
+    h.get_by_label("Check again").click();
+    frames_until(&mut h, 60, "the check", |a| !a.verify.running());
+    h.run_steps(2);
+    assert!(has(&h, "Game files passed the check"));
+    assert!(!has(&h, "All checks passed"));
+
+    // A list that does not match.
+    h.state_mut().verify.run = Op::Done(Verified {
+        files: 6,
+        bytes: 5 << 20,
+        manifest: Some(tenfold_share::CheckReport {
+            files: 3,
+            missing: vec!["packs/00001.pack".into()],
+            ..Default::default()
+        }),
+    });
+    h.run_steps(2);
+    assert!(has(&h, "The file list doesn't match"));
+    assert!(has(&h, "Go to Download"));
+
+    // Damaged data offers the ways back, which only navigate.
+    let bad = anyhow!("ExampleGame.pak: BLAKE3 mismatch");
+    h.state_mut().verify.run = Op::Failed(explain(&bad, Activity::Verify));
+    h.run_steps(2);
+    assert!(has(&h, "Some files are damaged"));
+    h.get_by_label("Download again").click();
+    h.run_steps(2);
+    assert_eq!(h.state().screen, Screen::Download);
+    assert!(matches!(h.state().download.flow.stage, Stage::Idle));
+}
+
+#[test]
+fn install_screen_rechecks_space_after_the_drive_fills() {
+    let t = tempfile::tempdir().unwrap();
+    let shared = shared_game(t.path());
+    drop(shared.sharing);
+    let mut h = harness(App::new(env(t.path(), None, None)));
+    h.state_mut().go(Screen::Install);
+    h.state_mut().install.set_store(&shared.store);
+    h.state_mut()
+        .install
+        .set_dest(&t.path().join("Games").join("Example"));
+    frames_until(&mut h, 60, "the space check", |a| {
+        !a.install.working() && a.install.space_checks() > 0
+    });
+    let before = h.state().install.space_checks();
+    let full = anyhow!(std::io::Error::from_raw_os_error(112)).context("write Game.pak");
+    h.state_mut().install.run = Op::Failed(explain(&full, Activity::Install));
+    frames_until(&mut h, 60, "the new space check", |a| {
+        !a.install.working() && a.install.space_checks() > before
+    });
+    h.run_steps(2);
+    assert_eq!(h.state().install.space_checks(), before + 1);
+    assert!(has(&h, "The drive ran out of space"));
+    assert!(has(&h, "Continue installing"));
+}
+
+#[test]
+fn both_colour_modes_get_their_own_colours() {
+    for (th, p) in [
+        (egui::Theme::Light, &theme::LIGHT),
+        (egui::Theme::Dark, &theme::DARK),
+    ] {
+        let t = tempfile::tempdir().unwrap();
+        let mut h = harness_with(App::new(env(t.path(), None, None)), SIZE, th);
+        h.run_steps(2);
+        let style = h.ctx.global_style();
+        assert_eq!(style.visuals.dark_mode, th == egui::Theme::Dark);
+        assert_eq!(style.visuals.panel_fill, p.canvas);
+        assert_eq!(style.visuals.window_fill, p.card);
+        assert_eq!(style.visuals.hyperlink_color, p.primary);
+        assert!(has(&h, "What would you like to do?"));
+    }
+}
+
+#[test]
+fn a_narrow_window_has_a_menu_instead_of_the_sidebar() {
+    let t = tempfile::tempdir().unwrap();
+    let mut h = harness_with(
+        App::new(env(t.path(), None, None)),
+        [560.0, 720.0],
+        egui::Theme::Light,
+    );
+    h.run_steps(2);
+    assert!(has(&h, "Menu · Home"));
+    assert!(!has(&h, "Prepare"));
+    h.get_by_label("Menu · Home").click();
+    h.run_steps(2);
+    h.get_by_label("Prepare").click();
+    h.run_steps(2);
+    assert_eq!(h.state().screen, Screen::Pack);
+    assert!(has(&h, "Menu · Prepare"));
+}
+
+#[test]
+fn about_shows_the_licences() {
+    let t = tempfile::tempdir().unwrap();
+    let mut h = harness(App::new(env(t.path(), None, None)));
+    h.run_steps(2);
+    h.get_by_label("About tenfold").click();
+    h.run_steps(2);
+    h.get_by_label("Licences").click();
+    h.run_steps(2);
+    for part in [
+        "SIL Open Font License",
+        "Copyright (c) 2020-2026 Paweł Kuna",
+    ] {
+        assert!(
+            h.query_all_by_label_contains(part).next().is_some(),
+            "{part}"
+        );
+    }
+    click(&mut h, "Close");
+    h.run_steps(2);
+    assert!(!has(&h, "Licences"));
 }
 
 // ---------------------------------------------------------------------------- Screenshots
 
-/// A job that reports steady progress until dropped (for "running" screenshots).
+/// A job that reports steady progress until dropped (for "running" screenshots): a
+/// third done, then `total / 120` a second.
 fn fake_job<T: Send + 'static>(phase: &'static str, total: u64, files: u64) -> Job<T> {
+    fake_job_at(phase, total, files, total as f64 / 120.0)
+}
+
+/// [`fake_job`] at `rate` bytes a second.
+fn fake_job_at<T: Send + 'static>(
+    phase: &'static str,
+    total: u64,
+    files: u64,
+    rate: f64,
+) -> Job<T> {
     Job::spawn("fake", move |s| {
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         loop {
-            let done = ((start.elapsed().as_secs_f64() * 42.0e6) as u64 + total / 3).min(total);
+            let done = ((start.elapsed().as_secs_f64() * rate) as u64 + total / 3).min(total);
             s.update(&Progress {
                 phase,
                 bytes_done: done,
                 bytes_total: total,
-                files_done: files * done / total,
+                files_done: files * done / total.max(1),
                 files_total: files,
                 current: Some("packs/00012.pack".into()),
             });
@@ -224,9 +938,18 @@ fn fake_job<T: Send + 'static>(phase: &'static str, total: u64, files: u64) -> J
     })
 }
 
+/// A job that reports nothing until cancelled (a check under way).
+fn quiet_job<T: Send + 'static>() -> Job<T> {
+    Job::spawn("quiet", move |s| loop {
+        tenfold_store::progress::check(&*s)?;
+        std::thread::sleep(Duration::from_millis(20));
+    })
+}
+
 fn shot(h: &mut Harness<'static, App>, dir: &Path, name: &str) {
     h.remove_cursor();
-    h.run_steps(3);
+    // Long enough for disclosures and dialogs to finish opening.
+    h.run_steps(12);
     let img = h.render().expect("render");
     let path = dir.join(format!("{name}.png"));
     img.save(&path).unwrap();
@@ -247,148 +970,330 @@ fn fake_cloudflared(dir: &Path) -> PathBuf {
     p
 }
 
-/// A download folder as a friend's PC would show it (docs screenshots only).
+/// Paths as a friend's or an owner's PC would show them (docs screenshots only).
 const DOC_DOWNLOAD: &str = r"C:\Users\Friend\Downloads\tenfold\game-474036eb";
+const DOC_LINK: &str =
+    "https://quiet-river-maple-oak.trycloudflare.com/3f9c2a7e5b1d48c6a0e7f2b9d4c81a65/";
+const DOC_GAME: &str = r"D:\SteamLibrary\steamapps\common\Example Game";
+const DOC_STORE: &str = r"D:\tenfold\Example Game";
 
-#[test]
-#[ignore = "writes PNG files; run with TENFOLD_SHOTS=<dir>"]
-fn screenshots() {
-    let out = PathBuf::from(std::env::var_os("TENFOLD_SHOTS").expect("set TENFOLD_SHOTS"));
-    std::fs::create_dir_all(&out).unwrap();
+/// Wait for sharing to have its public link.
+fn until_shared(h: &mut Harness<'static, App>) {
+    frames_until(h, 30, "sharing", |a| {
+        a.status(Screen::Share).as_deref() == Some("Link active")
+    });
+}
+
+/// Every screen in its states, in one colour mode, into `out`.
+fn main_set(out: &Path, th: egui::Theme) {
+    std::fs::create_dir_all(out).unwrap();
     let t = tempfile::tempdir().unwrap();
     let shared = shared_game(t.path());
     let steam = make_steam(t.path());
     let cf = fake_cloudflared(t.path());
-    let mut h = harness(App::new(env(t.path(), Some(steam.root.clone()), Some(cf))));
+    let mut h = harness_with(
+        App::new(env(t.path(), Some(steam.root.clone()), Some(cf.clone()))),
+        SIZE,
+        th,
+    );
+
+    // Home.
+    h.run_steps(2);
+    shot(&mut h, out, "home");
+    h.get_by_label("About tenfold").click();
+    h.run_steps(2);
+    click(&mut h, "Licences");
+    shot(&mut h, out, "about");
+    click(&mut h, "Close");
 
     // Download.
+    h.get_by_label("Download a game").click();
     h.run_steps(2);
-    shot(&mut h, &out, "download-1-idle");
+    shot(&mut h, out, "download-1-idle");
     h.state_mut().download.flow.link = shared.sharing.local_url.clone();
-    h.get_by_label("Check link").click();
-    frames_until(&mut h, 60, "check", |a| {
-        matches!(a.download.flow.stage, Stage::Ready(_))
-    });
-    shot(&mut h, &out, "download-2-ready");
+    h.state_mut().download.flow.stage = Stage::Checking(quiet_job());
+    shot(&mut h, out, "download-1b-checking");
+    h.state_mut().download.flow.stage = Stage::Idle;
+    check_link(&mut h, &shared.sharing.local_url);
+    shot(&mut h, out, "download-2-ready");
     let prepared = h.state().download.flow.prepared().unwrap().clone();
+    let size = prepared.manifest.total_bytes;
+    let mut blocked = prepared.clone();
+    blocked.free = Some(1 << 20);
+    h.state_mut().download.flow.stage = Stage::Ready(blocked);
+    shot(&mut h, out, "download-9-blocked-space");
     h.state_mut().download.flow.stage = Stage::Running {
-        job: fake_job("fetch", 41 << 30, 48),
+        job: fake_job("fetch", size, 7),
         prepared: prepared.clone(),
         attempt: 0,
     };
     h.run_steps(2);
     std::thread::sleep(Duration::from_millis(2500));
-    shot(&mut h, &out, "download-3-running");
-    // For docs/: the same screen with neutral paths in place of this PC's temp folders.
+    shot(&mut h, out, "download-3-running");
+    // For docs/: a realistic game and neutral paths.
     let real = {
         let f = &mut h.state_mut().download.flow;
         let real = (f.link.clone(), f.dir.clone());
-        f.link =
-            "https://quiet-river-maple-oak.trycloudflare.com/3f9c2a7e5b1d48c6a0e7f2b9d4c81a65/"
-                .into();
+        f.link = DOC_LINK.into();
         f.dir = DOC_DOWNLOAD.into();
+        f.stage = Stage::Running {
+            job: fake_job_at("fetch", 41 << 30, 48, 40.0 * 1024.0 * 1024.0),
+            prepared: prepared.clone(),
+            attempt: 0,
+        };
         real
     };
-    shot(&mut h, &out, "doc-download");
+    h.run_steps(2);
+    std::thread::sleep(Duration::from_millis(2500));
+    shot(&mut h, out, "doc-download");
     (
         h.state_mut().download.flow.link,
         h.state_mut().download.flow.dir,
     ) = real;
+    h.state_mut().download.flow.stage = Stage::Running {
+        job: fake_job("check", size, 7),
+        prepared: prepared.clone(),
+        attempt: 0,
+    };
+    h.run_steps(2);
+    shot(&mut h, out, "download-8-checking-files");
     let net = anyhow!("connection reset by peer")
         .context(tenfold_share::GaveUp("packs/00012.pack".into()));
     h.state_mut().download.flow.stage = Stage::Waiting {
-        until: std::time::Instant::now() + Duration::from_secs(29),
+        until: Instant::now() + Duration::from_secs(29),
         attempt: 2,
         error: explain(&net, Activity::Download),
         prepared: Some(prepared.clone()),
     };
-    shot(&mut h, &out, "download-4-error-retrying");
+    shot(&mut h, out, "download-4-error-retrying");
+    h.state_mut().download.flow.stage = Stage::Paused(prepared.clone());
+    shot(&mut h, out, "download-7-paused");
     let gone =
         anyhow!("GET https://quiet-river-maple-oak.trycloudflare.com/x/manifest.json: status 404");
     h.state_mut().download.flow.stage = Stage::Failed {
         error: explain(&gone, Activity::CheckLink),
         prepared: None,
     };
-    shot(&mut h, &out, "download-5-error-link");
+    shot(&mut h, out, "download-5-error-link");
     h.state_mut().download.flow.stage = Stage::Ready(prepared);
     h.run_steps(2);
     h.get_by_label("Start download").click();
     frames_until(&mut h, 120, "download", |a| {
         matches!(a.download.flow.stage, Stage::Done { .. })
     });
-    shot(&mut h, &out, "download-6-done");
+    shot(&mut h, out, "download-6-done");
+    let downloaded = h.state().download.flow.finished().unwrap().to_path_buf();
 
     // Install.
-    h.get_by_label("Next: Install").click();
+    h.get_by_label("Choose install folder").click();
     frames_until(&mut h, 60, "space", |a| {
         !a.install.working() && a.install.dest.contains("Example Game")
     });
-    shot(&mut h, &out, "install-1-ready");
+    shot(&mut h, out, "install-1-ready");
     let dest = PathBuf::from(&h.state().install.dest);
-    h.state_mut().install.run = Op::Running(fake_job("restore", 41 << 30, 2300));
+    let game_bytes: u64 = common::GAME
+        .iter()
+        .filter(|(p, _)| !common::excluded(p))
+        .map(|(_, n)| *n as u64)
+        .sum();
+    h.state_mut().install.run = Op::Running(fake_job("restore", game_bytes, 6));
+    h.run_steps(2);
     std::thread::sleep(Duration::from_millis(2500));
-    shot(&mut h, &out, "install-2-running");
+    shot(&mut h, out, "install-2-running");
     let full = anyhow!(std::io::Error::from_raw_os_error(112)).context("write Game.pak");
     h.state_mut().install.run = Op::Failed(explain(&full, Activity::Install));
-    shot(&mut h, &out, "install-3-error");
+    frames_until(&mut h, 60, "space again", |a| !a.install.working());
+    shot(&mut h, out, "install-3-error");
     h.state_mut().install.run = Op::Idle;
     h.run_steps(2);
     h.get_by_label("Install now").click();
     frames_until(&mut h, 120, "install", |a| !a.install.running());
-    shot(&mut h, &out, "install-4-done");
+    shot(&mut h, out, "install-4-done");
     assert_installed(&shared.src, &dest);
+    h.get_by_label("Delete downloaded copy…").click();
+    h.run_steps(2);
+    shot(&mut h, out, "install-6-delete-confirm");
+    h.get_by_label("Keep download").click();
+    h.run_steps(2);
 
-    // Pack.
-    h.state_mut().screen = Screen::Pack;
+    // Prepare.
+    h.state_mut().go(Screen::Pack);
     h.state_mut().pack.src = shared.src.display().to_string();
     frames_until(&mut h, 60, "scan", |a| !a.pack.working());
     h.state_mut().pack.store = t.path().join("store2").display().to_string();
-    shot(&mut h, &out, "pack-1-idle");
-    h.get_by_label("Add").click();
+    shot(&mut h, out, "pack-1-idle");
+    h.get_by_label("Leave out ExampleGame/Saved").click();
     h.run_steps(2);
-    h.state_mut().pack.run = Op::Running(fake_job("ingest", 38 << 30, 2300));
+    h.get_by_label("Edit exclusions").click();
+    h.run_steps(1);
+    h.get_by_label("Compression · Balanced (recommended)")
+        .click();
+    h.run_steps(2);
+    shot(&mut h, out, "pack-5-advanced");
+    h.get_by_label("Edit exclusions").click();
+    h.run_steps(1);
+    h.get_by_label("Compression · Balanced (recommended)")
+        .click();
+    h.run_steps(2);
+    let src_bytes: u64 = common::GAME.iter().map(|(_, n)| *n as u64).sum();
+    h.state_mut().pack.run = Op::Running(fake_job("ingest", src_bytes, 8));
+    h.run_steps(2);
     std::thread::sleep(Duration::from_millis(2500));
-    shot(&mut h, &out, "pack-2-running");
+    shot(&mut h, out, "pack-2-running");
     let real = {
         let p = &mut h.state_mut().pack;
         let real = (p.src.clone(), p.store.clone());
-        p.src = r"D:\SteamLibrary\steamapps\common\Example Game".into();
-        p.store = r"D:\tenfold\Example Game".into();
+        p.src = DOC_GAME.into();
+        p.store = DOC_STORE.into();
+        p.run = Op::Running(fake_job_at(
+            "ingest",
+            38 << 30,
+            2300,
+            30.0 * 1024.0 * 1024.0,
+        ));
         real
     };
-    shot(&mut h, &out, "doc-pack");
+    h.run_steps(2);
+    std::thread::sleep(Duration::from_millis(2500));
+    shot(&mut h, out, "doc-pack");
     (h.state_mut().pack.src, h.state_mut().pack.store) = real;
     let bad = anyhow!(std::io::Error::from_raw_os_error(32)).context("open Game.pak");
     h.state_mut().pack.run = Op::Failed(explain(&bad, Activity::Pack));
-    shot(&mut h, &out, "pack-3-error");
+    shot(&mut h, out, "pack-3-error");
     h.state_mut().pack.run = Op::Idle;
     h.run_steps(2);
-    h.get_by_label("Start packing").click();
+    h.get_by_label("Prepare game").click();
     frames_until(&mut h, 120, "pack", |a| !a.pack.running());
-    shot(&mut h, &out, "pack-4-done");
+    shot(&mut h, out, "pack-4-done");
 
     // Share (through the stand-in tunnel).
-    h.get_by_label("Next: Share").click();
+    h.get_by_label("Create sharing link").click();
     h.run_steps(2);
-    shot(&mut h, &out, "share-1-idle");
+    shot(&mut h, out, "share-1-idle");
     h.get_by_label("Start sharing").click();
-    frames_until(&mut h, 30, "sharing", |a| a.share.active());
+    until_shared(&mut h);
     std::thread::sleep(Duration::from_millis(1500));
-    shot(&mut h, &out, "share-2-running");
-    h.state_mut().share.store = r"D:\tenfold\Example Game".into();
-    shot(&mut h, &out, "doc-share");
+    shot(&mut h, out, "share-2-running");
+    // A friend's download through the local link, for the transfer counters.
+    let friend = t.path().join("friend");
+    let link = format!("{}manifest.json", shared.sharing.local_url);
+    ops::download(&link, &friend, &NoProgress).unwrap();
+    shot(&mut h, out, "share-4-transfers");
+    // The running share shows no paths: the same screen serves for docs/.
+    shot(&mut h, out, "doc-share");
     h.get_by_label("Stop sharing").click();
     h.run_steps(2);
+    shot(&mut h, out, "share-5-stopped");
 
-    // Verify.
-    h.state_mut().screen = Screen::Verify;
+    // Check files.
+    h.state_mut().go(Screen::Verify);
     h.state_mut().verify.store = t.path().join("store2").display().to_string();
     h.run_steps(2);
-    shot(&mut h, &out, "verify-1-idle");
-    h.get_by_label("Check store").click();
+    shot(&mut h, out, "verify-1-idle");
+    h.state_mut().verify.run = Op::Running(fake_job("verify", game_bytes, 6));
+    h.run_steps(2);
+    std::thread::sleep(Duration::from_millis(2500));
+    shot(&mut h, out, "verify-4-running");
+    h.state_mut().verify.run = Op::Idle;
+    h.run_steps(2);
+    button(&h, "Check files");
     frames_until(&mut h, 60, "verify", |a| !a.verify.running());
-    shot(&mut h, &out, "verify-2-done");
+    shot(&mut h, out, "verify-2-done");
+    h.state_mut().verify.run = Op::Done(Verified {
+        files: 6,
+        bytes: game_bytes,
+        manifest: None,
+    });
+    shot(&mut h, out, "verify-5-no-file-list");
     let damaged = anyhow!("ExampleGame/Content/Paks/ExampleGame-Windows.pak: BLAKE3 mismatch");
     h.state_mut().verify.run = Op::Failed(explain(&damaged, Activity::Verify));
-    shot(&mut h, &out, "verify-3-error");
+    shot(&mut h, out, "verify-3-error");
+
+    // Closing while work runs.
+    h.state_mut().verify.run = Op::Running(fake_job("verify", game_bytes, 6));
+    h.state_mut().share.store = t.path().join("store2").display().to_string();
+    h.state_mut().go(Screen::Share);
+    h.run_steps(1);
+    h.get_by_label("Start sharing again").click();
+    until_shared(&mut h);
+    h.state_mut().go(Screen::Home);
+    h.run_steps(2);
+    shot(&mut h, out, "home-2-busy");
+    h.state_mut().ask_to_close();
+    shot(&mut h, out, "close-confirm");
+    h.get_by_label("Keep tenfold open").click();
+    h.run_steps(1);
+    h.state_mut().verify.cancel();
+    h.state_mut().share.stop();
+
+    // Without Steam and without cloudflared.
+    let mut h2 = harness_with(App::new(env(t.path(), None, None)), SIZE, th);
+    h2.state_mut().install.set_store(&downloaded);
+    h2.state_mut().go(Screen::Install);
+    frames_until(&mut h2, 60, "inspect", |a| !a.install.working());
+    shot(&mut h2, out, "install-5-manual-no-steam");
+    h2.state_mut().share.store = t.path().join("store2").display().to_string();
+    h2.state_mut().go(Screen::Share);
+    h2.run_steps(2);
+    shot(&mut h2, out, "share-3-no-cloudflared");
+}
+
+/// A few screens at another window size.
+fn size_set(out: &Path, size: [f32; 2], th: egui::Theme) {
+    std::fs::create_dir_all(out).unwrap();
+    let t = tempfile::tempdir().unwrap();
+    let shared = shared_game(t.path());
+    let steam = make_steam(t.path());
+    let cf = fake_cloudflared(t.path());
+    let mut h = harness_with(
+        App::new(env(t.path(), Some(steam.root.clone()), Some(cf))),
+        size,
+        th,
+    );
+    h.run_steps(2);
+    shot(&mut h, out, "home");
+    h.state_mut().go(Screen::Download);
+    check_link(&mut h, &shared.sharing.local_url);
+    let prepared = h.state().download.flow.prepared().unwrap().clone();
+    h.state_mut().download.flow.stage = Stage::Running {
+        job: fake_job("fetch", prepared.manifest.total_bytes, 7),
+        prepared,
+        attempt: 0,
+    };
+    std::thread::sleep(Duration::from_millis(2500));
+    shot(&mut h, out, "download-3-running");
+    h.state_mut().download.flow.pause();
+    frames_until(&mut h, 30, "pause", |a| !a.download.active());
+    h.state_mut().go(Screen::Install);
+    h.state_mut().install.set_store(&shared.store);
+    frames_until(&mut h, 60, "space", |a| {
+        !a.install.working() && !a.install.dest.is_empty()
+    });
+    shot(&mut h, out, "install-1-ready");
+    h.state_mut().go(Screen::Pack);
+    h.state_mut().pack.src = shared.src.display().to_string();
+    frames_until(&mut h, 60, "scan", |a| !a.pack.working());
+    let bad = anyhow!(std::io::Error::from_raw_os_error(32)).context("open Game.pak");
+    h.state_mut().pack.run = Op::Failed(explain(&bad, Activity::Pack));
+    shot(&mut h, out, "pack-3-error");
+    h.state_mut().pack.run = Op::Idle;
+    h.state_mut().share.store = shared.store.display().to_string();
+    h.state_mut().go(Screen::Share);
+    h.run_steps(2);
+    h.get_by_label("Start sharing").click();
+    until_shared(&mut h);
+    shot(&mut h, out, "share-2-running");
+    h.get_by_label("Stop sharing").click();
+    h.run_steps(2);
+}
+
+#[test]
+#[ignore = "writes PNG files; run with TENFOLD_SHOTS=<dir>"]
+fn screenshots() {
+    let out = PathBuf::from(std::env::var_os("TENFOLD_SHOTS").expect("set TENFOLD_SHOTS"));
+    main_set(&out.join("dark"), egui::Theme::Dark);
+    main_set(&out.join("light"), egui::Theme::Light);
+    size_set(&out.join("narrow"), [560.0, 760.0], egui::Theme::Light);
+    size_set(&out.join("narrow-dark"), [560.0, 760.0], egui::Theme::Dark);
+    size_set(&out.join("large"), [1600.0, 1000.0], egui::Theme::Dark);
 }

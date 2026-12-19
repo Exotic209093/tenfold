@@ -10,6 +10,7 @@ pub mod download;
 pub mod errors;
 pub mod eta;
 pub mod format;
+pub mod icons;
 pub mod job;
 pub mod link;
 pub mod ops;

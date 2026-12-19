@@ -4,11 +4,16 @@
 //! eframe, the headless tests from `egui_kittest`. Every long operation runs in a
 //! [`crate::job::Job`]; a frame only reads progress and polls for results, and asks to
 //! be drawn again shortly while anything runs.
+//!
+//! The window is a navigation (a sidebar, or a menu at the top when narrow) and one
+//! screen in a centred column. Home offers the two everyday tasks; the five working
+//! screens stay reachable directly, and their work goes on while another is shown.
 
 mod download;
 mod install;
 mod pack;
 mod share;
+pub mod theme;
 mod verify;
 pub mod widgets;
 
@@ -16,16 +21,23 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use eframe::egui::{self, RichText, Ui, ViewportCommand};
+use eframe::egui::{
+    self, vec2, Align, CornerRadius, Frame, Layout, Margin, RichText, Ui, ViewportCommand,
+};
 
+use crate::icons::Icon;
 use crate::settings::Settings;
 
 pub use download::DownloadScreen;
 pub use install::InstallScreen;
 pub use pack::PackScreen;
 pub use share::ShareScreen;
+use theme::{palette, semibold, size};
 pub use verify::VerifyScreen;
-use widgets::Picker;
+use widgets::{Look, Picker};
+
+/// The licences of what the app embeds (fonts, icons), shown under About.
+pub const NOTICES: &str = include_str!("../../THIRD-PARTY-NOTICES.md");
 
 /// Where the app finds things, so tests can point it at temporary folders.
 #[derive(Clone, Debug)]
@@ -68,26 +80,53 @@ impl Env {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Screen {
+    Home,
     Download,
     Install,
+    /// Prepare (pack) a game.
     Pack,
     Share,
+    /// Check files (verify a store).
     Verify,
 }
 
 impl Screen {
-    fn label(self) -> &'static str {
+    /// The name in the navigation (also its accessible name).
+    pub fn label(self) -> &'static str {
         match self {
+            Screen::Home => "Home",
             Screen::Download => "Download",
             Screen::Install => "Install",
-            Screen::Pack => "Pack",
+            Screen::Pack => "Prepare",
             Screen::Share => "Share",
-            Screen::Verify => "Verify",
+            Screen::Verify => "Check files",
+        }
+    }
+
+    fn icon(self) -> Icon {
+        match self {
+            Screen::Home => Icon::Home,
+            Screen::Download => Icon::Download,
+            Screen::Install => Icon::FolderDown,
+            Screen::Pack => Icon::Package,
+            Screen::Share => Icon::Share,
+            Screen::Verify => Icon::FileCheck,
         }
     }
 }
+
+/// The navigation, in groups.
+const GROUPS: [(Option<&str>, &[Screen]); 4] = [
+    (None, &[Screen::Home]),
+    (Some("Get a game"), &[Screen::Download, Screen::Install]),
+    (Some("Share a game"), &[Screen::Pack, Screen::Share]),
+    (Some("Tools"), &[Screen::Verify]),
+];
+
+/// Below this width the sidebar becomes a menu at the top.
+const NARROW: f32 = 800.0;
 
 /// The whole app.
 pub struct App {
@@ -109,6 +148,10 @@ pub struct App {
     confirm_close: bool,
     /// Closing was confirmed.
     closing: bool,
+    /// The About box is open.
+    about: bool,
+    /// Screen and state drawn last frame (a change scrolls back to the top, once).
+    shown: Option<(Screen, u8)>,
 }
 
 impl App {
@@ -132,11 +175,14 @@ impl App {
         }
         let pack = PackScreen::new(settings.preset);
         let picker = Picker::new(env.dialogs);
-        // An unfinished download first; else a finished one waiting to be installed.
-        let screen = if settings.download.is_none() && settings.downloaded_store.is_some() {
+        // An unfinished download first; else a finished one waiting to be installed;
+        // else the choice of what to do.
+        let screen = if settings.download.is_some() {
+            Screen::Download
+        } else if settings.downloaded_store.is_some() {
             Screen::Install
         } else {
-            Screen::Download
+            Screen::Home
         };
         Self {
             screen,
@@ -153,62 +199,160 @@ impl App {
             styled: false,
             confirm_close: false,
             closing: false,
+            about: false,
+            shown: None,
         }
     }
 
-    /// What closing now would interrupt, in a sentence; None if nothing.
-    pub fn busy(&self) -> Option<&'static str> {
+    /// What closing now would interrupt: one sentence per operation (empty if nothing).
+    pub fn busy(&self) -> Vec<&'static str> {
+        let mut why = Vec::new();
         if self.download.active() {
-            Some("A download is in progress. Closing pauses it; it continues when you open the app again.")
-        } else if self.share.active() {
-            Some("You are sharing a game. Closing stops sharing, and the link stops working.")
-        } else if self.install.running() {
-            Some("Installing is in progress. Closing stops it; installing again later continues where it stopped.")
-        } else if self.pack.running() {
-            Some("Packing is in progress. Closing stops it, and what was packed so far is removed.")
-        } else if self.verify.running() {
-            Some("A store is being checked. Closing stops the check.")
-        } else {
-            None
+            why.push("Your download will pause and continue when you reopen tenfold.");
         }
+        if self.share.active() {
+            why.push("Your link will stop working. You'll need to send a new one next time.");
+        }
+        if self.install.running() {
+            why.push("Installation will stop. Continue later to reuse matching files.");
+        }
+        if self.pack.running() {
+            why.push("Preparation will stop and the unfinished copy will be removed.");
+        }
+        if self.verify.running() {
+            why.push("The check will stop. You'll need to run it again.");
+        }
+        why
+    }
+
+    /// The window was asked to close: ask first if something runs. Returns true when
+    /// the close is to be held back.
+    pub fn ask_to_close(&mut self) -> bool {
+        if self.closing || self.busy().is_empty() {
+            return false;
+        }
+        self.confirm_close = true;
+        true
+    }
+
+    /// The close confirmation is showing.
+    pub fn confirming_close(&self) -> bool {
+        self.confirm_close
     }
 
     /// Draw one frame.
     pub fn show(&mut self, ui: &mut Ui) {
         if !self.styled {
-            style(ui.ctx());
+            theme::install(ui.ctx());
             self.styled = true;
         }
         self.tick();
+        let p = palette(ui);
+        let width = ui.available_width();
 
-        egui::Panel::left("nav")
-            .resizable(false)
-            .exact_size(176.0)
-            .show(ui, |ui| self.nav(ui));
-        egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .auto_shrink(false)
-                .show(ui, |ui| {
-                    ui.set_max_width(760.0);
-                    ui.add_space(8.0);
-                    match self.screen {
-                        Screen::Download => self.download_ui(ui),
-                        Screen::Install => self.install_ui(ui),
-                        Screen::Pack => self.pack_ui(ui),
-                        Screen::Share => self.share.show(ui, &mut self.picker, &self.env),
-                        Screen::Verify => self.verify.show(ui, &mut self.picker),
-                    }
-                    ui.add_space(24.0);
+        if width >= NARROW {
+            egui::Panel::left("nav")
+                .resizable(false)
+                .exact_size(192.0)
+                .show_separator_line(true)
+                .frame(Frame::new().fill(p.card).inner_margin(Margin::same(16)))
+                .show(ui, |ui| self.nav(ui));
+        } else {
+            egui::Panel::top("nav-top")
+                .resizable(false)
+                .show_separator_line(true)
+                .frame(
+                    Frame::new()
+                        .fill(p.card)
+                        .inner_margin(Margin::symmetric(12, 8)),
+                )
+                .show(ui, |ui| self.top_nav(ui));
+        }
+        let pad = if width >= 960.0 {
+            32.0
+        } else if width >= 600.0 {
+            20.0
+        } else {
+            12.0
+        };
+        let shown = (self.screen, self.state());
+        let reset = self.shown != Some(shown);
+        self.shown = Some(shown);
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(p.canvas))
+            .show(ui, |ui| {
+                let mut area = egui::ScrollArea::vertical()
+                    .id_salt(("screen", self.screen))
+                    .auto_shrink(false);
+                if reset {
+                    area = area.vertical_scroll_offset(0.0);
+                }
+                area.show(ui, |ui| {
+                    let avail = ui.available_width();
+                    let col = (avail - 2.0 * pad).clamp(0.0, 760.0);
+                    let left = ((avail - col) / 2.0).max(0.0);
+                    ui.add_space(pad.min(28.0));
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.add_space(left);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.set_width(col);
+                            self.screen_ui(ui);
+                        });
+                    });
+                    ui.add_space(32.0);
                 });
-        });
+            });
 
         if self.confirm_close {
             self.close_dialog(ui.ctx());
         }
+        if self.about {
+            self.about_dialog(ui.ctx());
+        }
         self.save_settings();
         // Keep drawing while anything moves (progress, retry countdowns, dialogs).
-        if self.busy().is_some() || self.working() || self.picker.busy() {
+        if !self.busy().is_empty() || self.working() || self.picker.busy() {
             ui.ctx().request_repaint_after(Duration::from_millis(150));
+        }
+    }
+
+    fn screen_ui(&mut self, ui: &mut Ui) {
+        match self.screen {
+            Screen::Home => self.home_ui(ui),
+            Screen::Download => self.download_ui(ui),
+            Screen::Install => self.install_ui(ui),
+            Screen::Pack => self.pack_ui(ui),
+            Screen::Share => {
+                let here = self.prepared_here();
+                self.share.show(ui, &mut self.picker, &self.env, here);
+            }
+            Screen::Verify => {
+                if let Some(s) = self.verify.show(ui, &mut self.picker) {
+                    self.go(s);
+                }
+            }
+        }
+    }
+
+    /// A number for the state of the screen shown, so a change scrolls to the top.
+    fn state(&self) -> u8 {
+        match self.screen {
+            Screen::Home => 0,
+            Screen::Download => self.download.state(),
+            Screen::Install => self.install.state(),
+            Screen::Pack => self.pack.state(),
+            Screen::Share => self.share.state(),
+            Screen::Verify => self.verify.state(),
+        }
+    }
+
+    /// Show `s` (work elsewhere goes on).
+    pub fn go(&mut self, s: Screen) {
+        self.screen = s;
+        if s == Screen::Download {
+            self.download.focus_link = true;
         }
     }
 
@@ -221,8 +365,21 @@ impl App {
             || self.verify.running()
     }
 
+    /// What a screen's work is doing, in a few words, for the navigation; None when
+    /// there is nothing to say.
+    pub fn status(&self, s: Screen) -> Option<String> {
+        match s {
+            Screen::Home => None,
+            Screen::Download => self.download.status(),
+            Screen::Install => self.install.status(),
+            Screen::Pack => self.pack.status(),
+            Screen::Share => self.share.status(),
+            Screen::Verify => self.verify.status(),
+        }
+    }
+
     fn tick(&mut self) {
-        self.download.flow.tick();
+        self.download.tick();
         let finished = self.download.flow.finished().map(PathBuf::from);
         if finished != self.seen_download {
             if finished.is_some() {
@@ -252,54 +409,215 @@ impl App {
         self.saved = self.settings.clone();
     }
 
+    fn wordmark(ui: &mut Ui) {
+        let p = palette(ui);
+        ui.horizontal(|ui| {
+            widgets::logo(ui, 26.0);
+            ui.label(
+                RichText::new("tenfold")
+                    .font(semibold(size::WORDMARK))
+                    .color(p.text),
+            );
+        });
+    }
+
     fn nav(&mut self, ui: &mut Ui) {
-        ui.add_space(12.0);
-        ui.label(RichText::new("tenfold").size(22.0).strong());
-        ui.add_space(16.0);
-        let groups: [(&str, &[Screen]); 3] = [
-            ("GET A GAME", &[Screen::Download, Screen::Install]),
-            ("SHARE A GAME", &[Screen::Pack, Screen::Share]),
-            ("CHECK", &[Screen::Verify]),
-        ];
-        for (title, screens) in groups {
-            ui.label(RichText::new(title).weak().small());
+        let p = palette(ui);
+        ui.add_space(4.0);
+        Self::wordmark(ui);
+        ui.add_space(20.0);
+        ui.spacing_mut().item_spacing.y = 2.0;
+        for (title, screens) in GROUPS {
+            if let Some(t) = title {
+                ui.add_space(14.0);
+                ui.label(RichText::new(t).font(semibold(size::HELPER)).color(p.muted));
+                ui.add_space(4.0);
+            }
             for &s in screens {
-                let busy = match s {
-                    Screen::Download => self.download.active(),
-                    Screen::Install => self.install.running(),
-                    Screen::Pack => self.pack.running(),
-                    Screen::Share => self.share.active(),
-                    Screen::Verify => self.verify.running(),
-                };
-                let text = if busy {
-                    format!("{}  •", s.label())
-                } else {
-                    s.label().to_string()
-                };
-                let r = ui.add_sized(
-                    [ui.available_width(), 32.0],
-                    egui::Button::selectable(self.screen == s, RichText::new(text).size(16.0)),
-                );
-                if r.clicked() {
-                    self.screen = s;
+                let status = self.status(s);
+                if widgets::nav_item(ui, s.icon(), s.label(), self.screen == s, status.as_deref())
+                    .clicked()
+                {
+                    self.go(s);
                 }
             }
-            ui.add_space(14.0);
+        }
+        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+            if widgets::text_button(ui, "About tenfold") {
+                self.about = true;
+            }
+        });
+    }
+
+    /// The navigation when the window is narrow: the wordmark and a menu of screens
+    /// that names the current one.
+    fn top_nav(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            Self::wordmark(ui);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let mut text = format!("Menu · {}", self.screen.label());
+                if let Some(s) = self.status(self.screen) {
+                    text.push_str(&format!(" · {s}"));
+                }
+                ui.menu_button(RichText::new(text).size(size::NAV), |ui| {
+                    ui.set_min_width(220.0);
+                    for (_, screens) in GROUPS {
+                        for &s in screens {
+                            let mut label = s.label().to_string();
+                            if let Some(st) = self.status(s) {
+                                label.push_str(&format!(" · {st}"));
+                            }
+                            let b = egui::Button::selectable(self.screen == s, label);
+                            if ui.add(b).clicked() {
+                                self.go(s);
+                                ui.close();
+                            }
+                        }
+                        ui.separator();
+                    }
+                    if ui.button("About tenfold").clicked() {
+                        self.about = true;
+                        ui.close();
+                    }
+                });
+            });
+        });
+    }
+
+    /// Home: what would you like to do?
+    fn home_ui(&mut self, ui: &mut Ui) {
+        let p = palette(ui);
+        ui.label(
+            RichText::new("What would you like to do?")
+                .font(semibold(size::HEADING))
+                .color(p.text),
+        );
+        ui.add_space(16.0);
+
+        // Work under way elsewhere, with a way back to it.
+        let rows: Vec<(Screen, String, &str)> = [
+            (Screen::Download, "Download in progress", "View download"),
+            (Screen::Install, "", "View installation"),
+            (Screen::Pack, "", "View preparation"),
+            (Screen::Share, "Sharing", "View link"),
+            (Screen::Verify, "", "View check"),
+        ]
+        .into_iter()
+        .filter_map(|(s, what, view)| {
+            let status = self.status(s)?;
+            let text = if what.is_empty() {
+                status
+            } else {
+                format!("{what} · {status}")
+            };
+            Some((s, text, view))
+        })
+        .collect();
+        if !rows.is_empty() {
+            widgets::card(ui, |ui| {
+                widgets::field_label(ui, "Under way");
+                for (s, text, view) in rows {
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(40.0);
+                        widgets::icon(ui, s.icon(), 20.0, p.primary);
+                        ui.label(RichText::new(text).color(p.text));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if widgets::secondary(ui, view, true) {
+                                self.go(s);
+                            }
+                        });
+                    });
+                }
+            });
+            ui.add_space(16.0);
+        }
+
+        let choice = |ui: &mut Ui, icon: Icon, title: &str, about: &str| {
+            ui.horizontal_top(|ui| {
+                let (rect, _) = ui.allocate_exact_size(vec2(44.0, 44.0), egui::Sense::hover());
+                ui.painter()
+                    .rect_filled(rect, CornerRadius::same(10), p.inset);
+                widgets::paint_icon(ui.painter(), rect.shrink(11.0), icon, p.primary);
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    widgets::section(ui, title);
+                    widgets::body2(ui, about);
+                });
+            });
+            ui.add_space(12.0);
+        };
+        widgets::card(ui, |ui| {
+            choice(
+                ui,
+                Icon::Download,
+                "I have a download link",
+                "Get a game someone shared with you.",
+            );
+            if widgets::primary_next(ui, "Download a game", true) {
+                self.go(Screen::Download);
+            }
+        });
+        ui.add_space(12.0);
+        widgets::card(ui, |ui| {
+            choice(
+                ui,
+                Icon::Package,
+                "I want to share a game",
+                "Make a smaller copy and send a link.",
+            );
+            if widgets::action(ui, Look::Secondary, "Prepare a game", None, None, true).clicked() {
+                self.go(Screen::Pack);
+            }
+        });
+        ui.add_space(widgets::GAP);
+        ui.label(
+            RichText::new("Already have the files?")
+                .font(semibold(size::BODY))
+                .color(p.text2),
+        );
+        ui.horizontal_wrapped(|ui| {
+            if widgets::text_button(ui, "Install a downloaded game") {
+                self.go(Screen::Install);
+            }
+            ui.label(RichText::new("·").color(p.muted));
+            if widgets::text_button(ui, "Share a prepared game") {
+                self.go(Screen::Share);
+            }
+        });
+        if widgets::text_button(ui, "Check a downloaded or prepared copy") {
+            self.go(Screen::Verify);
         }
     }
 
     fn download_ui(&mut self, ui: &mut Ui) {
         if self.download.show(ui, &mut self.picker) {
-            // "Next: Install" with the downloaded store.
+            // "Choose install folder" with the downloaded store.
             if let Some(dir) = self.download.flow.finished() {
                 self.install.set_store(dir);
             }
-            self.screen = Screen::Install;
+            self.go(Screen::Install);
         }
     }
 
+    /// The Install screen's store is the one this app downloaded.
+    fn downloaded_here(&self) -> bool {
+        let store = path_of(&self.install.store);
+        store.is_some()
+            && (store.as_deref() == self.settings.downloaded_store.as_deref()
+                || store.as_deref() == self.download.flow.finished())
+    }
+
+    /// The Share screen's store is the one this app prepared.
+    fn prepared_here(&self) -> bool {
+        let store = path_of(&self.share.store);
+        store.is_some() && store == self.settings.packed_store
+    }
+
     fn install_ui(&mut self, ui: &mut Ui) {
-        self.install.show(ui, &mut self.picker, &self.env);
+        let here = self.downloaded_here();
+        if let Some(s) = self.install.show(ui, &mut self.picker, &self.env, here) {
+            self.go(s);
+        }
         if let Some(gone) = self.install.take_deleted() {
             if self.settings.downloaded_store.as_ref() == Some(&gone) {
                 self.settings.downloaded_store = None;
@@ -314,29 +632,44 @@ impl App {
     fn pack_ui(&mut self, ui: &mut Ui) {
         if let Some(store) = self.pack.show(ui, &mut self.picker) {
             self.share.store = store.display().to_string();
-            self.screen = Screen::Share;
+            self.go(Screen::Share);
         }
     }
 
     fn close_dialog(&mut self, ctx: &egui::Context) {
-        let why = self.busy().unwrap_or("Nothing is running any more.");
-        let r = egui::Modal::new(egui::Id::unique("confirm-close")).show(ctx, |ui| {
-            ui.set_width(440.0);
-            ui.label(RichText::new("Close tenfold?").strong().size(18.0));
-            ui.add_space(8.0);
-            ui.label(why);
-            ui.add_space(12.0);
-            let mut choice = None;
-            ui.horizontal(|ui| {
-                if widgets::primary(ui, "Keep it open", true) {
-                    choice = Some(false);
+        let why = self.busy();
+        let r = egui::Modal::new(egui::Id::unique("confirm-close"))
+            .frame(widgets::dialog_frame(ctx))
+            .show(ctx, |ui| {
+                let p = palette(ui);
+                ui.set_width(440.0_f32.min(ctx.content_rect().width() - 64.0));
+                ui.label(
+                    RichText::new("Close tenfold?")
+                        .font(semibold(size::RESULT))
+                        .color(p.text),
+                );
+                ui.add_space(8.0);
+                if why.is_empty() {
+                    widgets::body2(ui, "All work has finished.");
                 }
-                if widgets::secondary(ui, "Close", true) {
-                    choice = Some(true);
+                for w in &why {
+                    ui.horizontal_top(|ui| {
+                        widgets::icon(ui, Icon::AlertTriangle, 18.0, p.warning);
+                        ui.add(egui::Label::new(RichText::new(*w).color(p.text)).wrap());
+                    });
                 }
+                ui.add_space(16.0);
+                widgets::actions(ui, |ui| {
+                    let mut choice = None;
+                    if widgets::primary(ui, "Keep tenfold open", true) {
+                        choice = Some(false);
+                    }
+                    if widgets::secondary(ui, "Close tenfold", true) {
+                        choice = Some(true);
+                    }
+                    choice
+                })
             });
-            choice
-        });
         match r.inner {
             Some(true) => {
                 self.confirm_close = false;
@@ -346,6 +679,62 @@ impl App {
             Some(false) => self.confirm_close = false,
             None if r.should_close() => self.confirm_close = false,
             None => {}
+        }
+    }
+
+    fn about_dialog(&mut self, ctx: &egui::Context) {
+        let r = egui::Modal::new(egui::Id::unique("about"))
+            .frame(widgets::dialog_frame(ctx))
+            .show(ctx, |ui| {
+                let p = palette(ui);
+                ui.set_width(520.0_f32.min(ctx.content_rect().width() - 64.0));
+                Self::wordmark(ui);
+                ui.add_space(4.0);
+                widgets::body2(
+                    ui,
+                    format!(
+                        "Version {}. Share a game you own with a friend, straight from your PC.",
+                        env!("CARGO_PKG_VERSION")
+                    ),
+                );
+                ui.add_space(8.0);
+                widgets::disclosure(ui, "licences", "Licences", None, |ui| {
+                    widgets::helper(
+                        ui,
+                        "tenfold includes the Source Sans 3 font and Tabler Icons. Their licences:",
+                    );
+                    egui::ScrollArea::vertical()
+                        .max_height(280.0_f32.min(ctx.content_rect().height() * 0.45))
+                        .show(ui, |ui| {
+                            // The notices file is Markdown: its headings as headings, the
+                            // rest as plain paragraphs (the licence texts have no markup).
+                            for para in crate::format::paragraphs(NOTICES) {
+                                let t = para.trim();
+                                if t.is_empty() || t.starts_with("# ") {
+                                    continue;
+                                }
+                                if let Some(h) = t.strip_prefix("## ") {
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(h).font(semibold(size::BODY)).color(p.text),
+                                    );
+                                    continue;
+                                }
+                                let plain = t.replace("**", "").replace('`', "");
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(plain).size(size::CODE).color(p.text2),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        });
+                });
+                ui.add_space(12.0);
+                widgets::secondary(ui, "Close", true)
+            });
+        if r.inner || r.should_close() {
+            self.about = false;
         }
     }
 
@@ -368,12 +757,8 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        if ui.ctx().input(|i| i.viewport().close_requested())
-            && !self.closing
-            && self.busy().is_some()
-        {
+        if ui.ctx().input(|i| i.viewport().close_requested()) && self.ask_to_close() {
             ui.ctx().send_viewport_cmd(ViewportCommand::CancelClose);
-            self.confirm_close = true;
         }
         self.show(ui);
     }
@@ -381,24 +766,6 @@ impl eframe::App for App {
     fn on_exit(&mut self) {
         self.shut_down();
     }
-}
-
-/// Text sizes and spacing for the whole app.
-fn style(ctx: &egui::Context) {
-    ctx.all_styles_mut(|s| {
-        use egui::{FontId, TextStyle};
-        s.text_styles
-            .insert(TextStyle::Body, FontId::proportional(15.0));
-        s.text_styles
-            .insert(TextStyle::Button, FontId::proportional(15.0));
-        s.text_styles
-            .insert(TextStyle::Small, FontId::proportional(12.5));
-        s.text_styles
-            .insert(TextStyle::Monospace, FontId::monospace(13.0));
-        s.spacing.item_spacing = egui::vec2(8.0, 8.0);
-        s.spacing.button_padding = egui::vec2(10.0, 5.0);
-        s.spacing.interact_size.y = 28.0;
-    });
 }
 
 /// Open the window and run until it is closed.
@@ -419,7 +786,7 @@ pub fn run() -> ExitCode {
         viewport: egui::ViewportBuilder::default()
             .with_title("tenfold")
             .with_inner_size([980.0, 720.0])
-            .with_min_inner_size([760.0, 520.0]),
+            .with_min_inner_size([560.0, 400.0]),
         ..eframe::NativeOptions::default()
     };
     let env = Env::detect();

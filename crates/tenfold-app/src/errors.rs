@@ -19,16 +19,53 @@ pub enum Activity {
 }
 
 impl Activity {
-    fn doing(self) -> &'static str {
+    /// The task, to finish a sentence ("Couldn't finish the download").
+    fn task(self) -> &'static str {
         match self {
-            Activity::Pack => "Packing",
-            Activity::Clean => "Cleaning the store",
-            Activity::Share => "Sharing",
-            Activity::CheckLink => "Checking the link",
-            Activity::Download => "The download",
-            Activity::Install => "Installing",
-            Activity::Verify => "Checking the store",
-            Activity::Delete => "Deleting the download",
+            Activity::Pack => "preparing the game",
+            Activity::Clean => "making the new copy",
+            Activity::Share => "sharing",
+            Activity::CheckLink => "checking the link",
+            Activity::Download => "the download",
+            Activity::Install => "the installation",
+            Activity::Verify => "the check",
+            Activity::Delete => "deleting the download",
+        }
+    }
+
+    /// What a stop means for this task: a heading and what to do. Only tasks that pick
+    /// up where they stopped promise to.
+    fn stopped(self) -> (&'static str, &'static str) {
+        match self {
+            Activity::Pack => (
+                "Preparation stopped",
+                "The unfinished copy was removed. Start again when you're ready.",
+            ),
+            Activity::Clean => (
+                "Making the new copy stopped",
+                "The unfinished copy was removed. Start again when you're ready.",
+            ),
+            Activity::Share => ("Sharing stopped", "Start sharing again to make a new link."),
+            Activity::CheckLink => (
+                "Link check stopped",
+                "Check the link again when you're ready.",
+            ),
+            Activity::Download => (
+                "Download paused",
+                "Resume when you're ready. The files already downloaded are kept.",
+            ),
+            Activity::Install => (
+                "Installation stopped",
+                "Files already installed are still there. Continue to finish the installation.",
+            ),
+            Activity::Verify => (
+                "Check stopped",
+                "Run the check again to get a complete result.",
+            ),
+            Activity::Delete => (
+                "Deleting stopped",
+                "Some downloaded files may remain. Try again to finish.",
+            ),
         }
     }
 }
@@ -97,19 +134,16 @@ pub fn explain(err: &anyhow::Error, during: Activity) -> Explained {
 }
 
 fn classify(err: &anyhow::Error, during: Activity, detail: &str) -> (Kind, String, &'static str) {
-    let doing = during.doing();
+    let task = during.task();
     if is_cancelled(err) {
-        return (
-            Kind::Cancelled,
-            format!("{doing} was stopped."),
-            "Start it again when you are ready; it continues where it left off.",
-        );
+        let (summary, next) = during.stopped();
+        return (Kind::Cancelled, summary.to_string(), next);
     }
     if err.downcast_ref::<Panicked>().is_some() {
         return (
             Kind::Internal,
-            format!("{doing} stopped because of a problem inside this app."),
-            "Try again. If it happens again, copy the details below and send them to whoever gave you the app.",
+            format!("tenfold couldn't finish {task}"),
+            "Try again. If it happens again, copy the technical details and send them to the person who gave you tenfold.",
         );
     }
     if let Some(e) = io_error(err) {
@@ -118,23 +152,23 @@ fn classify(err: &anyhow::Error, during: Activity, detail: &str) -> (Kind, Strin
             (io::ErrorKind::StorageFull, _) | (_, Some(39 | 112)) => {
                 return (
                     Kind::DiskFull,
-                    "The drive is full.".to_string(),
-                    "Free up space on that drive (or pick a folder on another drive), then start again. What is done so far is kept.",
+                    "The drive ran out of space".to_string(),
+                    "Free up space or choose another drive, then try again.",
                 );
             }
             // ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION.
             (_, Some(32 | 33)) => {
                 return (
                     Kind::InUse,
-                    "A file is in use by another program.".to_string(),
-                    "Close the game, its launcher (Steam) and any program using these files, then start again.",
+                    "Another program is using a file".to_string(),
+                    "Close the game and its launcher, then try again.",
                 );
             }
             (io::ErrorKind::PermissionDenied, _) => {
                 return (
                     Kind::AccessDenied,
-                    "Windows did not allow access to a file or folder.".to_string(),
-                    "Close the game and its launcher, or choose a folder in your own user folder (for example Documents), then start again.",
+                    "Windows blocked access to this folder".to_string(),
+                    "Close the game and its launcher. Check that you can access the folder, or choose another one.",
                 );
             }
             _ => {}
@@ -143,8 +177,13 @@ fn classify(err: &anyhow::Error, during: Activity, detail: &str) -> (Kind, Strin
     if tenfold_share::gave_up(err) {
         return (
             Kind::Network,
-            "The connection keeps failing.".to_string(),
-            "Check your internet connection. The download picks up where it stopped; nothing is lost.",
+            "Connection interrupted".to_string(),
+            match during {
+                Activity::Download => {
+                    "tenfold will try again automatically. Check your internet connection if this continues."
+                }
+                _ => "Check your internet connection, then try again.",
+            },
         );
     }
     let lower = detail.to_ascii_lowercase();
@@ -155,47 +194,53 @@ fn classify(err: &anyhow::Error, during: Activity, detail: &str) -> (Kind, Strin
         {
             return (
                 Kind::LinkGone,
-                "The link does not work any more.".to_string(),
-                "Links only work while the sender's app is sharing, and each sharing session has a new link. Ask for a fresh link and paste it here; what you downloaded so far is kept.",
+                "This link is no longer working".to_string(),
+                "Ask your friend to start sharing and send a new link. Paste it here and keep the same download folder.",
             );
         }
         if lower.contains("manifest at") {
             return (
                 Kind::LinkGone,
-                "The link does not lead to a game shared with tenfold.".to_string(),
-                "Copy the whole link again from the message you were sent and paste it here.",
+                "This isn't a tenfold game link".to_string(),
+                "Copy the entire link your friend sent you and try again.",
             );
         }
     }
     if err.downcast_ref::<NotAStore>().is_some() {
         return (
             Kind::NotAStore,
-            "That folder is not a complete tenfold store.".to_string(),
-            "Choose the folder you downloaded into (it holds manifest.json and a packs folder). If the download did not finish, finish it on the Download screen first.",
+            "This folder doesn't contain a complete game copy".to_string(),
+            "Choose the folder you downloaded or prepared. If the download isn't finished, continue it first.",
         );
     }
     if during == Activity::Share && lower.contains("manifest") {
         return (
             Kind::StaleManifest,
-            "The store's file list (manifest.json) is missing or out of date.".to_string(),
-            "Use \"Update file list\" below, then start sharing again.",
+            "The file list needs updating".to_string(),
+            "Choose Update file list, then start sharing again.",
         );
     }
     if lower.contains("blake3") || lower.contains("corrupt") || lower.contains("checksum") {
-        return (
-            Kind::Damaged,
-            "Some data is damaged.".to_string(),
-            match during {
-                Activity::Install => "Download the game again (the Download screen keeps the good parts and fetches only what is needed), then try again.",
-                Activity::Verify => "If you downloaded this store, download it again: the Download screen keeps the good parts and fetches only what is needed. If you packed it, pack the game again.",
-                _ => "Start again. If it keeps happening, the drive may be failing.",
-            },
-        );
+        let (summary, next) = match during {
+            Activity::Install => (
+                "Some downloaded files are damaged",
+                "Download again using the same folder. tenfold can reuse the good files. Then install again.",
+            ),
+            Activity::Verify => (
+                "Some files are damaged",
+                "If you downloaded this copy, download it again. If you made it, prepare a new copy.",
+            ),
+            _ => (
+                "Some files couldn't be read correctly",
+                "Try again. If the problem continues, check the original files and drive.",
+            ),
+        };
+        return (Kind::Damaged, summary.to_string(), next);
     }
     (
         Kind::Other,
-        format!("{doing} stopped because of an error."),
-        "Try again. If it happens again, copy the details below and send them to whoever gave you the app.",
+        format!("Couldn't finish {task}"),
+        "Try again. If the problem continues, copy the technical details for help.",
     )
 }
 

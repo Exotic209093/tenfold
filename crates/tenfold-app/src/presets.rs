@@ -40,14 +40,14 @@ impl Preset {
     /// What it costs, in a sentence.
     pub fn cost(self) -> &'static str {
         match self {
-            Preset::Fast => "Quickest to pack. The biggest download.",
+            Preset::Fast => "Fastest to prepare. Your friend downloads more.",
             Preset::Balanced => {
-                "A smaller download. Packing takes many times longer than Fast; \
-                 installing is just as quick."
+                "A smaller download. Takes much longer to prepare than Fast. Installation \
+                 is about as quick."
             }
             Preset::Smallest => {
-                "The smallest download, but by far the slowest to pack (expect hours for \
-                 a large game), and installing is many times slower too."
+                "Smallest download. Large games can take hours to prepare. Installation is \
+                 much slower too."
             }
         }
     }
