@@ -24,25 +24,25 @@ pub struct Suggestion {
 const FOLDERS: &[(&str, &str)] = &[
     (
         "Saved",
-        "Unreal Engine's folder for your saves, settings, logs and crash reports",
+        "Unreal Engine saves, settings, logs and crash reports",
     ),
-    ("SaveGames", "saved games"),
-    ("Logs", "log files"),
-    ("Log", "log files"),
-    ("Crashes", "crash reports"),
-    ("CrashDumps", "crash reports"),
-    ("CrashReports", "crash reports"),
-    ("DerivedDataCache", "a cache the game rebuilds"),
-    ("ShaderCache", "a cache the game rebuilds"),
-    ("Cache", "a cache the game usually rebuilds"),
-    ("webcache", "a cache the game rebuilds"),
+    ("SaveGames", "Saved games"),
+    ("Logs", "Activity logs"),
+    ("Log", "Activity logs"),
+    ("Crashes", "Crash information"),
+    ("CrashDumps", "Crash information"),
+    ("CrashReports", "Crash information"),
+    ("DerivedDataCache", "Temporary files the game recreates"),
+    ("ShaderCache", "Temporary files the game recreates"),
+    ("Cache", "Temporary files the game usually recreates"),
+    ("webcache", "Temporary files the game recreates"),
 ];
 
 /// File extensions (any case) and why they are suggested; matched in any folder.
 const EXTENSIONS: &[(&str, &str)] = &[
-    ("log", "log files"),
-    ("dmp", "crash dumps"),
-    ("mdmp", "crash dumps"),
+    ("log", "Activity logs"),
+    ("dmp", "Crash information"),
+    ("mdmp", "Crash information"),
 ];
 
 /// Suggestions for a folder holding `files` (relative paths with `/`, and sizes),
@@ -143,6 +143,20 @@ pub fn add_pattern(text: &mut String, pattern: &str) {
     text.push('\n');
 }
 
+/// Remove every line of `text` that is `pattern` (an undo of [`add_pattern`]; other
+/// lines, comments and blank lines stay as they are).
+pub fn remove_pattern(text: &mut String, pattern: &str) {
+    let kept: Vec<&str> = text
+        .lines()
+        .filter(|l| l.trim() != pattern.trim())
+        .collect();
+    let mut out = kept.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    *text = out;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,6 +230,15 @@ mod tests {
         let mut t = String::new();
         add_pattern(&mut t, "x");
         assert_eq!(t, "x\n");
+        let mut t = String::from("a\n# keep\nb\n  b \nc");
+        remove_pattern(&mut t, "b");
+        assert_eq!(t, "a\n# keep\nc\n");
+        remove_pattern(&mut t, "a");
+        remove_pattern(&mut t, "c");
+        assert_eq!(patterns(&t), Vec::<String>::new());
+        let mut t = String::from("x\n");
+        remove_pattern(&mut t, "x");
+        assert_eq!(t, "");
     }
 
     #[test]

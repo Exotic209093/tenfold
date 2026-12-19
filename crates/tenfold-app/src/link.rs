@@ -20,15 +20,20 @@ pub enum LinkError {
 impl fmt::Display for LinkError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            LinkError::Empty => write!(f, "Paste the link you were sent."),
+            // A heading sentence, then what to do (the window shows them as such).
+            LinkError::Empty => write!(
+                f,
+                "Paste a download link. Copy the link from your friend's message and paste it here."
+            ),
             LinkError::NotALink => write!(
                 f,
-                "That does not look like a link. It should start with https:// \
-                 (copy it again from the message you were sent)."
+                "That doesn't look like a download link. Copy the whole link from your \
+                 friend's message and try again."
             ),
             LinkError::Scheme(s) => write!(
                 f,
-                "Links starting with {s}: cannot be used. It should start with https://"
+                "This type of link isn't supported. Use the web link your friend sent you: \
+                 it starts with https:// or http://, not {s}:."
             ),
         }
     }

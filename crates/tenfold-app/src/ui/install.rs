@@ -1,16 +1,18 @@
 //! Install: restore a downloaded store into the game's folder, with the Steam library
 //! found from Steam's own records, a free-space check before starting, resume, and a
-//! plain summary with the next step.
+//! plain summary with the next step in the game's launcher.
 
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, RichText, Ui};
 use tenfold_store::RestoreReport;
 
-use super::widgets::{self, Field, Picker};
-use super::{path_of, Env};
-use crate::errors::Activity;
+use super::theme::{palette, semibold, size};
+use super::widgets::{self, Field, Look, Picker, Report, Steps, Tone};
+use super::{path_of, Env, Screen};
+use crate::errors::{Activity, Kind};
 use crate::format;
+use crate::icons::Icon;
 use crate::job::Op;
 use crate::ops::{self, Deleted, StoreInfo};
 use crate::space::{self, Need};
@@ -25,6 +27,18 @@ pub struct Inspected {
     pub libraries: Vec<Library>,
     /// (library, app) whose folder matches the store.
     pub best: Option<(usize, usize)>,
+}
+
+impl Inspected {
+    /// The Steam game installed in `dest`, if any.
+    fn game_in(&self, dest: &str) -> Option<&str> {
+        self.libraries.iter().find_map(|lib| {
+            lib.apps
+                .iter()
+                .find(|a| lib.game_dir(a).display().to_string() == dest)
+                .map(|a| a.name.as_str())
+        })
+    }
 }
 
 /// Room needed in the chosen destination.
@@ -46,11 +60,21 @@ pub struct InstallScreen {
     pub run: Op<(RestoreReport, PathBuf)>,
     delete: Op<(Deleted, PathBuf)>,
     confirm_delete: bool,
+    /// The confirmation just opened (its safe choice takes the keyboard once).
+    confirm_fresh: bool,
     /// The downloaded store just deleted, to report once.
     deleted: Option<PathBuf>,
     show_detail: bool,
     /// The destination was filled in from the Steam match (so a new match may replace it).
     dest_auto: bool,
+    /// The running install's latest progress (read once per frame).
+    progress: Option<Report>,
+    /// The downloaded copy's folder field is open for changing.
+    edit_store: bool,
+    /// Space checks started so far.
+    space_checks: u32,
+    /// The failed install's full drive already dropped the old space figures.
+    space_dropped: bool,
 }
 
 impl InstallScreen {
@@ -63,6 +87,7 @@ impl InstallScreen {
         self.space = Op::Idle;
         self.run = Op::Idle;
         self.delete = Op::Idle;
+        self.edit_store = false;
     }
 
     pub fn running(&self) -> bool {
@@ -80,6 +105,11 @@ impl InstallScreen {
         self.run.cancel();
     }
 
+    /// How many free-space checks have started (a new one runs after a full drive).
+    pub fn space_checks(&self) -> u32 {
+        self.space_checks
+    }
+
     /// The downloaded store that was just deleted (once).
     pub fn take_deleted(&mut self) -> Option<PathBuf> {
         self.deleted.take()
@@ -92,10 +122,56 @@ impl InstallScreen {
         self.space = Op::Idle;
     }
 
+    /// A number for the state (the window scrolls to the top when it changes).
+    pub fn state(&self) -> u8 {
+        match (&self.run, &self.inspect) {
+            (Op::Running(_), _) => 3,
+            (Op::Done(_), _) => 4,
+            (Op::Failed(_), _) => 5,
+            (Op::Cancelled, _) => 6,
+            (_, Op::Failed(_)) => 1,
+            _ => 0,
+        }
+    }
+
+    /// What installing is doing, for the navigation.
+    pub fn status(&self) -> Option<String> {
+        match &self.run {
+            Op::Running(job) if job.cancelling() => Some("Stopping…".into()),
+            Op::Running(_) => Some(
+                match self
+                    .progress
+                    .as_ref()
+                    .and_then(|(p, _, _)| widgets::short_percent(p))
+                {
+                    Some(pct) => format!("Installing · {pct}%"),
+                    None => "Installing".into(),
+                },
+            ),
+            _ if self.delete.running() => Some("Deleting download…".into()),
+            _ => None,
+        }
+    }
+
     pub fn tick(&mut self, env: &Env) {
         self.inspect.tick(Activity::Install);
         self.space.tick(Activity::Install);
         self.run.tick(Activity::Install);
+        self.progress = match &mut self.run {
+            Op::Running(job) => job.progress(),
+            _ => None,
+        };
+        // A drive that filled up during the install makes the old space figures wrong:
+        // drop them, so they are measured again before anything is offered.
+        match &self.run {
+            Op::Failed(e) if e.kind == Kind::DiskFull => {
+                if !self.space_dropped {
+                    self.space = Op::Idle;
+                    self.space_dropped = true;
+                }
+            }
+            _ => self.space_dropped = false,
+        }
         if self.delete.tick(Activity::Delete) {
             if let Some((_, store)) = self.delete.done() {
                 self.deleted = Some(store.clone());
@@ -153,6 +229,7 @@ impl InstallScreen {
             if stale && !self.run.running() {
                 let info = i.info.clone();
                 let store = i.store.clone();
+                self.space_checks += 1;
                 self.space.start("install-space", move |_| {
                     Ok(SpaceCheck {
                         need: ops::install_need(&info, &dest),
@@ -166,172 +243,283 @@ impl InstallScreen {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui, picker: &mut Picker, env: &Env) {
-        widgets::header(
+    /// Draw. `here`: the downloaded copy came from this app's Download screen (so the
+    /// step indicator may say the earlier steps are done). Returns a screen to go to.
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        picker: &mut Picker,
+        env: &Env,
+        here: bool,
+    ) -> Option<Screen> {
+        let done = matches!(self.run, Op::Done(_));
+        widgets::steps(
             ui,
-            "Install a game",
-            "Put a downloaded game into your game folder. Files already there that match \
-             are kept, so a stopped install continues where it left off.",
+            &Steps {
+                labels: widgets::FRIEND,
+                current: if done { 3 } else { 2 },
+                current_done: done,
+                earlier_done: here,
+            },
         );
-        let idle = !self.run.running() && !self.delete.running();
-        if widgets::folder_row(
-            ui,
-            picker,
-            Field::InstallStore,
-            "Downloaded game (the folder you downloaded into)",
-            "for example C:\\Users\\you\\Downloads\\tenfold\\game-1a2b3c4d",
-            &mut self.store,
-            idle && !matches!(self.run, Op::Done(_)),
-        ) {
-            self.inspect = Op::Idle;
-            self.space = Op::Idle;
-        }
-        match &self.inspect {
-            Op::Running(_) => widgets::progress(ui, None, "Reading the downloaded game…"),
+        ui.add_space(20.0);
+        let (title, about) = match &self.run {
+            Op::Running(_) => (
+                "Installing the game",
+                "You can keep using tenfold while the game installs.",
+            ),
+            Op::Done(_) => ("Install a game", "One last step in your game launcher."),
+            _ => (
+                "Choose where to install",
+                "Choose the folder where the game should be installed.",
+            ),
+        };
+        widgets::header(ui, title, about);
+        let mut go = None;
+        let finished = self.run.done().cloned();
+        let running = self.run.running();
+        widgets::card(ui, |ui| match finished {
+            Some((r, dest)) => go = self.done_ui(ui, &r, &dest, env),
+            None if running => self.running_ui(ui),
+            None => self.setup_ui(ui, picker, env),
+        });
+        self.delete_dialog(ui);
+        go
+    }
+
+    fn setup_ui(&mut self, ui: &mut Ui, picker: &mut Picker, env: &Env) {
+        let pal = palette(ui);
+        match &self.run {
             Op::Failed(e) => {
                 let e = e.clone();
                 widgets::error(ui, &e, &mut self.show_detail);
-                return;
+                ui.add_space(widgets::SMALL_GAP);
             }
-            Op::Done(i) => {
-                ui.label(
-                    RichText::new(format!(
-                        "{} to install ({})",
-                        format::bytes(i.info.bytes),
-                        format::files(i.info.files.len() as u64)
-                    ))
-                    .weak(),
-                );
+            Op::Cancelled => {
+                widgets::status(ui, Tone::Info, "Installation stopped", |ui| {
+                    widgets::body2(
+                        ui,
+                        "Files already installed are still there. Continue to finish the installation.",
+                    );
+                });
+                ui.add_space(widgets::SMALL_GAP);
             }
             _ => {}
         }
-        ui.add_space(widgets::GAP);
 
-        // Destination, with Steam's libraries and games to choose from.
+        // The downloaded copy: a summary once known, the folder field otherwise.
+        let known = matches!(self.inspect, Op::Done(_) | Op::Running(_));
+        if self.edit_store || !known || path_of(&self.store).is_none() {
+            if widgets::folder_row(
+                ui,
+                picker,
+                Field::InstallStore,
+                "Downloaded copy",
+                "Choose the folder you downloaded into",
+                &mut self.store,
+                true,
+            ) {
+                self.inspect = Op::Idle;
+                self.space = Op::Idle;
+            }
+        } else {
+            let name = path_of(&self.store)
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .unwrap_or_default();
+            let text = match &self.inspect {
+                Op::Done(i) => format!("{name} · {}", format::bytes(i.info.bytes)),
+                _ => name,
+            };
+            if widgets::folder_summary(ui, "Downloaded copy", &text, true) {
+                self.edit_store = true;
+            }
+        }
+        match &self.inspect {
+            Op::Running(_) => {
+                widgets::working(ui, "Reading the downloaded game…");
+                return;
+            }
+            Op::Failed(e) => {
+                let e = e.clone();
+                ui.add_space(8.0);
+                let mut choose = false;
+                widgets::error_with(ui, &e, &mut self.show_detail, |ui| {
+                    choose = widgets::secondary(ui, "Choose download folder", true);
+                });
+                if choose {
+                    self.edit_store = true;
+                    picker.open(Field::InstallStore, "Downloaded copy", &self.store);
+                }
+                return;
+            }
+            Op::Done(_) => {}
+            _ => return,
+        }
+        ui.add_space(widgets::SMALL_GAP);
+
+        // Where it goes.
+        widgets::section(ui, "Install location");
+        ui.add_space(4.0);
         let mut dest_changed = false;
         if let Op::Done(i) = &self.inspect {
             if let Some((li, ai)) = i.best {
-                let lib = &i.libraries[li];
-                ui.label(format!(
-                    "This looks like {}, installed in your Steam library at {}.",
-                    lib.apps[ai].name,
-                    lib.path.display()
-                ));
+                ui.horizontal_wrapped(|ui| {
+                    widgets::icon(ui, Icon::CircleCheck, 20.0, pal.success);
+                    ui.label(
+                        RichText::new("Steam found a matching game")
+                            .font(semibold(size::BODY))
+                            .color(pal.success),
+                    );
+                    ui.label(RichText::new("·").color(pal.muted));
+                    ui.label(
+                        RichText::new(&i.libraries[li].apps[ai].name)
+                            .font(semibold(size::BODY))
+                            .color(pal.text),
+                    );
+                });
             } else if env.steam_root.is_none() {
-                ui.label(
-                    RichText::new("Steam was not found on this PC: choose the game's folder.")
-                        .weak(),
+                widgets::body2(ui, "Steam wasn't found. Choose the game's folder below.");
+            } else if !i.libraries.is_empty() {
+                widgets::body2(
+                    ui,
+                    "Steam didn't find this game. Select it from Steam below, or choose its folder.",
                 );
             }
-            if !i.libraries.is_empty() {
-                let current = self.dest.clone();
-                egui::ComboBox::from_label("Choose a Steam game")
-                    .width(ui.available_width() * 0.6)
-                    .selected_text("Steam games on this PC…")
-                    .show_ui(ui, |ui| {
-                        for lib in &i.libraries {
-                            for app in &lib.apps {
-                                let d = lib.game_dir(app).display().to_string();
-                                let text = format!("{}  —  {}", app.name, lib.path.display());
-                                if ui.selectable_label(current == d, text).clicked() {
-                                    self.dest = d;
-                                    dest_changed = true;
-                                }
-                            }
-                        }
-                    });
-            }
+            ui.add_space(4.0);
         }
         if widgets::folder_row(
             ui,
             picker,
             Field::InstallDest,
-            "Install into this folder (the game's folder)",
-            "for example D:\\SteamLibrary\\steamapps\\common\\TheGame",
+            "Game folder",
+            r"for example D:\SteamLibrary\steamapps\common\TheGame",
             &mut self.dest,
-            idle && !matches!(self.run, Op::Done(_)),
+            true,
         ) {
             dest_changed = true;
+        }
+        if let Op::Done(i) = &self.inspect {
+            if !i.libraries.is_empty() {
+                let label = if i.best.is_some() {
+                    "Choose another Steam game"
+                } else {
+                    "Select a game from Steam"
+                };
+                let selected = i
+                    .game_in(&self.dest)
+                    .unwrap_or("Select a game from Steam")
+                    .to_string();
+                let current = self.dest.clone();
+                ui.horizontal_wrapped(|ui| {
+                    ui.set_min_height(40.0);
+                    let l = widgets::field_label(ui, label);
+                    let combo = egui::ComboBox::from_id_salt("steam-games")
+                        .width(ui.available_width().clamp(160.0, 320.0))
+                        .height(320.0)
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
+                            for lib in &i.libraries {
+                                for app in &lib.apps {
+                                    let d = lib.game_dir(app).display().to_string();
+                                    let text = format!("{}  —  {}", app.name, lib.path.display());
+                                    if ui.selectable_label(current == d, text).clicked() {
+                                        self.dest = d;
+                                        dest_changed = true;
+                                    }
+                                }
+                            }
+                        });
+                    combo.response.labelled_by(l.id);
+                });
+            }
         }
         if dest_changed {
             self.dest_auto = false;
             self.space = Op::Idle;
         }
-        ui.add_space(widgets::GAP);
+        ui.add_space(widgets::SMALL_GAP);
 
-        match &mut self.run {
-            Op::Running(job) => {
-                let p = job.progress();
-                let cancelling = job.cancelling();
-                widgets::progress(ui, p.as_ref(), "Starting…");
-                ui.add_space(widgets::GAP);
-                if cancelling {
-                    widgets::progress(ui, None, "Stopping…");
-                } else if widgets::secondary(ui, "Stop", true) {
-                    self.run.cancel();
-                }
-                return;
-            }
-            Op::Done((r, dest)) => {
-                let (r, dest) = (r.clone(), dest.clone());
-                self.summary(ui, &r, &dest, env);
-                return;
-            }
-            Op::Failed(e) => {
-                let e = e.clone();
-                widgets::error(ui, &e, &mut self.show_detail);
-                ui.add_space(widgets::GAP);
-            }
-            Op::Cancelled => {
-                widgets::info(ui, |ui| {
-                    ui.label("Stopped. What was installed is kept; Install continues from there.");
-                });
-                ui.add_space(widgets::GAP);
-            }
-            Op::Idle => {}
-        }
-
-        // Space and the go button.
+        // Room for it, and the go button.
         let mut can_start = false;
         match &self.space {
-            Op::Running(_) => widgets::progress(ui, None, "Checking free space…"),
+            Op::Running(_) => widgets::working(ui, "Checking space on this drive…"),
             Op::Done(s) => {
+                let drive = format::drive(&s.dest).unwrap_or_else(|| "this drive".into());
+                let files = match &self.inspect {
+                    Op::Done(i) => format!(" · {}", format::files(i.info.files.len() as u64)),
+                    _ => String::new(),
+                };
+                let mut rows = vec![(
+                    "Game size",
+                    format!("{}{files}", format::bytes(s.need.total)),
+                )];
+                if s.need.present > 0 {
+                    rows.push(("Files already present", format::bytes(s.need.present)));
+                }
+                rows.push(("Space needed", format::bytes(s.need.required)));
+                let free_label = format!("Free on {drive}");
+                rows.push((
+                    free_label.as_str(),
+                    s.free
+                        .map_or_else(|| "Couldn't check".to_string(), format::bytes),
+                ));
+                widgets::metrics(ui, &rows);
+                ui.add_space(8.0);
                 let fits = s.free.is_none_or(|f| s.need.fits(f));
-                widgets::info(ui, |ui| {
-                    let mut rows = vec![("Game size", format::bytes(s.need.total))];
-                    if s.need.present > 0 {
-                        rows.push(("Already in place", format::bytes(s.need.present)));
-                        rows.push(("Still to write", format::bytes(s.need.to_write)));
+                match s.free {
+                    Some(_) if fits => {
+                        ui.horizontal(|ui| {
+                            widgets::icon(ui, Icon::CircleCheck, 20.0, pal.success);
+                            ui.label(
+                                RichText::new("Enough space")
+                                    .font(semibold(size::BODY))
+                                    .color(pal.success),
+                            );
+                        });
                     }
-                    rows.push((
-                        "Space needed (with a safety margin)",
-                        format::bytes(s.need.required),
-                    ));
-                    rows.push((
-                        "Free on that drive",
-                        s.free.map_or_else(|| "unknown".to_string(), format::bytes),
-                    ));
-                    widgets::facts(ui, "inst-space", &rows);
-                });
-                ui.add_space(widgets::GAP);
-                if !fits {
-                    widgets::notice(
+                    Some(free) => {
+                        let (required, short) = (s.need.required, s.need.required - free);
+                        let mut again = false;
+                        widgets::status(ui, Tone::Danger, "Not enough space to install", |ui| {
+                            widgets::body2(
+                                ui,
+                                format!(
+                                    "{} needed · {} free. Free up {} or choose another drive. \
+                                     Keep the downloaded copy until installation finishes.",
+                                    format::bytes(required),
+                                    format::bytes(free),
+                                    format::bytes(short)
+                                ),
+                            );
+                            widgets::actions(ui, |ui| {
+                                if widgets::secondary(ui, "Choose another drive", true) {
+                                    picker.open(Field::InstallDest, "Game folder", &self.dest);
+                                }
+                                again = widgets::secondary(ui, "Check space again", true);
+                            });
+                        });
+                        if again {
+                            self.space = Op::Idle;
+                            return;
+                        }
+                    }
+                    None => {
+                        widgets::status(ui, Tone::Warning, "Couldn't check free space", |ui| {
+                            widgets::body2(
+                                ui,
+                                "Windows couldn't tell tenfold how much space is free. Check the \
+                                 drive before continuing.",
+                            );
+                        });
+                    }
+                }
+                if fits && s.has_files {
+                    ui.add_space(4.0);
+                    widgets::helper(
                         ui,
-                        &format!(
-                            "Not enough free space: installing needs {}, and {} is free on that drive. \
-                             Free up space (for example by deleting the downloaded copy after moving it \
-                             to another drive) or choose another drive.",
-                            format::bytes(s.need.required),
-                            format::bytes(s.free.unwrap_or(0))
-                        ),
+                        "Matching files will be kept. Different game files will be replaced. \
+                         Other files will be left alone.",
                     );
-                    ui.add_space(widgets::GAP);
-                } else if s.has_files {
-                    ui.label(
-                        "This folder already has files. Game files that match are kept, the rest \
-                         are written, and other files in the folder are left alone.",
-                    );
-                    ui.add_space(widgets::GAP);
                 }
                 can_start = fits;
             }
@@ -341,12 +529,13 @@ impl InstallScreen {
             }
             _ => {}
         }
+        ui.add_space(widgets::SMALL_GAP);
         let label = if matches!(self.run, Op::Failed(_) | Op::Cancelled) {
             "Continue installing"
         } else {
             "Install now"
         };
-        if widgets::primary(ui, label, can_start && idle) {
+        if widgets::primary(ui, label, can_start) {
             if let (Some(store), Some(dest)) = (path_of(&self.store), path_of(&self.dest)) {
                 self.show_detail = false;
                 self.run.start("install", move |s| {
@@ -355,104 +544,254 @@ impl InstallScreen {
                 });
             }
         }
+        if path_of(&self.dest).is_none() {
+            widgets::helper(ui, "Choose the game's folder first.");
+        }
     }
 
-    fn summary(&mut self, ui: &mut Ui, r: &RestoreReport, dest: &Path, env: &Env) {
+    fn running_ui(&mut self, ui: &mut Ui) {
+        let Op::Running(job) = &self.run else {
+            return;
+        };
+        let cancelling = job.cancelling();
+        widgets::progress(ui, None, self.progress.as_ref(), "Starting installation…");
+        ui.add_space(widgets::SMALL_GAP);
+        widgets::field_label(ui, "Installing to");
+        ui.add(
+            egui::Label::new(RichText::new(self.dest.trim()).color(palette(ui).text))
+                .wrap()
+                .selectable(true),
+        );
+        ui.add_space(widgets::SMALL_GAP);
+        if cancelling {
+            widgets::working(ui, "Stopping installation…");
+        } else if widgets::secondary(ui, "Stop installation", true) {
+            self.run.cancel();
+        }
+        widgets::helper(
+            ui,
+            "If you stop, the files already installed stay. Continue later to finish.",
+        );
+        if let Some(c) = self
+            .progress
+            .as_ref()
+            .and_then(|(p, _, _)| p.current.clone())
+        {
+            widgets::disclosure(ui, "inst-run", "Installation details", None, |ui| {
+                widgets::field_label(ui, "Current file");
+                ui.label(RichText::new(c).monospace());
+            });
+        }
+    }
+
+    fn done_ui(
+        &mut self,
+        ui: &mut Ui,
+        r: &RestoreReport,
+        dest: &Path,
+        env: &Env,
+    ) -> Option<Screen> {
+        let pal = palette(ui);
+        let mut go = None;
         let in_steam = env.steam_root.is_some()
             && dest
                 .to_string_lossy()
                 .to_ascii_lowercase()
                 .contains("steamapps");
-        widgets::success(ui, "The game is installed", |ui| {
-            let mut rows = vec![
-                ("Folder", dest.display().to_string()),
-                (
-                    "Game",
-                    format!("{} ({})", format::bytes(r.bytes), format::files(r.files)),
-                ),
-                (
-                    "Written",
-                    format!(
-                        "{} ({})",
-                        format::files(r.written),
-                        format::bytes(r.written_bytes)
-                    ),
-                ),
-            ];
-            if r.skipped > 0 {
-                rows.push(("Already correct", format::files(r.skipped)));
+        widgets::result_heading(ui, Icon::CircleCheck, pal.success, "Game installed");
+        ui.add_space(4.0);
+        if let Op::Done(i) = &self.inspect {
+            if let Some(name) = i.game_in(&dest.display().to_string()) {
+                ui.label(
+                    RichText::new(name)
+                        .font(semibold(size::SECTION))
+                        .color(pal.text),
+                );
             }
-            if r.replaced > 0 {
-                rows.push(("Replaced", format::files(r.replaced)));
-            }
-            widgets::facts(ui, "inst-done", &rows);
-        });
+        }
+        ui.add(
+            egui::Label::new(RichText::new(dest.display().to_string()).color(pal.text2))
+                .wrap()
+                .selectable(true),
+        );
         ui.add_space(widgets::GAP);
-        widgets::section(ui, "Next step");
         if in_steam {
-            ui.label(
-                "Open Steam, right-click the game in your Library, choose Properties, then \
-                 Installed Files, then \"Verify integrity of game files\". Steam checks every \
-                 file and fixes anything that differs, then the game is ready to play.",
+            widgets::section(ui, "Finish in Steam");
+            for line in [
+                "1. Right-click the game in your Steam Library.",
+                "2. Choose Properties → Installed Files.",
+                "3. Choose Verify integrity of game files.",
+            ] {
+                ui.label(RichText::new(line).color(pal.text));
+            }
+            widgets::helper(
+                ui,
+                "Steam checks the files and fixes anything that differs.",
             );
         } else {
-            ui.label(
-                "Open the game's launcher. If it has a \"verify\" or \"repair\" option, run it \
-                 once so the launcher checks the files; then play.",
+            widgets::section(ui, "Finish in your game launcher");
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Open the game's launcher. If it offers Verify or Repair, run it once to \
+                         check the installation.",
+                    )
+                    .color(pal.text),
+                )
+                .wrap(),
             );
         }
-        ui.add_space(widgets::GAP);
+        ui.add_space(widgets::SMALL_GAP);
+        if widgets::primary(ui, "Done", !self.delete.running()) {
+            go = Some(Screen::Home);
+        }
+        ui.add_space(8.0);
+        widgets::disclosure(ui, "inst-done", "Installation details", None, |ui| {
+            let mut rows = vec![(
+                "Files installed",
+                format!(
+                    "{} · {}",
+                    format::files(r.written),
+                    format::bytes(r.written_bytes)
+                ),
+            )];
+            if r.skipped > 0 {
+                rows.push(("Matching files kept", format::files(r.skipped)));
+            }
+            if r.replaced > 0 {
+                rows.push(("Files replaced", format::files(r.replaced)));
+            }
+            rows.push((
+                "Game",
+                format!("{} · {}", format::files(r.files), format::bytes(r.bytes)),
+            ));
+            widgets::facts(ui, &rows);
+        });
+        ui.add_space(widgets::SMALL_GAP);
+        ui.separator();
+        ui.add_space(widgets::SMALL_GAP);
 
         // Deleting the downloaded copy: offered, never done without asking.
+        widgets::section(ui, "Free up space");
         match &self.delete {
             Op::Done((d, _)) => {
-                ui.label(format!(
-                    "Deleted the downloaded copy ({} freed).",
-                    format::bytes(d.bytes)
-                ));
+                ui.horizontal(|ui| {
+                    widgets::icon(ui, Icon::CircleCheck, 18.0, pal.success);
+                    ui.label(
+                        RichText::new(format!(
+                            "Download deleted. {} freed.",
+                            format::bytes(d.bytes)
+                        ))
+                        .color(pal.text),
+                    );
+                });
             }
-            Op::Running(_) => widgets::progress(ui, None, "Deleting the downloaded copy…"),
+            Op::Running(_) => widgets::working(ui, "Deleting download…"),
             Op::Failed(e) => {
                 let e = e.clone();
-                widgets::error(ui, &e, &mut self.show_detail);
+                widgets::error_as(
+                    ui,
+                    Tone::Danger,
+                    "The game is installed, but tenfold couldn't finish deleting the download",
+                    &e,
+                    &mut self.show_detail,
+                    |_| {},
+                );
             }
             _ => {
                 let size = match &self.inspect {
                     Op::Done(i) if i.store_bytes > 0 => {
-                        format!(" ({})", format::bytes(i.store_bytes))
+                        format!("{} ", format::bytes(i.store_bytes))
                     }
                     _ => String::new(),
                 };
-                ui.label(
-                    RichText::new(format!(
-                        "The downloaded copy{size} is no longer needed to play. Keep it if you \
-                         may want to install again; delete it to free the space."
-                    ))
-                    .weak(),
+                widgets::body2(
+                    ui,
+                    format!(
+                        "Keep the {size}download if you may install again. Delete it to free up space."
+                    ),
                 );
-                if self.confirm_delete {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Delete the downloaded copy?").strong());
-                        if widgets::secondary(ui, "Yes, delete it", true) {
-                            self.confirm_delete = false;
-                            if let Some(store) = path_of(&self.store) {
-                                self.delete.start("delete-download", move |_| {
-                                    Ok((ops::delete_download(&store)?, store))
-                                });
-                            }
-                        }
-                        if widgets::secondary(ui, "No, keep it", true) {
-                            self.confirm_delete = false;
-                        }
-                    });
-                } else if widgets::secondary(ui, "Delete the downloaded copy…", true) {
+                if widgets::action(
+                    ui,
+                    Look::Secondary,
+                    "Delete downloaded copy…",
+                    None,
+                    None,
+                    !self.confirm_delete,
+                )
+                .clicked()
+                {
                     self.confirm_delete = true;
+                    self.confirm_fresh = true;
                 }
             }
         }
-        ui.add_space(widgets::GAP);
-        if widgets::secondary(ui, "Install another game", true) {
+        ui.add_space(widgets::SMALL_GAP);
+        if !self.delete.running() && widgets::text_button(ui, "Install another game") {
             *self = InstallScreen::default();
+        }
+        go
+    }
+
+    /// "Delete this download?" with keeping it as the default (and on Escape).
+    fn delete_dialog(&mut self, ui: &mut Ui) {
+        if !self.confirm_delete {
+            return;
+        }
+        let path = self.store.trim().to_string();
+        let fresh = std::mem::take(&mut self.confirm_fresh);
+        let ctx = ui.ctx().clone();
+        let r = egui::Modal::new(egui::Id::unique("confirm-delete"))
+            .frame(widgets::dialog_frame(&ctx))
+            .show(&ctx, |ui| {
+                let p = palette(ui);
+                ui.set_width(460.0_f32.min(ctx.content_rect().width() - 64.0));
+                ui.label(
+                    RichText::new("Delete this download?")
+                        .font(semibold(size::RESULT))
+                        .color(p.text),
+                );
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                        "This removes the downloaded copy from {path}. Your installed game stays \
+                         where it is."
+                    ))
+                        .color(p.text2),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(16.0);
+                widgets::actions(ui, |ui| {
+                    let keep =
+                        widgets::action(ui, Look::Primary, "Keep download", None, None, true);
+                    if fresh {
+                        keep.request_focus();
+                    }
+                    let delete =
+                        widgets::action(ui, Look::Danger, "Delete download", None, None, true);
+                    if keep.clicked() {
+                        Some(false)
+                    } else if delete.clicked() {
+                        Some(true)
+                    } else {
+                        None
+                    }
+                })
+            });
+        match r.inner {
+            Some(true) => {
+                self.confirm_delete = false;
+                if let Some(store) = path_of(&self.store) {
+                    self.delete.start("delete-download", move |_| {
+                        Ok((ops::delete_download(&store)?, store))
+                    });
+                }
+            }
+            Some(false) => self.confirm_delete = false,
+            None if r.should_close() => self.confirm_delete = false,
+            None => {}
         }
     }
 }

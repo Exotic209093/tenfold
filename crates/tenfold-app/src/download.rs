@@ -55,22 +55,27 @@ impl Prepared {
         }
     }
 
-    /// Why the download cannot start in this folder, in plain words.
+    /// Why the download cannot start in this folder, in plain words: a heading
+    /// sentence, then what to do.
     pub fn blocker(&self) -> Option<String> {
         if self.dir.as_os_str().is_empty() {
-            return Some("Choose a folder to download into.".into());
+            return Some(
+                "Choose a download folder. Use the suggested folder or choose an empty one.".into(),
+            );
         }
         if self.folder == FolderState::Other {
             return Some(
-                "That folder already has other files in it. Choose an empty folder (a new one is fine)."
+                "This folder contains other files. Choose a new or empty folder, or the folder \
+                 for this unfinished download."
                     .into(),
             );
         }
         match self.free {
             Some(free) if !self.need.fits(free) => Some(format!(
-                "Not enough free space on that drive: the download needs {} more, and {} is free. Free up space or choose a folder on another drive.",
+                "Not enough space to download. {} needed · {} free. Free up {} or choose another drive.",
                 format::bytes(self.need.required),
-                format::bytes(free)
+                format::bytes(free),
+                format::bytes(self.need.required - free)
             )),
             _ => None,
         }
@@ -155,11 +160,17 @@ impl Download {
         matches!(self.stage, Stage::Checking(_) | Stage::Running { .. })
     }
 
+    /// A download saved when the app closed is being picked up (its link checked
+    /// again), and whether it then goes on by itself (it was not paused).
+    pub fn resuming(&self) -> Option<bool> {
+        self.resuming.as_ref().map(|r| !r.paused)
+    }
+
     /// Check the pasted link (fetch its manifest). Err with a message for a link that
     /// is not one.
     pub fn check(&mut self) -> Result<(), String> {
         if self.busy() {
-            return Err("Already working.".into());
+            return Err("tenfold is already working on this link. Wait for it, or pause or cancel it first.".into());
         }
         self.resuming = None;
         self.begin_check()
@@ -167,7 +178,7 @@ impl Download {
 
     fn begin_check(&mut self) -> Result<(), String> {
         if self.busy() {
-            return Err("Already working.".into());
+            return Err("tenfold is already working on this link. Wait for it, or pause or cancel it first.".into());
         }
         let url = link::manifest_url(&self.link).map_err(|e| e.to_string())?;
         self.checking_url = url.clone();
@@ -232,7 +243,11 @@ impl Download {
             | Stage::Failed {
                 prepared: Some(p), ..
             } => p.clone(),
-            _ => return Err("Check the link first.".into()),
+            _ => {
+                return Err(
+                    "Check your link first. Choose Check link to see the download size.".into(),
+                )
+            }
         };
         // Folder and space may have changed since the check.
         let p = Prepared::new(p.url, p.dir, p.manifest);

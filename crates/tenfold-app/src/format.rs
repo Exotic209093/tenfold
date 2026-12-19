@@ -3,6 +3,7 @@
 //! Sizes use 1024-based units with the labels Windows Explorer and Steam use ("GB"), so
 //! a size here matches the one Explorer shows for the same folder or drive.
 
+use std::path::{Component, Path, Prefix};
 use std::time::Duration;
 
 const UNITS: [&str; 5] = ["KB", "MB", "GB", "TB", "PB"];
@@ -74,6 +75,40 @@ pub fn files(n: u64) -> String {
     }
 }
 
+/// `About 12 min left`, `Less than a minute left`: a time-left estimate, always said as
+/// one.
+pub fn time_left(d: Duration) -> String {
+    if d.as_secs() < 60 {
+        "Less than a minute left".to_string()
+    } else {
+        format!("About {} left", duration(d))
+    }
+}
+
+/// Whole percent of `done` out of `total`, rounded down so that 100 means finished
+/// (99.6% is 99). None without a total.
+pub fn percent(done: u64, total: u64) -> Option<u64> {
+    if total == 0 {
+        return None;
+    }
+    let p = (done.min(total) as u128 * 100 / total as u128) as u64;
+    Some(if done < total { p.min(99) } else { 100 })
+}
+
+/// The drive a path is on, as Windows writes it (`D:`); None for a path that names no
+/// drive (and on other systems).
+pub fn drive(path: &Path) -> Option<String> {
+    match path.components().next()? {
+        Component::Prefix(p) => match p.kind() {
+            Prefix::Disk(d) | Prefix::VerbatimDisk(d) => {
+                Some(format!("{}:", (d as char).to_ascii_uppercase()))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn round3(v: f64) -> f64 {
     if v >= 100.0 {
         v.round()
@@ -142,5 +177,29 @@ mod tests {
         assert_eq!(count(1_234_567), "1,234,567");
         assert_eq!(files(1), "1 file");
         assert_eq!(files(2000), "2,000 files");
+    }
+
+    #[test]
+    fn time_left_and_percent() {
+        let d = Duration::from_secs;
+        assert_eq!(time_left(d(20)), "Less than a minute left");
+        assert_eq!(time_left(d(720)), "About 12 min left");
+        assert_eq!(percent(0, 0), None);
+        assert_eq!(percent(0, 10), Some(0));
+        assert_eq!(percent(996, 1000), Some(99));
+        assert_eq!(percent(999_999, 1_000_000), Some(99));
+        assert_eq!(percent(1000, 1000), Some(100));
+        assert_eq!(percent(2000, 1000), Some(100));
+        assert_eq!(percent(u64::MAX - 1, u64::MAX), Some(99));
+    }
+
+    #[test]
+    fn drives() {
+        assert_eq!(drive(Path::new("relative/folder")), None);
+        if cfg!(windows) {
+            assert_eq!(drive(Path::new(r"d:\Games\x")).as_deref(), Some("D:"));
+            assert_eq!(drive(Path::new(r"\\?\C:\x")).as_deref(), Some("C:"));
+            assert_eq!(drive(Path::new(r"\\server\share\x")), None);
+        }
     }
 }
