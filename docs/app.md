@@ -242,6 +242,12 @@ the default.
   be replaced if they differ* and *Matching files stay as they are. Files outside the
   copy are left alone.* So a stopped install continues where it left off (**Continue
   installing**). If the drive fills up during an install, the space is measured again.
+- Under that folder, **Estimate installation time** (never automatic: *Takes about 10
+  seconds and can slow this PC. Writes and removes a small test file beside the game
+  folder.*) measures for about 10 seconds (**Measuring on this PC…**, **Stop estimate**)
+  and shows a time range only, rounded outward (*About 3–6 min*), with its notes. Another
+  copy or folder drops the estimate; the space verdict and **Install now** do not depend
+  on it.
 - While installing, the destination cannot be changed. **Stop installation** keeps what
   is installed.
 - **Game installed** then **Finish in Steam** (Properties → Installed Files → Verify
@@ -279,6 +285,16 @@ the default.
   All three use 16 MiB blocks. If the game has Unreal Engine packages (`.uasset`,
   `.umap`), **Optimise Unreal Engine textures** (the Unreal texture transform) is
   offered there and on by default.
+- **Estimate preparation time** (never automatic: *Takes about 10 seconds and can slow
+  this PC.*) reads and compresses a sample of the files the copy will hold, for about
+  10 seconds (**Measuring on this PC…**, **Stop estimate**), and shows a range rounded
+  outward with the download size (*About 35–55 min · Estimated download 12–16 GB*), each
+  caveat (*Only a few files were sampled.* or *Only a few samples were measured.*,
+  *Texture processing may add time.*, *Recently used files may read faster.*) and
+  *Repeated data can make this faster and smaller.* Changing the folder, the exclusions,
+  the compression or the texture choice drops the estimate, also one still being
+  measured (a late result is never shown). If measuring fails: **Couldn't estimate the
+  time** *You can still continue.* Stop or failure leaves the form as it was.
 - **Prepare game**. The file list (`manifest.json`) is written at the end, so the copy
   is ready to share: **Ready to share** shows the game files, the download size (and how
   much smaller, when it is) and what was left out. **Create sharing link** goes on.
@@ -554,6 +570,14 @@ range is widened by the spread and number of samples (at least -25%/+30%). Show 
 `CacheMayFlatter`, `WriteNotMeasured`. Duplicate data is not measured (a pack with many
 duplicates is faster and smaller).
 
+The window keeps each screen's estimate in `estimating::Estimator<K>`: `start(key, work)`
+refuses while the same inputs (`PrepareKey`: folder, patterns, kept files and bytes,
+preset, transform; `InstallKey`: copy and exact folder) are being measured; `tick(current
+key)` drops an estimate, finished or under way, whose key is no longer the current one;
+`view()` is Ready, Measuring, Done or Failed (a stopped one is Ready again).
+`estimating::shown(estimate, Task)` gives the line and notes in the window's words
+(`time_range`, `size_range` round outward).
+
 ### Taskbar (`taskbar.rs`, `win_taskbar.rs`)
 
 `taskbar::for_op(&Op<T>, Option<&Progress>)`, `for_download(&Stage, Option<&Progress>)`,
@@ -610,8 +634,16 @@ cargo test --release -p tenfold-app
   AccessKit and the keyboard. `expansion_screenshots` (ignored) renders the new screens
   in both modes at 560 by 400, 800 and wide, and the two docs pictures:
   `TENFOLD_SHOTS=<dir> cargo test --release -p tenfold-app --test ui_expansion
-  expansion_screenshots -- --ignored` (writes under `C:\tmp\tenfold-docs` for neutral
-  paths).
+  expansion_screenshots -- --ignored`. Its fixtures go in a temporary folder, removed
+  afterwards; for pictures whose paths should read neutrally, add
+  `TENFOLD_SHOTS_BASE=<short folder>` and they go in a new folder inside it instead.
+- `tests/ui_patch.rs` (Windows): the screens for after a patch. Estimates: never
+  automatic, measuring with Stop estimate, the range with size and notes on Prepare and
+  without a size on Install, a late result dropped after the compression changes, a
+  result dropped after the exclusions, the texture choice or the install folder change,
+  a failure that leaves the form, the keyboard at 560 by 400. `patch_screenshots`
+  (ignored) renders these states in both modes at 560 by 400 and large
+  (`TENFOLD_SHOTS=<dir>`, fixtures as for `expansion_screenshots`).
 - `tests/icon.rs` (Windows): the committed icon file matches `src/mark.rs`.
 - Screenshots of every screen and state, in dark and light mode, at the normal size,
   narrow (560 points), large, the smallest window (560 by 400, with the menu open) and
