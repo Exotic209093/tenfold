@@ -196,7 +196,7 @@ impl App {
         if self.screen != self.first_screen {
             self.left_first = true;
         }
-        let load = !self.left_first;
+        let load = self.screen == Screen::Settings || !self.left_first;
         if settings_panel(ui, &self.file, load, &mut self.notice_detail) {
             self.retry_saving();
         }

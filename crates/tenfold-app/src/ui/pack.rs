@@ -102,6 +102,11 @@ impl PackScreen {
         self.run.cancel();
     }
 
+    /// The running job's latest progress.
+    pub fn progress(&self) -> Option<&tenfold_store::Progress> {
+        self.progress.as_ref().map(|(p, _, _)| p)
+    }
+
     /// A store just finished (once).
     pub fn finished_store(&mut self) -> Option<PathBuf> {
         self.finished.take()

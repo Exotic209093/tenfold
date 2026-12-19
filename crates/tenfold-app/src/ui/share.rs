@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, RichText, TextEdit, Ui};
 use tenfold_share::serve::ServeStats;
 
+use super::limit::{self, Direction, LimitEditor};
 use super::path_of;
 use super::theme::{palette, semibold, size};
 use super::widgets::{self, Field, Look, Picker, Steps, Tone};
@@ -16,7 +17,7 @@ use crate::eta::Eta;
 use crate::format;
 use crate::icons::Icon;
 use crate::job::Op;
-use crate::ops::{self, Public, Sharing};
+use crate::ops::{self, Public, ShareOptions, Sharing};
 
 /// The command that installs cloudflared.
 const INSTALL_CLOUDFLARED: &str = "winget install Cloudflare.cloudflared";
@@ -41,6 +42,10 @@ pub struct ShareScreen {
     edit_store: bool,
     /// The public link's state and the server's counters, read once per frame.
     seen: Option<(Public, ServeStats)>,
+    /// Upload limit (one handle, shared with the running server) and keep-awake.
+    pub options: ShareOptions,
+    /// The upload speed limit (the app keeps it in step with Settings).
+    pub limit: LimitEditor,
 }
 
 impl ShareScreen {
@@ -59,6 +64,8 @@ impl ShareScreen {
             stopped: false,
             edit_store: false,
             seen: None,
+            options: ShareOptions::default(),
+            limit: LimitEditor::new(Direction::Upload, "share", None),
         }
     }
 
@@ -304,8 +311,10 @@ impl ShareScreen {
                 self.edit_store = false;
                 self.rate.reset();
                 self.started = Instant::now();
-                self.start
-                    .start("share", move |_| Sharing::start(&store, exe.as_deref()));
+                let opts = self.options.clone();
+                self.start.start("share", move |_| {
+                    Sharing::start_with(&store, exe.as_deref(), &opts)
+                });
             }
         }
         if env.cloudflared.is_some() {
@@ -494,7 +503,10 @@ impl ShareScreen {
         if widgets::secondary(ui, "Stop sharing", true) {
             self.stop();
             self.stopped = true;
+            return;
         }
+        ui.add_space(widgets::SMALL_GAP);
+        limit::disclosure(ui, "share-limit", &mut self.limit);
     }
 
     /// A read-only link with its Copy button and, for three seconds after copying, a

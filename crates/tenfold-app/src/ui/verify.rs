@@ -31,6 +31,11 @@ impl VerifyScreen {
         self.run.cancel();
     }
 
+    /// The running check's latest progress.
+    pub fn progress(&self) -> Option<&tenfold_store::Progress> {
+        self.progress.as_ref().map(|(p, _, _)| p)
+    }
+
     pub fn tick(&mut self) {
         self.run.tick(Activity::Verify);
         self.progress = match &mut self.run {

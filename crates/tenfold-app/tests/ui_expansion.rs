@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use common::{assert_installed, make_game, make_steam, wait};
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::Harness;
 use tenfold_app::library::Opening;
 use tenfold_app::ops::{self, PackPlan};
@@ -442,4 +442,463 @@ fn a_failed_save_stays_visible_until_retry_works() {
     assert!(h.state().remembers());
     assert_eq!(Settings::load(&path).preset, Preset::Fast);
     assert!(!h.state_mut().ask_to_close());
+}
+
+// ---------------------------------------------------------------------------- Settings
+
+/// Click a control through the accessibility tree (also below the fold), once a
+/// disclosure that just opened has finished opening.
+fn click(h: &mut Harness<'static, App>, label: &str) {
+    h.run_steps(12);
+    h.get_by_label(label).click_accesskit();
+    h.run_steps(2);
+}
+
+/// Replace a text field's contents, as typing would.
+fn fill(h: &mut Harness<'static, App>, label: &str, text: &str) {
+    h.run_steps(12);
+    h.get_by_label(label).focus();
+    h.run_steps(1);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.run_steps(1);
+    h.get_by_label(label).type_text(text);
+    h.run_steps(1);
+}
+
+/// Send an AccessKit action (as UI Automation's Expand and Collapse do).
+fn accesskit_action(h: &Harness<'static, App>, label: &str, action: egui::accesskit::Action) {
+    let (target_node, target_tree) = h.get_by_label(label).accesskit_node().locate();
+    h.event(egui::Event::AccessKitActionRequest(
+        egui::accesskit::ActionRequest {
+            action,
+            target_node,
+            target_tree,
+            data: None,
+        },
+    ));
+}
+
+fn expanded(h: &Harness<'static, App>, label: &str) -> Option<bool> {
+    h.get_by_label(label).accesskit_node().data().is_expanded()
+}
+
+fn field_value(h: &Harness<'static, App>, label: &str) -> String {
+    h.get_by_label(label).value().unwrap_or_default()
+}
+
+fn open_settings(base: &Path) -> Harness<'static, App> {
+    let mut h = open_with(base, &Settings::default());
+    nav(&h, "Settings");
+    h.run_steps(2);
+    assert_eq!(h.state().screen, Screen::Settings);
+    h
+}
+
+#[test]
+fn settings_start_from_todays_behaviour() {
+    let t = tempfile::tempdir().unwrap();
+    let mut h = open_settings(t.path());
+    assert!(has(&h, "These choices apply on this PC."));
+    for label in [
+        "Appearance",
+        "Follow Windows",
+        "Light",
+        "Dark",
+        "Default download folder",
+        "Browse for download folder",
+        "Apply download folder",
+        "Use standard folder",
+        "Download speed limit",
+        "Limit download speed",
+        "Keep this PC awake while downloading",
+        "Upload speed limit",
+        "Limit upload speed",
+        "Keep this PC awake while sharing",
+        "Flash the taskbar when a long job finishes",
+        "Advanced settings",
+    ] {
+        assert!(has(&h, label), "{label}");
+    }
+    let d = tenfold_app::settings::Preferences::default();
+    assert_eq!(h.state().settings.prefs, d);
+    assert!(has_text(
+        &h,
+        &format!(
+            "New downloads go in {}",
+            t.path().join("Downloads").display()
+        )
+    ));
+    // Both limits off: no limit.
+    assert_eq!(h.query_all_by_label("No limit").count(), 2);
+    // Advanced: 2 connections and the helper found automatically (none here).
+    click(&mut h, "Advanced settings");
+    assert_eq!(field_value(&h, "Download connections"), "2");
+    assert!(has(&h, "Choose cloudflared.exe"));
+    assert!(has_text(&h, "couldn't find cloudflared.exe"));
+    // Opening Settings changed nothing on disk.
+    let saved = Settings::load(&settings_path(t.path()));
+    assert_eq!(saved.prefs, d);
+}
+
+#[test]
+fn appearance_applies_at_once() {
+    let t = tempfile::tempdir().unwrap();
+    let mut h = open_settings(t.path());
+    click(&mut h, "Light");
+    h.run_steps(2);
+    assert_eq!(h.ctx.theme(), egui::Theme::Light);
+    assert_eq!(
+        h.state().settings.prefs.appearance,
+        tenfold_app::settings::Appearance::Light
+    );
+    click(&mut h, "Dark");
+    h.run_steps(2);
+    assert_eq!(h.ctx.theme(), egui::Theme::Dark);
+    click(&mut h, "Follow Windows");
+    h.run_steps(2);
+    assert_eq!(
+        h.ctx.options(|o| o.theme_preference),
+        egui::ThemePreference::System
+    );
+    let saved = Settings::load(&settings_path(t.path()));
+    assert_eq!(
+        saved.prefs.appearance,
+        tenfold_app::settings::Appearance::System
+    );
+    // A saved choice applies on the next start.
+    let mut s = saved;
+    s.prefs.appearance = tenfold_app::settings::Appearance::Light;
+    let h = open_with(t.path(), &s);
+    assert_eq!(h.ctx.theme(), egui::Theme::Light);
+}
+
+#[test]
+fn checkboxes_save_at_once_and_reach_the_next_job() {
+    let t = tempfile::tempdir().unwrap();
+    let mut h = open_settings(t.path());
+    click(&mut h, "Keep this PC awake while downloading");
+    click(&mut h, "Keep this PC awake while sharing");
+    click(&mut h, "Flash the taskbar when a long job finishes");
+    let p = &h.state().settings.prefs;
+    assert!(p.keep_awake_downloading && !p.keep_awake_sharing && p.notify_when_done);
+    assert!(h.state().download.flow.options().keep_awake);
+    assert!(!h.state().share.options.keep_awake);
+    let saved = Settings::load(&settings_path(t.path()));
+    assert_eq!(saved.prefs, h.state().settings.prefs);
+}
+
+#[test]
+fn connections_keep_the_working_value_beside_an_invalid_draft() {
+    let t = tempfile::tempdir().unwrap();
+    let mut h = open_settings(t.path());
+    click(&mut h, "Advanced settings");
+    fill(&mut h, "Download connections", "4");
+    click(&mut h, "Apply connections");
+    assert_eq!(h.state().settings.prefs.connections, 4);
+    assert_eq!(h.state().download.flow.options().connections, 4);
+    // Not valid: the draft stays beside its error, 4 stays in use.
+    for bad in ["0", "17", "two"] {
+        fill(&mut h, "Download connections", bad);
+        click(&mut h, "Apply connections");
+        assert!(has(&h, "Enter a whole number from 1 to 16."), "{bad}");
+        assert_eq!(field_value(&h, "Download connections"), bad);
+        assert_eq!(h.state().settings.prefs.connections, 4);
+    }
+    // Enter applies; Escape puts the value in use back.
+    fill(&mut h, "Download connections", "1");
+    h.key_press(egui::Key::Enter);
+    h.run_steps(2);
+    assert_eq!(h.state().settings.prefs.connections, 1);
+    fill(&mut h, "Download connections", "9");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+    assert_eq!(field_value(&h, "Download connections"), "1");
+    assert_eq!(
+        Settings::load(&settings_path(t.path())).prefs.connections,
+        1
+    );
+}
+
+#[test]
+fn the_download_folder_takes_a_full_folder_path_only() {
+    let t = tempfile::tempdir().unwrap();
+    let mut h = open_settings(t.path());
+    fill(&mut h, "Default download folder", "Games");
+    click(&mut h, "Apply download folder");
+    assert!(has(
+        &h,
+        r"Choose a folder using its full path, like D:\Games."
+    ));
+    assert_eq!(field_value(&h, "Default download folder"), "Games");
+    assert_eq!(h.state().settings.prefs.download_folder, None);
+    // A file is not a folder.
+    let file = t.path().join("a-file.txt");
+    fs::write(&file, b"x").unwrap();
+    fill(
+        &mut h,
+        "Default download folder",
+        &file.display().to_string(),
+    );
+    click(&mut h, "Apply download folder");
+    assert!(has(
+        &h,
+        r"Choose a folder using its full path, like D:\Games."
+    ));
+    assert_eq!(h.state().settings.prefs.download_folder, None);
+    // A full path is used for the next new link.
+    let dir = t.path().join("Elsewhere");
+    fill(
+        &mut h,
+        "Default download folder",
+        &dir.display().to_string(),
+    );
+    click(&mut h, "Apply download folder");
+    assert!(!has(
+        &h,
+        r"Choose a folder using its full path, like D:\Games."
+    ));
+    assert_eq!(h.state().settings.prefs.download_folder, Some(dir.clone()));
+    assert_eq!(h.state().download.flow.base_dir, dir);
+    assert!(has_text(
+        &h,
+        &format!("New downloads go in {}", dir.display())
+    ));
+    click(&mut h, "Use standard folder");
+    assert_eq!(h.state().settings.prefs.download_folder, None);
+    assert_eq!(h.state().download.flow.base_dir, t.path().join("Downloads"));
+}
+
+#[test]
+fn the_sharing_helper_must_be_cloudflared_and_is_never_run() {
+    let t = tempfile::tempdir().unwrap();
+    let mut h = open_settings(t.path());
+    click(&mut h, "Advanced settings");
+    let other = t.path().join("other.exe");
+    fs::write(&other, b"not a helper").unwrap();
+    {
+        let a = h.state_mut();
+        a.settings_screen
+            .picked_helper(&mut a.settings.prefs, &other);
+    }
+    h.run_steps(2);
+    assert!(has(&h, "Choose cloudflared.exe or use Find automatically."));
+    assert_eq!(h.state().settings.prefs.cloudflared, None);
+    let exe = t.path().join("bin").join("cloudflared.exe");
+    fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    fs::write(&exe, b"a stand-in; never run").unwrap();
+    {
+        let a = h.state_mut();
+        a.settings_screen.picked_helper(&mut a.settings.prefs, &exe);
+    }
+    h.run_steps(2);
+    assert_eq!(h.state().settings.prefs.cloudflared, Some(exe.clone()));
+    assert_eq!(h.state().env.cloudflared, Some(exe.clone()));
+    assert!(has_text(&h, &exe.display().to_string()));
+    click(&mut h, "Find automatically");
+    assert_eq!(h.state().settings.prefs.cloudflared, None);
+    assert_eq!(h.state().env.cloudflared, None);
+}
+
+#[test]
+fn a_limit_set_in_settings_reaches_every_view() {
+    let t = tempfile::tempdir().unwrap();
+    let mut h = open_settings(t.path());
+    click(&mut h, "Limit download speed");
+    // Ticking alone changes nothing: an empty draft waits for a value.
+    assert_eq!(field_value(&h, "Download limit in KiB/s"), "");
+    assert_eq!(h.state().settings.prefs.download_limit_kib, None);
+    for bad in ["0", "15", "1048577", "fast"] {
+        fill(&mut h, "Download limit in KiB/s", bad);
+        click(&mut h, "Apply download limit");
+        assert!(has(
+            &h,
+            "Enter a whole number from 16 to 1,048,576 KiB/s, or turn the limit off."
+        ));
+        assert_eq!(h.state().settings.prefs.download_limit_kib, None);
+    }
+    fill(&mut h, "Download limit in KiB/s", "2048");
+    assert!(has_text(&h, "= 2 MiB/s"));
+    click(&mut h, "Apply download limit");
+    assert_eq!(h.state().settings.prefs.download_limit_kib, Some(2048));
+    assert_eq!(
+        h.state().download.flow.options().limit.limit(),
+        Some(2048 * 1024)
+    );
+    assert_eq!(h.state().download.limit.summary(), "2,048 KiB/s (2 MiB/s)");
+    // Upload, the same editor.
+    click(&mut h, "Limit upload speed");
+    fill(&mut h, "Upload limit in KiB/s", "512");
+    click(&mut h, "Apply upload limit");
+    assert_eq!(
+        h.state().share.options.upload_limit.limit(),
+        Some(512 * 1024)
+    );
+    // Unticking removes a limit at once.
+    click(&mut h, "Limit download speed");
+    assert_eq!(h.state().settings.prefs.download_limit_kib, None);
+    assert_eq!(h.state().download.flow.options().limit.limit(), None);
+    let saved = Settings::load(&settings_path(t.path()));
+    assert_eq!(
+        (saved.prefs.download_limit_kib, saved.prefs.upload_limit_kib),
+        (None, Some(512))
+    );
+}
+
+/// The Download screen's own editor, while a download runs: the limit changes in
+/// place (same job, bytes kept, still downloading), Settings follows, and only the
+/// time-left estimate starts over. Removing it says "No limit" again.
+#[test]
+fn a_limit_applied_while_downloading_keeps_the_progress() {
+    let t = tempfile::tempdir().unwrap();
+    let (_, store) = packed(t.path(), "store");
+    let sharing = ops::Sharing::start(&store, None).unwrap();
+    // Slow from the start, so it is still running when the limit changes.
+    let mut settings = Settings::default();
+    settings.prefs.set_download_limit_kib(Some(64)).unwrap();
+    let mut h = open_with(t.path(), &settings);
+    nav(&h, "Download");
+    h.run_steps(2);
+    h.state_mut().download.flow.link = sharing.local_url.clone();
+    h.run_steps(1);
+    h.get_by_label("Check link").click();
+    frames_until(&mut h, 60, "the link check", |a| {
+        matches!(
+            a.download.flow.stage,
+            tenfold_app::download::Stage::Ready(_)
+        )
+    });
+    h.run_steps(1);
+    h.get_by_label("Start download").click();
+    frames_until(&mut h, 60, "some bytes", |a| {
+        a.download.progress().is_some_and(|p| p.bytes_done > 0)
+    });
+    assert!(has(&h, "Download speed limit"));
+    assert!(has(&h, "64 KiB/s"));
+    let before = h.state().download.progress().unwrap().bytes_done;
+    let started = h.state().download.flow.options().limit.clone();
+    // Open the disclosure and apply 2,048 KiB/s.
+    click(&mut h, "Download speed limit");
+    assert_eq!(expanded(&h, "Download speed limit"), Some(true));
+    assert!(has(&h, "Changes apply now and next time."));
+    fill(&mut h, "Download limit in KiB/s", "2048");
+    click(&mut h, "Apply download limit");
+    let a = h.state();
+    assert!(matches!(
+        a.download.flow.stage,
+        tenfold_app::download::Stage::Running { attempt: 0, .. }
+    ));
+    assert!(a.download.progress().unwrap().bytes_done >= before);
+    // The same handle the running job holds now says 2,048 KiB/s: nothing reconnected.
+    assert_eq!(started.limit(), Some(2048 * 1024));
+    assert_eq!(a.settings.prefs.download_limit_kib, Some(2048));
+    assert!(has(&h, "Estimating time left…"));
+    // Settings shows it too.
+    assert_eq!(
+        Settings::load(&settings_path(t.path()))
+            .prefs
+            .download_limit_kib,
+        Some(2048)
+    );
+    // Removing it: no limit.
+    click(&mut h, "Limit download speed");
+    assert_eq!(h.state().settings.prefs.download_limit_kib, None);
+    assert_eq!(started.limit(), None);
+    assert!(has(&h, "No limit"));
+    frames_until(&mut h, 120, "the download", |a| {
+        a.download.flow.finished().is_some()
+    });
+}
+
+#[test]
+fn settings_and_the_new_disclosures_work_by_accesskit_and_keyboard() {
+    let t = tempfile::tempdir().unwrap();
+    let mut h = open_with(t.path(), &Settings::default());
+    // Navigation by AccessKit alone.
+    h.get_by_role_and_label(egui::Role::Link, "Settings")
+        .click_accesskit();
+    h.run_steps(2);
+    assert_eq!(h.state().screen, Screen::Settings);
+    // Advanced settings: Expand and Collapse.
+    assert_eq!(expanded(&h, "Advanced settings"), Some(false));
+    accesskit_action(&h, "Advanced settings", egui::accesskit::Action::Expand);
+    h.run_steps(12);
+    assert_eq!(expanded(&h, "Advanced settings"), Some(true));
+    assert!(has(&h, "Download connections"));
+    accesskit_action(&h, "Advanced settings", egui::accesskit::Action::Collapse);
+    h.run_steps(12);
+    assert_eq!(expanded(&h, "Advanced settings"), Some(false));
+    // By keyboard: focus and Space.
+    h.get_by_label("Advanced settings").focus();
+    h.run_steps(1);
+    h.key_press(egui::Key::Space);
+    h.run_steps(12);
+    assert_eq!(expanded(&h, "Advanced settings"), Some(true));
+    // Settings is in the narrow window's menu too.
+    let mut h = harness_with(App::new(env(t.path())), [560.0, 400.0], egui::Theme::Light);
+    h.run_steps(2);
+    h.get_by_label_contains("Menu").click();
+    h.run_steps(2);
+    h.get_by_role_and_label(egui::Role::Link, "Settings")
+        .click();
+    h.run_steps(2);
+    assert_eq!(h.state().screen, Screen::Settings);
+}
+
+#[test]
+fn settings_show_what_loading_found() {
+    let t = tempfile::tempdir().unwrap();
+    let path = settings_path(t.path());
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, b"[1, 2, 3]").unwrap();
+    let mut h = harness(App::new(env(t.path())));
+    h.run_steps(2);
+    nav(&h, "Download");
+    h.run_steps(2);
+    assert!(!has(&h, "We couldn't read your settings"));
+    nav(&h, "Settings");
+    h.run_steps(2);
+    assert!(has(&h, "We couldn't read your settings"));
+}
+
+#[test]
+fn the_taskbar_follows_the_jobs() {
+    use tenfold_app::taskbar::TaskbarState;
+    let t = tempfile::tempdir().unwrap();
+    let h = open_with(t.path(), &Settings::default());
+    assert_eq!(h.state().taskbar_state(), TaskbarState::None);
+    // A short job never flashes, even in the background.
+    let mut a = App::new(env(t.path()));
+    let now = std::time::Instant::now();
+    a.settings.prefs.notify_when_done = true;
+    assert!(!a.attention(now, false).flash);
+}
+
+#[test]
+fn an_upload_limit_applies_to_the_running_share() {
+    let t = tempfile::tempdir().unwrap();
+    let (_, store) = packed(t.path(), "store");
+    let mut h = open_with(t.path(), &Settings::default());
+    h.state_mut().go(Screen::Share);
+    h.state_mut().share.store = store.display().to_string();
+    h.run_steps(2);
+    h.get_by_label("Start sharing on this PC only").click();
+    frames_until(&mut h, 30, "sharing", |a| a.share.active());
+    h.run_steps(2);
+    assert!(has(&h, "Upload speed limit"));
+    accesskit_action(&h, "Upload speed limit", egui::accesskit::Action::Expand);
+    h.run_steps(12);
+    assert_eq!(expanded(&h, "Upload speed limit"), Some(true));
+    click(&mut h, "Limit upload speed");
+    fill(&mut h, "Upload limit in KiB/s", "512");
+    click(&mut h, "Apply upload limit");
+    assert_eq!(h.state().settings.prefs.upload_limit_kib, Some(512));
+    assert_eq!(
+        h.state().share.options.upload_limit.limit(),
+        Some(512 * 1024)
+    );
+    assert!(h.state().share.active());
+    nav(&h, "Settings");
+    h.run_steps(2);
+    assert_eq!(field_value(&h, "Upload limit in KiB/s"), "512");
+    h.state_mut().share.stop();
 }

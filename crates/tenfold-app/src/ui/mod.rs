@@ -11,7 +11,10 @@
 
 mod download;
 mod install;
+mod limit;
 mod pack;
+mod prefs;
+mod settings;
 mod share;
 mod startup;
 pub mod theme;
@@ -33,6 +36,7 @@ use crate::settings::{SaveWarning, Settings, SettingsFile};
 pub use download::DownloadScreen;
 pub use install::InstallScreen;
 pub use pack::PackScreen;
+pub use settings::SettingsScreen;
 pub use share::ShareScreen;
 use theme::{palette, semibold, size};
 pub use verify::VerifyScreen;
@@ -92,6 +96,7 @@ pub enum Screen {
     Share,
     /// Check files (verify a store).
     Verify,
+    Settings,
 }
 
 impl Screen {
@@ -104,6 +109,7 @@ impl Screen {
             Screen::Pack => "Prepare",
             Screen::Share => "Share",
             Screen::Verify => "Check files",
+            Screen::Settings => "Settings",
         }
     }
 
@@ -115,6 +121,7 @@ impl Screen {
             Screen::Pack => Icon::Package,
             Screen::Share => Icon::Share,
             Screen::Verify => Icon::FileCheck,
+            Screen::Settings => Icon::Settings,
         }
     }
 }
@@ -124,7 +131,7 @@ const GROUPS: [(Option<&str>, &[Screen]); 4] = [
     (None, &[Screen::Home]),
     (Some("Get a game"), &[Screen::Download, Screen::Install]),
     (Some("Share a game"), &[Screen::Pack, Screen::Share]),
-    (Some("Tools"), &[Screen::Verify]),
+    (Some("Tools"), &[Screen::Verify, Screen::Settings]),
 ];
 
 /// Below this width the sidebar becomes a menu at the top.
@@ -141,8 +148,18 @@ pub struct App {
     pub pack: PackScreen,
     pub share: ShareScreen,
     pub verify: VerifyScreen,
+    pub settings_screen: SettingsScreen,
     /// Settings as last saved, to save only on change.
     saved: Settings,
+    /// The preferences last put to work (see `apply_prefs`).
+    applied: crate::settings::Preferences,
+    /// The `cloudflared` found on this PC without a setting.
+    found_helper: Option<PathBuf>,
+    /// The taskbar button (the real window only), whether it was tried, and the
+    /// finish flash's job timer.
+    taskbar: Option<crate::win_taskbar::Taskbar>,
+    taskbar_tried: bool,
+    watch: crate::attention::FinishWatch,
     /// The one writer of the settings file.
     file: SettingsFile,
     /// What the saved settings say to pick up (first screen, Home's line).
@@ -184,6 +201,9 @@ impl App {
             opening,
             screen,
         } = start;
+        let mut env = env;
+        let found_helper = env.cloudflared.take();
+        env.cloudflared = prefs::helper_in_use(&settings.prefs, found_helper.clone());
         let mut share = ShareScreen::new(env.cloudflared.is_some());
         if let Some(s) = &settings.packed_store {
             share.store = s.display().to_string();
@@ -192,7 +212,13 @@ impl App {
         let picker = Picker::new(env.dialogs);
         Self {
             screen,
+            settings_screen: SettingsScreen::new(&settings.prefs),
             saved: settings.clone(),
+            applied: crate::settings::Preferences::default(),
+            found_helper,
+            taskbar: None,
+            taskbar_tried: false,
+            watch: crate::attention::FinishWatch::default(),
             file,
             opening,
             seen: startup::Seen::default(),
@@ -270,6 +296,7 @@ impl App {
             self.styled = true;
         }
         self.tick();
+        self.apply_prefs(ui.ctx());
         let p = palette(ui);
         let width = ui.available_width();
 
@@ -349,9 +376,15 @@ impl App {
         if self.about {
             self.about_dialog(ui.ctx());
         }
+        self.take_limit_changes();
+        self.apply_prefs(ui.ctx());
         self.save_settings();
         // Keep drawing while anything moves (progress, retry countdowns, dialogs).
-        if !self.busy().is_empty() || self.working() || self.picker.busy() {
+        if !self.busy().is_empty()
+            || self.working()
+            || self.picker.busy()
+            || self.settings_screen.busy()
+        {
             ui.ctx().request_repaint_after(Duration::from_millis(150));
         }
     }
@@ -371,6 +404,7 @@ impl App {
                     self.go(s);
                 }
             }
+            Screen::Settings => self.settings_ui(ui),
         }
     }
 
@@ -383,6 +417,7 @@ impl App {
             Screen::Pack => self.pack.state(),
             Screen::Share => self.share.state(),
             Screen::Verify => self.verify.state(),
+            Screen::Settings => 0,
         }
     }
 
@@ -407,7 +442,7 @@ impl App {
     /// there is nothing to say.
     pub fn status(&self, s: Screen) -> Option<String> {
         match s {
-            Screen::Home => None,
+            Screen::Home | Screen::Settings => None,
             Screen::Download => self.download.status(),
             Screen::Install => self.install.status(),
             Screen::Pack => self.pack.status(),
@@ -813,11 +848,12 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         if ui.ctx().input(|i| i.viewport().close_requested()) && self.ask_to_close() {
             ui.ctx().send_viewport_cmd(ViewportCommand::CancelClose);
         }
         self.show(ui);
+        self.update_taskbar(ui.ctx(), frame);
     }
 
     fn on_exit(&mut self) {

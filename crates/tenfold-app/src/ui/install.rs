@@ -104,6 +104,11 @@ impl InstallScreen {
         self.inspect.running() || self.space.running() || self.running() || self.delete.running()
     }
 
+    /// The running install's latest progress.
+    pub fn progress(&self) -> Option<&tenfold_store::Progress> {
+        self.progress.as_ref().map(|(p, _, _)| p)
+    }
+
     /// The install asked for: copy and folder (the app records it, then calls
     /// [`InstallScreen::begin`]).
     pub fn requested(&self) -> Option<&(PathBuf, PathBuf)> {
