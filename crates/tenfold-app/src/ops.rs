@@ -12,8 +12,10 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use tenfold_share::keep_awake::KeepAwake;
 use tenfold_share::manifest::MANIFEST_NAME;
 use tenfold_share::serve::{random_token, ServeEvents, ServeOptions, ServeStats, Server, Transfer};
+use tenfold_share::RateLimit;
 use tenfold_share::{
     check_store, fetch, fetch_manifest, read_manifest, write_manifest, CheckReport, FetchOptions,
     FetchReport, Manifest,
@@ -291,19 +293,50 @@ pub struct Sharing {
     pub awake: Arc<AtomicBool>,
 }
 
+/// How sharing runs (see [`crate::settings::Preferences::share_options`]). The default
+/// is what [`Sharing::start`] has always done: no upload limit, keep the PC awake.
+#[derive(Clone, Debug)]
+pub struct ShareOptions {
+    /// Upload limit shared by every connection; change it later with
+    /// [`Sharing::set_upload_limit`] (or [`RateLimit::set`] on a clone).
+    pub upload_limit: RateLimit,
+    /// Keep the PC from sleeping while sharing.
+    pub keep_awake: bool,
+}
+
+impl Default for ShareOptions {
+    fn default() -> Self {
+        Self {
+            upload_limit: RateLimit::unlimited(),
+            keep_awake: true,
+        }
+    }
+}
+
 impl Sharing {
     /// Serve `store` on a free local port with a new random token, keeping the PC awake;
     /// with `cloudflared`, also start a quick tunnel to it.
     pub fn start(store: &Path, cloudflared: Option<&Path>) -> Result<Self> {
+        Self::start_with(store, cloudflared, &ShareOptions::default())
+    }
+
+    /// [`Sharing::start`] with options.
+    pub fn start_with(
+        store: &Path,
+        cloudflared: Option<&Path>,
+        opts: &ShareOptions,
+    ) -> Result<Self> {
         let token = random_token()?;
         let server = Server::new(
             store,
             ServeOptions {
                 bind: ([127, 0, 0, 1], 0).into(),
                 token: Some(token.clone()),
+                upload_limit: opts.upload_limit.clone(),
                 ..ServeOptions::default()
             },
         )?;
+        let keep_awake = opts.keep_awake;
         let manifest = read_manifest(store)?;
         let local_url = server.base_url()?;
         let server = Arc::new(server);
@@ -317,8 +350,11 @@ impl Sharing {
                 .name("serve".into())
                 .spawn(move || {
                     // The request belongs to this thread and ends with it.
-                    let keep = tenfold_share::keep_awake::KeepAwake::start();
-                    awake.store(keep.active(), Ordering::Relaxed);
+                    let keep = keep_awake.then(KeepAwake::start);
+                    awake.store(
+                        keep.as_ref().is_some_and(KeepAwake::active),
+                        Ordering::Relaxed,
+                    );
                     let r = server.run(&stop, &*log, Duration::from_secs(1));
                     drop(keep);
                     awake.store(false, Ordering::Relaxed);
@@ -363,6 +399,17 @@ impl Sharing {
 
     pub fn stats(&self) -> ServeStats {
         self.server.stats()
+    }
+
+    /// Change the upload limit of the transfers under way and to come (bytes per
+    /// second; `None` or `Some(0)` removes it). Takes effect within about 0.3 s.
+    pub fn set_upload_limit(&self, bytes_per_sec: Option<u64>) {
+        self.server.upload_limit().set(bytes_per_sec);
+    }
+
+    /// The current upload limit in bytes per second, `None` when unlimited.
+    pub fn upload_limit(&self) -> Option<u64> {
+        self.server.upload_limit().limit()
     }
 
     /// The server stopped by itself (an error); its result once.
@@ -466,10 +513,52 @@ pub struct Downloaded {
     pub check: CheckReport,
 }
 
+/// How a download runs (see [`crate::settings::Preferences::download_options`]). The
+/// default is what [`download`] has always done: 2 connections, no limit, the PC may
+/// sleep.
+#[derive(Clone, Debug)]
+pub struct DownloadOptions {
+    /// Files downloaded at once (1 to 16; outside that it is clamped by the fetch).
+    pub connections: usize,
+    /// Speed limit shared by the connections. Clones share it: [`RateLimit::set`] on
+    /// a clone changes a download that is running.
+    pub limit: RateLimit,
+    /// Keep the PC from sleeping while the download runs (the request belongs to the
+    /// download's thread and ends with it).
+    pub keep_awake: bool,
+}
+
+impl Default for DownloadOptions {
+    fn default() -> Self {
+        Self {
+            connections: FetchOptions::default().connections,
+            limit: RateLimit::unlimited(),
+            keep_awake: false,
+        }
+    }
+}
+
 /// Download (or resume) the store at `manifest_url` into `dir`, then check every file
 /// against the manifest.
 pub fn download(manifest_url: &str, dir: &Path, progress: &dyn Reporter) -> Result<Downloaded> {
-    let fetch = fetch(manifest_url, dir, &FetchOptions::default(), progress)?;
+    download_with(manifest_url, dir, &DownloadOptions::default(), progress)
+}
+
+/// [`download`] with options. Under a limit, progress counts the bytes received, so
+/// speed and time left stay true.
+pub fn download_with(
+    manifest_url: &str,
+    dir: &Path,
+    opts: &DownloadOptions,
+    progress: &dyn Reporter,
+) -> Result<Downloaded> {
+    let _awake = opts.keep_awake.then(KeepAwake::start);
+    let fetch_opts = FetchOptions {
+        connections: opts.connections,
+        limit: opts.limit.clone(),
+        ..FetchOptions::default()
+    };
+    let fetch = fetch(manifest_url, dir, &fetch_opts, progress)?;
     let check = check_store(dir, progress)?;
     if !check.is_ok() {
         bail!(

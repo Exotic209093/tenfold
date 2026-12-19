@@ -24,7 +24,7 @@ use crate::errors::{explain, Activity, Explained, Kind};
 use crate::format;
 use crate::job::{Job, Outcome};
 use crate::link;
-use crate::ops::{self, Downloaded, FolderState};
+use crate::ops::{self, DownloadOptions, Downloaded, FolderState};
 use crate::settings::PendingDownload;
 use crate::space::{self, Need};
 
@@ -129,6 +129,8 @@ pub struct Download {
     /// The saved download being picked up after a restart, until it runs again (so
     /// it stays saved while its link cannot be reached yet).
     resuming: Option<PendingDownload>,
+    /// Connections, speed limit and keep-awake for downloads (default: as before).
+    options: DownloadOptions,
 }
 
 impl Download {
@@ -142,6 +144,34 @@ impl Download {
             pausing: false,
             checking_url: String::new(),
             resuming: None,
+            options: DownloadOptions::default(),
+        }
+    }
+
+    /// The options the next start uses (the limit is the live one).
+    pub fn options(&self) -> &DownloadOptions {
+        &self.options
+    }
+
+    /// Use these connections and keep-awake choice from the next start on, and their
+    /// speed limit at once (a running download slows down or speeds up within about
+    /// 0.3 s; see [`Download::set_download_limit`]).
+    pub fn set_options(&mut self, opts: &DownloadOptions) {
+        self.options.connections = opts.connections;
+        self.options.keep_awake = opts.keep_awake;
+        self.set_download_limit(opts.limit.limit());
+    }
+
+    /// Change the download speed limit, also of a download that is running (bytes per
+    /// second; `None` or `Some(0)` removes it). The time-left estimate starts over, so
+    /// it is not mixed from two speeds.
+    pub fn set_download_limit(&mut self, bytes_per_sec: Option<u64>) {
+        let before = self.options.limit.limit();
+        self.options.limit.set(bytes_per_sec);
+        if self.options.limit.limit() != before {
+            if let Stage::Running { job, .. } = &mut self.stage {
+                job.restart_estimate();
+            }
         }
     }
 
@@ -258,8 +288,11 @@ impl Download {
         self.pausing = false;
         self.resuming = None;
         let (url, dir) = (p.url.clone(), p.dir.clone());
+        let options = self.options.clone();
         self.stage = Stage::Running {
-            job: Job::spawn("download", move |s| ops::download(&url, &dir, &*s)),
+            job: Job::spawn("download", move |s| {
+                ops::download_with(&url, &dir, &options, &*s)
+            }),
             prepared: p,
             attempt,
         };

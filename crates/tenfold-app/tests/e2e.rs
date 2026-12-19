@@ -9,12 +9,13 @@ use std::net::TcpListener;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use common::{assert_installed, make_game, make_steam, wait};
 use tenfold_app::download::{Download, Stage};
 use tenfold_app::ops::{self, FolderState, PackPlan, Public, Sharing};
 use tenfold_app::presets::Preset;
-use tenfold_app::settings::PendingDownload;
+use tenfold_app::settings::{PendingDownload, Preferences};
 use tenfold_app::{space, steam};
 use tenfold_share::serve::{ServeEvents, ServeOptions, Server, Transfer};
 use tenfold_store::NoProgress;
@@ -207,4 +208,68 @@ fn restart_while_offline_waits_and_resumes() {
     runner.join().unwrap().unwrap();
 
     install_into_steam(t.path(), &pending.dir, &src);
+}
+
+/// The Settings screen's speed limits and connections reach the share and the
+/// download, and a change applies to a download that is running. Only upper bounds on
+/// speed, with generous time allowances (the machine may be busy).
+#[test]
+fn settings_limit_a_share_and_a_download() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("game");
+    let store = t.path().join("store");
+    make_game(&src);
+    pack(&src, &store);
+
+    let mut prefs = Preferences::default();
+    prefs.set_upload_limit_kib(Some(256)).unwrap();
+    prefs.set_download_limit_kib(Some(32)).unwrap();
+    prefs.set_connections(3).unwrap();
+    let sharing = Sharing::start_with(&store, None, &prefs.share_options()).unwrap();
+    assert_eq!(sharing.upload_limit(), Some(256 * 1024));
+
+    let mut dl = Download::new(t.path().join("Downloads"));
+    dl.set_options(&prefs.download_options());
+    assert_eq!(dl.options().connections, 3);
+    assert_eq!(dl.options().limit.limit(), Some(32 * 1024));
+    dl.link = sharing.local_url.clone();
+    dl.check().unwrap();
+    let total = wait(60, "link check", || {
+        dl.tick();
+        match &dl.stage {
+            Stage::Ready(p) => Some(p.manifest.total_bytes),
+            Stage::Failed { error, .. } => panic!("check failed: {error:?}"),
+            _ => None,
+        }
+    });
+    // Over a minute at 32 KiB/s.
+    assert!(total > 2 << 20, "{total}");
+    let started = Instant::now();
+    dl.start().unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    dl.tick();
+    let secs = started.elapsed().as_secs_f64();
+    let Stage::Running { job, .. } = &mut dl.stage else {
+        panic!("a limited download finished or failed early");
+    };
+    let done = job.progress().map_or(0, |(p, _, _)| p.bytes_done);
+    // rate * time + burst + a chunk per connection + slack for late reports.
+    let allowed = (32.0 * 1024.0 * secs) as u64 + (16 << 10) + 3 * 1638 + (256 << 10);
+    assert!(done <= allowed, "{done} bytes in {secs:.2}s at 32 KiB/s");
+
+    // Lift both limits while it runs: the rest arrives promptly.
+    dl.set_download_limit(None);
+    sharing.set_upload_limit(None);
+    assert_eq!(sharing.upload_limit(), None);
+    let lifted = Instant::now();
+    until_done(&mut dl);
+    assert!(
+        lifted.elapsed() < Duration::from_secs(60),
+        "{:?}",
+        lifted.elapsed()
+    );
+    let downloaded = dl.finished().unwrap().to_path_buf();
+    let dest = t.path().join("installed");
+    ops::install(&downloaded, &dest, &NoProgress).unwrap();
+    assert_installed(&src, &dest);
 }
