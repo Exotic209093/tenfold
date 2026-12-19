@@ -8,6 +8,7 @@
 
 pub mod download;
 pub mod errors;
+pub mod estimate;
 pub mod eta;
 pub mod format;
 pub mod icons;
