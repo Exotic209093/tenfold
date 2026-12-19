@@ -240,7 +240,9 @@ the default.
 - When all files are in, it checks them against the list: the amount reads `… checked`,
   and **Pause check** stops it (resuming checks the files again). Then **Download
   complete** with the total (`48.0 GB downloaded.`) and *All downloaded files passed the
-  check.* **Choose install folder** goes on to Install; nothing is written yet.
+  check.* After **Use earlier download** the line says what came over the link and what
+  the earlier download already had (`10.6 MB downloaded. 47.6 MB was already there.`:
+  the copy less the bytes found by hash at the first start). **Choose install folder** goes on to Install; nothing is written yet.
 
 ### Install (friend)
 

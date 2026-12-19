@@ -644,6 +644,67 @@ fn the_handoff_says_the_copy_went_into_the_earlier_folder() {
     assert!(h.state().install.after_reuse);
 }
 
+/// Body bytes the server sent of the copy's files (not its file list or lineage),
+/// from transfer `from` on.
+fn served_copy_bytes(p: &Patched, from: usize) -> u64 {
+    p.sharing.log.snapshot().transfers[from..]
+        .iter()
+        .filter(|t| t.path != "manifest.json" && t.path != "lineage.json")
+        .map(|t| t.sent)
+        .sum()
+}
+
+fn finished(h: &mut Harness<'static, App>) -> u64 {
+    frames_until(h, 120, "the download", |a| {
+        matches!(a.download.flow.stage, DlStage::Done { .. })
+    });
+    h.run_steps(3);
+    let DlStage::Done { result, .. } = &h.state().download.flow.stage else {
+        unreachable!()
+    };
+    result.check.bytes
+}
+
+#[test]
+fn the_finished_line_after_a_reuse_says_what_was_received() {
+    use tenfold_app::format::bytes;
+    let t = tempfile::tempdir().unwrap();
+    let p = patched(t.path());
+    let mut h = friend_app(t.path(), &p.friend, &p.url(), SIZE, egui::Theme::Light);
+    toggle_use(&mut h);
+    let from = p.sharing.log.snapshot().transfers.len();
+    click(&mut h, "Start download");
+    let total = finished(&mut h);
+    let served = served_copy_bytes(&p, from);
+    let reused = h.state().download.flow.reused_bytes().unwrap();
+    assert!(served > 0 && reused > 0);
+    // What arrived is what the server sent; the rest was already there.
+    assert_eq!(total - reused, served);
+    let line = format!(
+        "{} downloaded. {} was already there.",
+        bytes(served),
+        bytes(reused)
+    );
+    assert!(has(&h, &line), "no line {line}");
+    assert!(!has(&h, &format!("{} downloaded.", bytes(total))));
+}
+
+#[test]
+fn the_finished_line_of_an_ordinary_download_is_unchanged() {
+    let t = tempfile::tempdir().unwrap();
+    let p = patched(t.path());
+    let mut h = friend_app(t.path(), &p.friend, &p.url(), SIZE, egui::Theme::Light);
+    // Not ticked: the new copy goes to its own folder, in full.
+    let from = p.sharing.log.snapshot().transfers.len();
+    click(&mut h, "Start download");
+    let total = finished(&mut h);
+    assert_eq!(h.state().download.flow.reused_bytes(), None);
+    assert_eq!(served_copy_bytes(&p, from), total);
+    let line = format!("{} downloaded.", tenfold_app::format::bytes(total));
+    assert!(has(&h, &line), "no line {line}");
+    assert!(!has_text(&h, "was already there"));
+}
+
 #[test]
 fn not_enough_space_for_what_is_left_blocks_the_start() {
     let t = tempfile::tempdir().unwrap();

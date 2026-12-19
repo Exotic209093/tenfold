@@ -139,6 +139,9 @@ pub struct Download {
     auto_start: bool,
     /// A pinned offer to put the new copy into an earlier download's folder.
     reuse: Option<ReuseOffer>,
+    /// Bytes of the copy already in the folder when a reuse download first started
+    /// (the earlier download's matching files); `None` for an ordinary download.
+    reused_bytes: Option<u64>,
     /// Resuming after a restart: the copy the download was started for.
     expected: Option<String>,
     /// The resumed link now gives another copy than the one recorded.
@@ -163,6 +166,7 @@ impl Download {
             base_dir,
             auto_start: false,
             reuse: None,
+            reused_bytes: None,
             expected: None,
             link_changed: false,
             pausing: false,
@@ -296,6 +300,12 @@ impl Download {
         }
     }
 
+    /// For a download started in an earlier download's folder, the bytes of the new
+    /// copy that were already there at its first start (not downloaded).
+    pub fn reused_bytes(&self) -> Option<u64> {
+        self.reused_bytes
+    }
+
     /// The pinned reuse offer, if any.
     pub fn reuse(&self) -> Option<&ReuseOffer> {
         self.reuse.as_ref()
@@ -382,6 +392,14 @@ impl Download {
         if let Some(why) = p.blocker() {
             self.stage = Stage::Ready(p);
             return Err(why);
+        }
+        if first_start {
+            let reusing = self
+                .reuse
+                .as_ref()
+                .is_some_and(|o| crate::library::same_path(&o.dir, &p.dir));
+            // Measured by hash against the folder's own file list (`download_need`).
+            self.reused_bytes = reusing.then_some(p.need.present);
         }
         self.pausing = false;
         self.resuming = None;
