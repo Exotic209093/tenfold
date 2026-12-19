@@ -5,6 +5,7 @@ mod gauge;
 mod progress_line;
 mod replay;
 mod study;
+mod umap_probe;
 mod unreal_probe;
 
 use std::fs::{self, File};
@@ -369,6 +370,20 @@ enum Cmd {
         threads: usize,
         #[arg(long, default_value_t = usize::MAX)]
         max_files: usize,
+    },
+    /// Measurements on UE4 map packages from a fixed list (`path<TAB>size` lines,
+    /// relative to ROOT). Read-only.
+    UnrealUmap {
+        root: PathBuf,
+        list: PathBuf,
+        #[arg(long, default_value_t = usize::MAX)]
+        max_files: usize,
+        /// What to measure: regions, captures, landscape.
+        #[arg(long, default_value = "regions")]
+        what: String,
+        /// tfz levels (regions uses the first).
+        #[arg(long, value_delimiter = ',', default_value = "6,10")]
+        levels: Vec<u8>,
     },
     /// Measure hardware limits (disk, memory, codec speed) using one large file,
     /// and print the best read speed each codec could reach. Read-only.
@@ -1186,6 +1201,28 @@ fn main() -> Result<()> {
             threads,
             max_files,
         })?,
+        Cmd::UnrealUmap {
+            root,
+            list,
+            max_files,
+            what,
+            levels,
+        } => {
+            let o = umap_probe::Options {
+                root: &root,
+                list: &list,
+                max_files,
+                levels,
+            };
+            match what.as_str() {
+                "regions" => umap_probe::regions(&o)?,
+                "census" => umap_probe::census(&o)?,
+                "captures" => umap_probe::captures(&o)?,
+                "texcensus" => umap_probe::tex_census(&o)?,
+                "landscape" => umap_probe::landscape(&o)?,
+                other => anyhow::bail!("unknown measurement {other}"),
+            }
+        }
         Cmd::Gauge {
             file,
             max_gib,
