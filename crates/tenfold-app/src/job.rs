@@ -218,6 +218,11 @@ impl<T> Op<T> {
 
     /// Move to the final state if the worker has finished. Returns true on a change.
     pub fn tick(&mut self, during: Activity) -> bool {
+        self.tick_with(|e| explain(e, during))
+    }
+
+    /// [`Op::tick`] with its own explanation of a failure (an update's refusals, say).
+    pub fn tick_with(&mut self, explain: impl FnOnce(&anyhow::Error) -> Explained) -> bool {
         let Op::Running(job) = self else {
             return false;
         };
@@ -227,7 +232,7 @@ impl<T> Op<T> {
         *self = match outcome {
             Outcome::Done(v) => Op::Done(v),
             Outcome::Cancelled => Op::Cancelled,
-            Outcome::Failed(e) => Op::Failed(explain(&e, during)),
+            Outcome::Failed(e) => Op::Failed(explain(&e)),
         };
         true
     }

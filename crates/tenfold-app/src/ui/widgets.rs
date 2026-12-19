@@ -799,6 +799,7 @@ pub fn technical(ui: &mut Ui, detail: &str, show: &mut bool) {
 pub fn phase_label(phase: &str) -> &'static str {
     match phase {
         "ingest" | "hot" | "copy" => "Preparing game",
+        "update" => "Updating game files",
         "manifest" => "Finishing the game copy",
         "fetch" => "Downloading",
         "check" => "Checking downloaded files",

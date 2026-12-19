@@ -3,7 +3,7 @@
 //! ([`FinishWatch::update`]) and acts on the answer with `crate::win_taskbar`.
 //!
 //! A job counts from the first frame it is seen running until it succeeds. A pause, a
-//! cancel or a failure forgets the start, so only a successful prepare, download,
+//! cancel or a failure forgets the start, so only a successful prepare, download, update,
 //! install or full check that ran for [`crate::taskbar::LONG_JOB`] or more flashes, once,
 //! and only when the user asked for it and the window is not in front
 //! ([`crate::taskbar::should_flash`]). A download waiting to retry still counts as
@@ -21,14 +21,17 @@ pub enum JobKind {
     Download,
     Install,
     Check,
+    /// Updating a prepared copy after a game patch.
+    Update,
 }
 
 impl JobKind {
-    const ALL: [JobKind; 4] = [
+    const ALL: [JobKind; 5] = [
         JobKind::Prepare,
         JobKind::Download,
         JobKind::Install,
         JobKind::Check,
+        JobKind::Update,
     ];
 
     fn index(self) -> usize {
@@ -37,6 +40,7 @@ impl JobKind {
             JobKind::Download => 1,
             JobKind::Install => 2,
             JobKind::Check => 3,
+            JobKind::Update => 4,
         }
     }
 }
@@ -64,7 +68,7 @@ pub struct Attention {
 /// Tracks how long each job has run (see the module docs).
 #[derive(Debug, Default)]
 pub struct FinishWatch {
-    started: [Option<Instant>; 4],
+    started: [Option<Instant>; 5],
     flashing: bool,
 }
 

@@ -92,11 +92,12 @@ impl App {
             taskbar::for_op(&self.install.run, self.install.progress()),
             taskbar::for_op(&self.pack.run, self.pack.progress()),
             taskbar::for_op(&self.verify.run, self.verify.progress()),
+            taskbar::for_op(&self.update.run, self.update.progress()),
         ])
     }
 
     /// Each job's state for the finish flash.
-    fn job_states(&self) -> [(JobKind, JobState); 4] {
+    fn job_states(&self) -> [(JobKind, JobState); 5] {
         fn op<T>(o: &Op<T>) -> JobState {
             match o {
                 Op::Running(_) => JobState::Running,
@@ -114,6 +115,7 @@ impl App {
             (JobKind::Download, download),
             (JobKind::Install, op(&self.install.run)),
             (JobKind::Check, op(&self.verify.run)),
+            (JobKind::Update, op(&self.update.run)),
         ]
     }
 

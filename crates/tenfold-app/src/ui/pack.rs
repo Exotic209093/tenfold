@@ -114,6 +114,29 @@ impl PackScreen {
         self.progress.as_ref().map(|(p, _, _)| p)
     }
 
+    /// Set up a new copy of a game folder with these rules in a new folder (from an
+    /// update that needs more files left out). Ignored while preparing.
+    pub(super) fn new_copy(
+        &mut self,
+        src: Option<PathBuf>,
+        rules: String,
+        store: PathBuf,
+        preset: Preset,
+    ) {
+        if self.run.running() {
+            return;
+        }
+        self.mode = Mode::Pack;
+        self.src = src.map(|p| p.display().to_string()).unwrap_or_default();
+        self.store = store.display().to_string();
+        self.exclude = rules;
+        self.preset = preset;
+        self.run = Op::Idle;
+        self.scan = Op::Idle;
+        self.excluded = None;
+        self.show_detail = false;
+    }
+
     /// A store just finished (once).
     pub fn finished_store(&mut self) -> Option<PathBuf> {
         self.finished.take()
@@ -879,7 +902,7 @@ fn summary(made: &Made) -> Vec<(&'static str, String)> {
 /// One suggestion or rule: icon, the pattern (wrapping) with a line under it, and an
 /// action in a 112-point column on the right. `action` is (look, words, accessible name).
 /// Returns true when the action was clicked.
-fn rule_row(
+pub(super) fn rule_row(
     ui: &mut Ui,
     (icon, color): (Icon, egui::Color32),
     pattern: &str,

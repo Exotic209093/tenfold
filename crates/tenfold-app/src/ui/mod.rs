@@ -19,6 +19,7 @@ mod settings;
 mod share;
 mod startup;
 pub mod theme;
+mod update;
 mod verify;
 pub mod widgets;
 
@@ -41,6 +42,7 @@ pub use pack::PackScreen;
 pub use settings::SettingsScreen;
 pub use share::ShareScreen;
 use theme::{palette, semibold, size};
+pub use update::UpdateScreen;
 pub use verify::VerifyScreen;
 use widgets::{Look, Picker};
 
@@ -100,6 +102,9 @@ pub enum Screen {
     /// Check files (verify a store).
     Verify,
     Settings,
+    /// Update a prepared copy after a game patch: part of Prepare, entered from the
+    /// Library, not in the navigation.
+    Update,
 }
 
 impl Screen {
@@ -110,7 +115,7 @@ impl Screen {
             Screen::Library => "Library",
             Screen::Download => "Download",
             Screen::Install => "Install",
-            Screen::Pack => "Prepare",
+            Screen::Pack | Screen::Update => "Prepare",
             Screen::Share => "Share",
             Screen::Verify => "Check files",
             Screen::Settings => "Settings",
@@ -123,10 +128,18 @@ impl Screen {
             Screen::Library => Icon::Books,
             Screen::Download => Icon::Download,
             Screen::Install => Icon::FolderDown,
-            Screen::Pack => Icon::Package,
+            Screen::Pack | Screen::Update => Icon::Package,
             Screen::Share => Icon::Share,
             Screen::Verify => Icon::FileCheck,
             Screen::Settings => Icon::Settings,
+        }
+    }
+
+    /// The navigation entry that stands for this screen.
+    fn place(self) -> Screen {
+        match self {
+            Screen::Update => Screen::Pack,
+            s => s,
         }
     }
 }
@@ -157,6 +170,7 @@ pub struct App {
     pub verify: VerifyScreen,
     pub settings_screen: SettingsScreen,
     pub library: LibraryScreen,
+    pub update: UpdateScreen,
     /// The folder the Library last asked Explorer to show.
     opened_folder: Option<PathBuf>,
     /// Settings as last saved, to save only on change.
@@ -224,6 +238,7 @@ impl App {
             screen,
             settings_screen: SettingsScreen::new(&settings.prefs),
             library: LibraryScreen::new(),
+            update: UpdateScreen::default(),
             opened_folder: None,
             saved: settings.clone(),
             applied: crate::settings::Preferences::default(),
@@ -274,6 +289,11 @@ impl App {
         }
         if self.verify.running() {
             why.push("The check will stop. You'll need to run it again.");
+        }
+        if self.update.running() {
+            why.push(
+                "The update will stop. The copy stays as it was unless it was already finishing.",
+            );
         }
         why
     }
@@ -426,6 +446,7 @@ impl App {
                 }
             }
             Screen::Settings => self.settings_ui(ui),
+            Screen::Update => self.update_ui(ui),
         }
     }
 
@@ -438,6 +459,7 @@ impl App {
             Screen::Pack => self.pack.state(),
             Screen::Share => self.share.state(),
             Screen::Verify => self.verify.state(),
+            Screen::Update => self.update.state(),
             Screen::Settings | Screen::Library => 0,
         }
     }
@@ -461,6 +483,7 @@ impl App {
             || self.pack.working()
             || self.share.working()
             || self.verify.running()
+            || self.update.working()
     }
 
     /// What a screen's work is doing, in a few words, for the navigation; None when
@@ -470,9 +493,11 @@ impl App {
             Screen::Home | Screen::Settings | Screen::Library => None,
             Screen::Download => self.download.status(),
             Screen::Install => self.install.status(),
-            Screen::Pack => self.pack.status(),
+            // Prepare's entry also tells of an update, which belongs to Prepare.
+            Screen::Pack => self.pack.status().or_else(|| self.update.status()),
             Screen::Share => self.share.status(),
             Screen::Verify => self.verify.status(),
+            Screen::Update => self.update.status(),
         }
     }
 
@@ -482,9 +507,16 @@ impl App {
         self.settings.download = self.download.flow.pending();
         self.install.tick(&self.env);
         self.pack.tick();
+        self.update.tick();
         self.record_work();
         self.settings.preset = self.pack.preset;
         self.share.tick();
+        // Sharing never starts on a copy being updated.
+        self.share.held = self
+            .update
+            .running()
+            .then(|| self.update.store().map(PathBuf::from))
+            .flatten();
         self.verify.tick();
     }
 
@@ -525,7 +557,7 @@ impl App {
                             ui,
                             s.icon(),
                             s.label(),
-                            self.screen == s,
+                            self.screen.place() == s,
                             status.as_deref(),
                         )
                         .clicked()
@@ -577,7 +609,7 @@ impl App {
                                     if widgets::menu_item(
                                         ui,
                                         s.label(),
-                                        self.screen == s,
+                                        self.screen.place() == s,
                                         status.as_deref(),
                                     )
                                     .clicked()
@@ -619,12 +651,17 @@ impl App {
             (Screen::Download, "Download", "View download"),
             (Screen::Install, "", "View installation"),
             (Screen::Pack, "", "View preparation"),
+            (Screen::Update, "", "View update"),
             (Screen::Share, "Sharing", "View link"),
             (Screen::Verify, "", "View check"),
         ]
         .into_iter()
         .filter_map(|(s, what, view)| {
-            let status = self.status(s)?;
+            // One row per job: Prepare's own, and the update's.
+            let status = match s {
+                Screen::Pack => self.pack.status(),
+                s => self.status(s),
+            }?;
             let text = if what.is_empty() {
                 status
             } else {
@@ -761,6 +798,41 @@ impl App {
         }
     }
 
+    fn update_ui(&mut self, ui: &mut Ui) {
+        let blocked = self.update.store().and_then(|store| {
+            let same = |p: Option<PathBuf>| p.is_some_and(|p| crate::library::same_path(&p, store));
+            if self.share.working() && same(path_of(&self.share.store)) {
+                Some(update::Blocked::Sharing)
+            } else if self.in_use().uses(store) {
+                Some(update::Blocked::InUse)
+            } else {
+                None
+            }
+        });
+        let Some(go) = self.update.show(ui, blocked) else {
+            return;
+        };
+        match go {
+            update::Go::Share(store) => {
+                if !self.share.working() {
+                    self.share.store = store.display().to_string();
+                }
+                self.go(Screen::Share);
+            }
+            update::Go::ToShare => self.go(Screen::Share),
+            update::Go::PrepareNew {
+                src,
+                rules,
+                store,
+                preset,
+            } => {
+                self.pack.new_copy(src, rules, store, preset);
+                self.go(Screen::Pack);
+            }
+            update::Go::Library => self.go(Screen::Library),
+        }
+    }
+
     fn close_dialog(&mut self, ctx: &egui::Context) {
         let why = self.busy();
         let r = egui::Modal::new(egui::Id::unique("confirm-close"))
@@ -887,6 +959,7 @@ impl App {
         self.install.cancel();
         self.pack.cancel();
         self.verify.cancel();
+        self.update.cancel();
         // A download running at close resumes by itself next time.
         if resume.is_some() {
             self.settings.download = resume;
