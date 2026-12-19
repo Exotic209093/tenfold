@@ -568,6 +568,8 @@ fn state_line(e: &Entry, in_use: &InUse) -> String {
                 "Size unknown".to_string()
             };
             match live {
+                // The live status already says how far along it is.
+                Some(s) if e.bytes == 0 => s,
                 Some(s) => format!("{amount} · {s}"),
                 None => format!("{amount} · Not finished"),
             }
