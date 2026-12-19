@@ -27,7 +27,12 @@ up to hardware limits. All Rust. Public, MIT. Never commit private measurement d
   zeros`, or the mip as is). `Choice` (Off/Planes/Model) is the writer option
   (`with_unreal`); CLI `--unreal-transform auto|planes|model` (auto = model for tfz:10-12).
   Undo by id: `Region::undo(id, ..)`, `undo_id`. Measure: `tenfold unreal-bcn-model <root>
-  <list.tsv> --levels 6,10,12` (list = `path<TAB>size` lines).
+  <list.tsv> --levels 6,10,12` (list = `path<TAB>size` lines). Maps:
+  `tenfold unreal-umap <root> <list.tsv> --what regions|census|captures|texcensus|landscape`
+  (`crates/tenfold/src/umap_probe.rs`; census modes read only headers and the exports they
+  need; `TENFOLD_CAPTURE_DUMP=<file>` + `tools/zlib-exact.pl` checks which zlib
+  parameters reproduce embedded streams). Reflection captures and landscape textures were
+  measured and not built (`docs/unreal-format.md`, "`.umap` levers").
 - `crates/tenfold-store/src/tfz/` – own codec: `mod.rs` (LZ parse, stream format, decoder),
   `huffman.rs` (11-bit canonical Huffman, 6 interleaved streams, split length/symbol tables), `filter.rs` (reversible pre-filters,
   chosen per block by `choose_filter`; `Spec` = filter id + parameters at the block start),
