@@ -85,6 +85,9 @@ pub struct InstallScreen {
     requested: Option<(PathBuf, PathBuf)>,
     /// "Estimate installation time", for the copy and folder it was started for.
     pub estimate: Estimator<InstallKey>,
+    /// The copy is an update downloaded into an earlier download's folder (the app sets
+    /// it when it hands the download over): the review says what replacing does.
+    pub after_reuse: bool,
     estimate_detail: bool,
 }
 
@@ -99,6 +102,7 @@ impl InstallScreen {
         self.run = Op::Idle;
         self.delete = Op::Idle;
         self.edit_store = false;
+        self.after_reuse = false;
     }
 
     pub fn running(&self) -> bool {
@@ -652,7 +656,15 @@ impl InstallScreen {
                     widgets::inset(ui, |ui| {
                         widgets::inset_note(ui, "Install into this folder", false);
                         widgets::inset_fact(ui, s.dest.display().to_string());
-                        if fits && s.has_files {
+                        if fits && s.has_files && self.after_reuse {
+                            // An update over the earlier install.
+                            widgets::inset_note(
+                                ui,
+                                "Matching files stay. Different game files will be replaced. \
+                                 Other files stay.",
+                                true,
+                            );
+                        } else if fits && s.has_files {
                             widgets::inset_note(
                                 ui,
                                 "Files at the same path will be replaced if they differ.",
@@ -908,6 +920,14 @@ impl InstallScreen {
                          where it is."
                     ))
                         .color(p.text2),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("Keep this download to save time on future updates.")
+                            .color(p.text2),
                     )
                     .wrap(),
                 );

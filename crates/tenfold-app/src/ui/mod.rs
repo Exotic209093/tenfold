@@ -478,6 +478,7 @@ impl App {
 
     fn tick(&mut self) {
         self.download.tick();
+        self.download.tick_reuse(&self.settings);
         self.settings.download = self.download.flow.pending();
         self.install.tick(&self.env);
         self.pack.tick();
@@ -717,6 +718,7 @@ impl App {
             // "Choose install folder" with the downloaded store.
             if let Some(dir) = self.download.flow.finished() {
                 self.install.set_store(dir);
+                self.install.after_reuse = self.download.reused();
             }
             self.go(Screen::Install);
         }
