@@ -25,6 +25,7 @@ use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::SystemTime;
 
 use anyhow::{bail, ensure, Context, Result};
 use rayon::prelude::*;
@@ -177,6 +178,53 @@ pub fn to_hex(hash: &[u8; 32]) -> String {
 /// in parallel (one per worker thread, 1 MiB reads); progress phase "manifest", cancel
 /// checked per read.
 pub fn build_manifest(dir: &Path, progress: &dyn Reporter) -> Result<Manifest> {
+    build(dir, progress, |_, _| None)
+}
+
+/// [`build_manifest`] for a store that only grew since `previous` was written, at
+/// `written_at` (after `update`, which writes new packs and a new index and never
+/// rewrites a pack in use): a pack or dictionary that `previous` lists with the same
+/// size, and that was last modified no later than `written_at`, keeps its listed hash
+/// instead of being read again. Everything else (always `index.bin`) is hashed. So
+/// refreshing the manifest of a large store after a small patch reads only the new
+/// data. `previous` must be a manifest of this same folder.
+pub fn build_manifest_reusing(
+    dir: &Path,
+    previous: &Manifest,
+    written_at: SystemTime,
+    progress: &dyn Reporter,
+) -> Result<Manifest> {
+    build(dir, progress, |p, size| {
+        if p == "index.bin" {
+            return None;
+        }
+        let e = previous
+            .files
+            .iter()
+            .find(|e| e.path == p && e.size == size)?;
+        let modified = fs::metadata(dir.join(p)).and_then(|m| m.modified()).ok()?;
+        (modified <= written_at).then(|| e.blake3.clone())
+    })
+}
+
+/// [`build_manifest_reusing`], then write it (see [`write_manifest`]).
+pub fn write_manifest_reusing(
+    dir: &Path,
+    previous: &Manifest,
+    written_at: SystemTime,
+    progress: &dyn Reporter,
+) -> Result<Manifest> {
+    let m = build_manifest_reusing(dir, previous, written_at, progress)?;
+    save_manifest(dir, &m)?;
+    Ok(m)
+}
+
+/// List the store's files; `known(path, size)` may supply a hash to skip reading one.
+fn build(
+    dir: &Path,
+    progress: &dyn Reporter,
+    known: impl Fn(&str, u64) -> Option<String> + Sync,
+) -> Result<Manifest> {
     let store = Store::open(dir)?;
     let index = store.index();
     let mut packs: Vec<u32> = index.blocks.iter().map(|b| b.pack).collect();
@@ -197,11 +245,30 @@ pub fn build_manifest(dir: &Path, progress: &dyn Reporter) -> Result<Manifest> {
         })
         .collect::<Result<_>>()?;
     let total = sizes.iter().fold(0u64, |a, &b| a.saturating_add(b));
-    let tracker = Tracker::new(progress, "manifest", total, paths.len() as u64);
+    let reused: Vec<Option<String>> = paths
+        .iter()
+        .zip(&sizes)
+        .map(|(p, &size)| known(p, size))
+        .collect();
+    let to_read: u64 = sizes
+        .iter()
+        .zip(&reused)
+        .filter(|(_, r)| r.is_none())
+        .fold(0u64, |a, (&b, _)| a.saturating_add(b));
+    let tracker = Tracker::new(progress, "manifest", to_read, paths.len() as u64);
     let files = paths
         .par_iter()
         .zip(&sizes)
-        .map(|(p, &size)| -> Result<ManifestEntry> {
+        .zip(&reused)
+        .map(|((p, &size), reused)| -> Result<ManifestEntry> {
+            if let Some(blake3) = reused {
+                tracker.add(0, 1, Some(p));
+                return Ok(ManifestEntry {
+                    path: p.clone(),
+                    size,
+                    blake3: blake3.clone(),
+                });
+            }
             let path = dir.join(p);
             let (hash, read) = hash_file(&path, &tracker, p)?;
             ensure!(read == size, "{} changed while hashing", path.display());

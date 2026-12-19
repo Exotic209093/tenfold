@@ -96,6 +96,11 @@ tenfold fetch https://files.example.org/mygame/manifest.json "D:/Downloads/mygam
   ranges, sends the wrong range, too many bytes or corrupt data costs a restart of
   that file, never a corrupt result.
 - `--connections` (default 2) downloads several files at once.
+- `--limit-kib <n>` caps the download at `n` KiB per second across all connections
+  (default 0: no limit), for a line shared with others. Library users pass a
+  `RateLimit` in `FetchOptions::limit` and can change it while the fetch runs; a
+  change takes effect within about 0.3 s, and cancel stays as prompt as without a
+  limit (the throttle sleeps in 50 ms slices).
 - Redirects are followed, but never from `https` to `http`. The manifest is
   untrusted: it may only name `index.bin`, `packs/NNNNN.pack` and
   `dicts/NNNNN.dict`, and is limited to 16 MiB.
@@ -139,6 +144,10 @@ plus a total every minute. Ctrl+C stops it cleanly (a second Ctrl+C exits at onc
   `ETag`/`If-Range`, so a resumed download can never mix two versions of a file),
   limits connections (`--max-connections`, default 32), request size and header
   time, and never reads a request body.
+- **Upload speed:** `--limit-kib <n>` caps what the server sends at `n` KiB per
+  second across all connections (default 0: no limit), so a share does not fill the
+  owner's line. `ServeOptions::upload_limit` / `Server::upload_limit` change it while
+  serving.
 - **Sleep:** a computer that goes to sleep drops the transfer. `--keep-awake` asks
   Windows to stay awake while serving (the screen may still turn off). On other
   systems it prints that it is not supported: disable sleep yourself.

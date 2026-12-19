@@ -9,13 +9,15 @@ use std::net::TcpListener;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use common::{assert_installed, make_game, make_steam, wait};
 use tenfold_app::download::{Download, Stage};
-use tenfold_app::ops::{self, FolderState, PackPlan, Public, Sharing};
+use tenfold_app::ops::{self, FolderState, PackPlan, Public, Sharing, UpdatePlan};
 use tenfold_app::presets::Preset;
-use tenfold_app::settings::PendingDownload;
+use tenfold_app::settings::{PendingDownload, Preferences};
 use tenfold_app::{space, steam};
+use tenfold_share::check_store;
 use tenfold_share::serve::{ServeEvents, ServeOptions, Server, Transfer};
 use tenfold_store::NoProgress;
 
@@ -207,4 +209,159 @@ fn restart_while_offline_waits_and_resumes() {
     runner.join().unwrap().unwrap();
 
     install_into_steam(t.path(), &pending.dir, &src);
+}
+
+/// The Settings screen's speed limits and connections reach the share and the
+/// download, and a change applies to a download that is running. Only upper bounds on
+/// speed, with generous time allowances (the machine may be busy).
+#[test]
+fn settings_limit_a_share_and_a_download() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("game");
+    let store = t.path().join("store");
+    make_game(&src);
+    pack(&src, &store);
+
+    let mut prefs = Preferences::default();
+    prefs.set_upload_limit_kib(Some(256)).unwrap();
+    prefs.set_download_limit_kib(Some(32)).unwrap();
+    prefs.set_connections(3).unwrap();
+    let sharing = Sharing::start_with(&store, None, &prefs.share_options()).unwrap();
+    assert_eq!(sharing.upload_limit(), Some(256 * 1024));
+
+    let mut dl = Download::new(t.path().join("Downloads"));
+    dl.set_options(&prefs.download_options());
+    assert_eq!(dl.options().connections, 3);
+    assert_eq!(dl.options().limit.limit(), Some(32 * 1024));
+    dl.link = sharing.local_url.clone();
+    dl.check().unwrap();
+    let total = wait(60, "link check", || {
+        dl.tick();
+        match &dl.stage {
+            Stage::Ready(p) => Some(p.manifest.total_bytes),
+            Stage::Failed { error, .. } => panic!("check failed: {error:?}"),
+            _ => None,
+        }
+    });
+    // Over a minute at 32 KiB/s.
+    assert!(total > 2 << 20, "{total}");
+    let started = Instant::now();
+    dl.start().unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    dl.tick();
+    let secs = started.elapsed().as_secs_f64();
+    let Stage::Running { job, .. } = &mut dl.stage else {
+        panic!("a limited download finished or failed early");
+    };
+    let done = job.progress().map_or(0, |(p, _, _)| p.bytes_done);
+    // rate * time + burst + a chunk per connection + slack for late reports.
+    let allowed = (32.0 * 1024.0 * secs) as u64 + (16 << 10) + 3 * 1638 + (256 << 10);
+    assert!(done <= allowed, "{done} bytes in {secs:.2}s at 32 KiB/s");
+
+    // Lift both limits while it runs: the rest arrives promptly.
+    dl.set_download_limit(None);
+    sharing.set_upload_limit(None);
+    assert_eq!(sharing.upload_limit(), None);
+    let lifted = Instant::now();
+    until_done(&mut dl);
+    assert!(
+        lifted.elapsed() < Duration::from_secs(60),
+        "{:?}",
+        lifted.elapsed()
+    );
+    let downloaded = dl.finished().unwrap().to_path_buf();
+    let dest = t.path().join("installed");
+    ops::install(&downloaded, &dest, &NoProgress).unwrap();
+    assert_installed(&src, &dest);
+}
+
+/// Check `url` with the Download flow (reusing an earlier download's folder) and
+/// download it. Returns the folder and the fetch report.
+fn download_reusing(base: &Path, url: &str) -> (std::path::PathBuf, tenfold_share::FetchReport) {
+    let mut dl = Download::new(base.to_path_buf());
+    dl.set_reuse_previous(true);
+    dl.link = url.to_string();
+    dl.check().unwrap();
+    wait(60, "link check", || {
+        dl.tick();
+        match &dl.stage {
+            Stage::Ready(_) => Some(()),
+            Stage::Failed { error, .. } => panic!("check failed: {error:?}"),
+            _ => None,
+        }
+    });
+    dl.start().unwrap();
+    until_done(&mut dl);
+    let Stage::Done { prepared, result } = &dl.stage else {
+        unreachable!()
+    };
+    (prepared.dir.clone(), result.fetch.clone())
+}
+
+/// After a game patch the owner updates the prepared copy; a friend who has the
+/// previous copy downloads only the new and changed files, into the same folder, and
+/// installs the patched game.
+#[test]
+fn a_patch_is_shared_as_only_the_new_files() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("game");
+    let store = t.path().join("store");
+    make_game(&src);
+    pack(&src, &store);
+    let downloads = t.path().join("Downloads");
+
+    let mut sharing = Sharing::start(&store, None).unwrap();
+    let (first, report) = download_reusing(&downloads, &sharing.local_url);
+    assert_eq!(report.skipped, 0);
+    sharing.stop();
+
+    // The patch: one file changed, one added, and a new personal file (left out).
+    let changed = "ExampleGame/Content/Movies/intro.bin";
+    let mut data = std::fs::read(src.join(changed)).unwrap();
+    data.extend_from_slice(&common::bytes(77, 50_000));
+    std::fs::write(src.join(changed), data).unwrap();
+    let added = "ExampleGame/Content/Paks/patch_1.pak";
+    std::fs::write(src.join(added), common::bytes(78, 300 << 10)).unwrap();
+    std::fs::write(src.join("ExampleGame/Saved/Logs/new.log"), b"private").unwrap();
+
+    let up = ops::update_copy(
+        &UpdatePlan {
+            store: store.clone(),
+            src: src.clone(),
+            exclude: vec!["ExampleGame/Saved".into()],
+            preset: Preset::Fast,
+        },
+        Arc::new(NoProgress),
+    )
+    .unwrap();
+    let u = &up.update;
+    assert_eq!((u.modified, u.added, u.removed), (1, 1, 0), "{u:?}");
+    assert!(u.committed);
+    assert!(
+        up.fetch_files >= 2 && up.fetch_files < up.store_files,
+        "{up:?}"
+    );
+    assert!(up.fetch_bytes * 2 < up.store_bytes, "{up:?}");
+    // The refreshed manifest (old packs' hashes reused) matches the folder.
+    assert!(check_store(&store, &NoProgress).unwrap().is_ok());
+    let info = ops::store_info(&store).unwrap();
+    assert!(info.files.iter().all(|(p, _)| !p.contains("Saved")));
+
+    // The friend gets the new link: the earlier folder is reused and only the new and
+    // changed files come over.
+    let sharing = Sharing::start(&store, None).unwrap();
+    let (again, report) = download_reusing(&downloads, &sharing.local_url);
+    assert_eq!(again, first);
+    assert_eq!(report.downloaded, up.fetch_files, "{report:?}");
+    assert_eq!(report.received_bytes, up.fetch_bytes, "{report:?}");
+    assert_eq!(report.skipped, up.store_files - up.fetch_files);
+
+    let dest = t.path().join("installed");
+    ops::install(&again, &dest, &NoProgress).unwrap();
+    assert_installed(&src, &dest);
+    assert_eq!(
+        std::fs::read(dest.join(added)).unwrap(),
+        std::fs::read(src.join(added)).unwrap()
+    );
+    assert!(!dest.join("ExampleGame/Saved/Logs/new.log").exists());
 }

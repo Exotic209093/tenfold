@@ -131,6 +131,13 @@ impl<T> Job<T> {
         self.started.elapsed()
     }
 
+    /// Forget the speed measured so far (after a speed limit changed), so the speed and
+    /// time left come from the new rate only. Until the new window spans 1.5 s there is
+    /// no estimate rather than a mixed one.
+    pub fn restart_estimate(&mut self) {
+        self.eta.reset();
+    }
+
     /// The latest progress, with speed and time left for its phase (bytes based).
     pub fn progress(&mut self) -> Option<(Progress, Option<f64>, Option<Duration>)> {
         let p = self.shared.progress()?;
