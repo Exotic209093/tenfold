@@ -3183,3 +3183,135 @@ fn the_sidebar_shortens_a_status_that_does_not_fit() {
     );
     assert_eq!(compact_status("Checking · 25%", fits(9)), "Checking");
 }
+
+/// Tab from the top of the window to the button `label`; it must end inside the window.
+fn tab_to_in_view(h: &mut Harness<'static, App>, label: &str, height: f32) {
+    for _ in 0..40 {
+        h.key_press(egui::Key::Tab);
+        h.run_steps(2);
+        if h.get_by_label(label).is_focused() {
+            h.run_steps(3);
+            let r = h.get_by_label(label).rect();
+            assert!(
+                r.top() >= 0.0 && r.bottom() <= height,
+                "{label} in view {r:?}"
+            );
+            return;
+        }
+    }
+    panic!("Tab never reached {label}");
+}
+
+#[test]
+fn the_save_warning_leaves_the_download_actions_in_reach() {
+    let t = tempfile::tempdir().unwrap();
+    // The settings folder's name is taken by a file: every save fails.
+    let blocker = t.path().join("blocked");
+    std::fs::write(&blocker, b"not a folder").unwrap();
+    let mut e = env(t.path(), None, None);
+    e.settings_path = Some(blocker.join("app.json"));
+    let mut h = harness_with(App::new(e), [560.0, 400.0], egui::Theme::Light);
+    h.run_steps(2);
+    h.state_mut().pack.preset = Preset::Fast;
+    h.run_steps(2);
+    assert!(has(&h, "Retry saving"), "the save warning is up");
+    assert!(!h.state().remembers());
+
+    // Downloading at 560 by 400 under the warning: Pause is reached by Tab and in view,
+    // and nothing promises to carry on after closing.
+    let dir = t.path().join("Downloads").join("game-48");
+    let p18 = copy_48("http://127.0.0.1:9/abc/manifest.json", &dir, 18 << 30);
+    h.state_mut().go(Screen::Download);
+    running_48(&mut h, &p18, report_48("fetch", 18 << 30));
+    assert!(has(&h, "Retry saving"));
+    tab_to_in_view(&mut h, "Pause download", 400.0);
+    assert!(has(
+        &h,
+        "Keep tenfold open until the download finishes. It can't remember your place."
+    ));
+    assert!(!has(
+        &h,
+        "You can close tenfold and continue when you reopen it."
+    ));
+    assert!(h.state().busy().contains(
+        &"Your download will stop. tenfold can't remember it, so paste the link again next time."
+    ));
+
+    // Paused: Resume is reached the same way.
+    paused_48(&mut h, &p18);
+    h.state_mut().go(Screen::Home);
+    h.run_steps(2);
+    h.state_mut().go(Screen::Download);
+    h.run_steps(2);
+    tab_to_in_view(&mut h, "Resume download", 400.0);
+}
+
+#[test]
+fn the_speed_limit_sits_in_each_transfer_state_and_not_in_the_check() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("Downloads").join("game-48");
+    let p18 = copy_48("http://127.0.0.1:9/abc/manifest.json", &dir, 18 << 30);
+    let mut h = harness(App::new(env(t.path(), None, None)));
+    h.state_mut().go(Screen::Download);
+    // Downloading: below Pause, above the closing sentence.
+    running_48(&mut h, &p18, report_48("fetch", 18 << 30));
+    let limit = h.get_by_label("Download speed limit").rect();
+    assert!(limit.top() > h.get_by_label("Pause download").rect().bottom());
+    assert!(
+        limit.bottom()
+            < h.get_by_label("You can close tenfold and continue when you reopen it.")
+                .rect()
+                .top()
+    );
+    // Nothing arrives: the limit stays, under the note.
+    h.state_mut()
+        .download
+        .quiet_since(Instant::now() - Duration::from_secs(42));
+    h.run_steps(2);
+    assert!(has(&h, "Download speed limit"));
+    // Retrying: inside the panel, under Try now and Pause download.
+    waiting_48(&mut h, Some(&p18), 29.0);
+    let limit = h.get_by_label("Download speed limit").rect();
+    assert!(limit.top() > h.get_by_label("Try now").rect().bottom());
+    // Paused: under Resume download.
+    paused_48(&mut h, &p18);
+    let limit = h.get_by_label("Download speed limit").rect();
+    assert!(limit.top() > h.get_by_label("Resume download").rect().bottom());
+    // Checking the downloaded files: nothing is transferred, so no limit.
+    running_48(&mut h, &p18, report_48("check", 12 << 30));
+    assert!(has(&h, "Pause check"));
+    assert!(!has(&h, "Download speed limit"));
+}
+
+#[test]
+fn the_taskbar_waits_at_the_last_progress_the_panel_shows() {
+    use tenfold_app::taskbar::TaskbarState;
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("Downloads").join("game-48");
+    // 6.00 GB were on disk when this attempt started; it reached 18.0 GB.
+    let p6 = copy_48("http://127.0.0.1:9/abc/manifest.json", &dir, 6 << 30);
+    let mut h = harness(App::new(env(t.path(), None, None)));
+    h.state_mut().go(Screen::Download);
+    running_48(&mut h, &p6, report_48("fetch", 18 << 30));
+    assert_eq!(
+        h.state().taskbar_state(),
+        TaskbarState::Normal(18 << 30, COPY_BYTES)
+    );
+    waiting_48(&mut h, Some(&p6), 29.0);
+    assert!(has(&h, "Last progress · 18.0 of 48.0 GB"));
+    assert_eq!(
+        h.state().taskbar_state(),
+        TaskbarState::Paused(18 << 30, COPY_BYTES)
+    );
+    // Without a last amount for this copy (another folder), the copy's own figures.
+    let moved = copy_48(
+        "http://127.0.0.1:9/abc/manifest.json",
+        &t.path().join("Elsewhere"),
+        6 << 30,
+    );
+    waiting_48(&mut h, Some(&moved), 29.0);
+    assert_eq!(
+        h.state().taskbar_state(),
+        TaskbarState::Paused(6 << 30, COPY_BYTES)
+    );
+}
