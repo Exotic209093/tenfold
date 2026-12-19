@@ -23,6 +23,7 @@ use ureq::http::Response;
 use ureq::{Agent, Body};
 
 use crate::limit::RateLimit;
+use crate::lineage::{Lineage, LINEAGE_NAME, MAX_LINEAGE_BYTES};
 use crate::manifest::{hash_file, save_manifest, Manifest, ManifestEntry, MAX_MANIFEST_BYTES};
 
 /// Settings for [`fetch`].
@@ -211,6 +212,68 @@ pub fn fetch_manifest(
     client.get_manifest(manifest_url, progress)
 }
 
+/// Fetch the optional `lineage.json` next to the manifest at `manifest_url` (see
+/// [`crate::lineage`]) and keep it only if it describes `manifest`. `Ok(None)` when the
+/// server has none (404 or 410, as from a static host or an older server) or it is
+/// for another copy. One attempt, no retries: without it there is simply no reuse
+/// offer. Capped at [`crate::lineage::MAX_LINEAGE_BYTES`].
+pub fn fetch_lineage(
+    manifest_url: &str,
+    manifest: &Manifest,
+    opts: &FetchOptions,
+    progress: &dyn Reporter,
+) -> Result<Option<Lineage>> {
+    let url = format!("{}{LINEAGE_NAME}", base_url(manifest_url)?);
+    tenfold_store::progress::check(progress)?;
+    let agent = agent(opts);
+    let client = Client {
+        agent: &agent,
+        opts,
+        retries: AtomicU64::new(0),
+        received: AtomicU64::new(0),
+    };
+    let shown = redact_url(&url);
+    let resp = match client.get(&url, 0) {
+        Ok(r) => r,
+        Err(Failure::Retry(e) | Failure::Fatal(e)) => return Err(e),
+    };
+    match resp.status().as_u16() {
+        404 | 410 => return Ok(None),
+        200 => {}
+        s => bail!("GET {shown}: status {s}"),
+    }
+    let bytes = resp
+        .into_body()
+        .into_with_config()
+        .limit(MAX_LINEAGE_BYTES)
+        .read_to_vec()
+        .with_context(|| format!("read {shown}"))?;
+    let l = Lineage::parse(&bytes).with_context(|| format!("lineage at {shown}"))?;
+    Ok(l.belongs_to(manifest).then_some(l))
+}
+
+/// `url` safe to show or log: scheme, host and the last path segment, with the rest of
+/// the path (where a share's access token is) and any query left out.
+/// `https://h.example/3f9c.../packs/00000.pack?sig=x` gives
+/// `https://h.example/…/00000.pack`.
+pub fn redact_url(url: &str) -> String {
+    let Ok((scheme, rest)) = split_scheme(url) else {
+        return "(link)".into();
+    };
+    let rest = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
+    let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    // Drop credentials in the authority, if any.
+    let host = host.rsplit('@').next().unwrap_or(host);
+    let last = path.rsplit('/').next().unwrap_or("");
+    let inner = path.trim_matches('/').contains('/') || (path.len() > 1 && last.is_empty());
+    match (last.is_empty(), inner) {
+        (true, false) => format!("{scheme}://{host}/"),
+        (true, true) => format!("{scheme}://{host}/…/"),
+        (false, false) => format!("{scheme}://{host}/{last}"),
+        (false, true) => format!("{scheme}://{host}/…/{last}"),
+    }
+}
+
 /// Context on the error of a download that kept failing with errors worth retrying
 /// (connection lost, timeouts, server busy) until its retries ran out. The thing that
 /// failed is named inside. Anything else is final: running the same fetch again later
@@ -250,7 +313,7 @@ fn split_scheme(url: &str) -> Result<(&'static str, &str)> {
     } else if lower.starts_with("http://") {
         Ok(("http", &url[7..]))
     } else {
-        bail!("only http:// and https:// URLs are supported: {url:?}")
+        bail!("only http:// and https:// links are supported")
     }
 }
 
@@ -283,7 +346,8 @@ pub fn redirect_target(current: &str, location: &str) -> Result<String> {
     let (new_scheme, _) = split_scheme(&target)?;
     ensure!(
         !(cur_scheme == "https" && new_scheme == "http"),
-        "refusing redirect from https to http: {target}"
+        "refusing redirect from https to http: {}",
+        redact_url(&target)
     );
     Ok(target)
 }
@@ -318,13 +382,14 @@ impl Client<'_> {
     fn get(&self, url: &str, from: u64) -> Result<Response<Body>, Failure> {
         let mut url = url.to_string();
         for _ in 0..=self.opts.max_redirects {
+            let shown = redact_url(&url);
             let mut req = self.agent.get(&url);
             if from > 0 {
                 req = req.header("Range", format!("bytes={from}-"));
             }
             let resp = req
                 .call()
-                .map_err(|e| classify(anyhow!(e).context(format!("GET {url}"))))?;
+                .map_err(|e| classify(anyhow!(e).context(format!("GET {shown}"))))?;
             let status = resp.status().as_u16();
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
                 let loc = resp
@@ -332,17 +397,19 @@ impl Client<'_> {
                     .get("location")
                     .and_then(|v| v.to_str().ok())
                     .ok_or_else(|| {
-                        Failure::Fatal(anyhow!("redirect without Location from {url}"))
+                        Failure::Fatal(anyhow!("redirect without Location from {shown}"))
                     })?;
                 url = redirect_target(&url, loc).map_err(Failure::Fatal)?;
                 continue;
             }
             return Ok(resp);
         }
-        Err(Failure::Fatal(anyhow!("too many redirects from {url}")))
+        let shown = redact_url(&url);
+        Err(Failure::Fatal(anyhow!("too many redirects from {shown}")))
     }
 
     fn get_manifest(&self, url: &str, progress: &dyn Reporter) -> Result<Manifest> {
+        let shown = redact_url(url);
         let mut backoff = Backoff::new(self.opts);
         loop {
             tenfold_store::progress::check(progress)?;
@@ -352,7 +419,7 @@ impl Client<'_> {
                 check_status(status, url)?;
                 if status != 200 {
                     return Err(Failure::Fatal(anyhow!(
-                        "GET {url}: unexpected status {status}"
+                        "GET {shown}: unexpected status {status}"
                     )));
                 }
                 let bytes = resp
@@ -362,12 +429,12 @@ impl Client<'_> {
                     .read_to_vec()
                     .map_err(|e| match e {
                         ureq::Error::BodyExceedsLimit(_) => Failure::Fatal(anyhow!(
-                            "manifest at {url} is over the {MAX_MANIFEST_BYTES} byte limit"
+                            "manifest at {shown} is over the {MAX_MANIFEST_BYTES} byte limit"
                         )),
-                        e => Failure::Retry(anyhow!(e).context(format!("read {url}"))),
+                        e => Failure::Retry(anyhow!(e).context(format!("read {shown}"))),
                     })?;
                 Manifest::parse(&bytes)
-                    .with_context(|| format!("manifest at {url}"))
+                    .with_context(|| format!("manifest at {shown}"))
                     .map_err(Failure::Fatal)
             })();
             match attempt {
@@ -486,6 +553,7 @@ impl Client<'_> {
         counted: &mut u64,
     ) -> Result<(), Failure> {
         let resp = self.get(url, have)?;
+        let shown = redact_url(url);
         let status = resp.status().as_u16();
         check_status(status, url)?;
         let start = match status {
@@ -496,14 +564,14 @@ impl Client<'_> {
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("");
                 let (s, e, total) = parse_content_range(cr).ok_or_else(|| {
-                    Failure::Retry(anyhow!("{url}: bad Content-Range {cr:?}; restarting"))
+                    Failure::Retry(anyhow!("{shown}: bad Content-Range {cr:?}; restarting"))
                 })?;
                 if s != have || e >= size || total.is_some_and(|t| t != size) {
                     // Not the bytes asked for: start the file over.
                     truncate(part).map_err(Failure::Fatal)?;
                     recount(tracker.tracker, counted, 0);
                     return Err(Failure::Retry(anyhow!(
-                        "{url}: server sent range {cr:?} for bytes={have}-; restarting"
+                        "{shown}: server sent range {cr:?} for bytes={have}-; restarting"
                     )));
                 }
                 s
@@ -518,7 +586,7 @@ impl Client<'_> {
                     .and_then(|v| v.trim().parse::<u64>().ok());
                 if len.is_some_and(|l| l != size) {
                     return Err(Failure::Retry(anyhow!(
-                        "{url}: server has {} bytes, the manifest says {size}",
+                        "{shown}: server has {} bytes, the manifest says {size}",
                         len.unwrap_or(0)
                     )));
                 }
@@ -528,12 +596,12 @@ impl Client<'_> {
                 truncate(part).map_err(Failure::Fatal)?;
                 recount(tracker.tracker, counted, 0);
                 return Err(Failure::Retry(anyhow!(
-                    "{url}: range not satisfiable; restarting"
+                    "{shown}: range not satisfiable; restarting"
                 )));
             }
             _ => {
                 return Err(Failure::Fatal(anyhow!(
-                    "GET {url}: unexpected status {status}"
+                    "GET {shown}: unexpected status {status}"
                 )))
             }
         };
@@ -564,7 +632,7 @@ impl Client<'_> {
                 Err(err) => {
                     let _ = out.flush();
                     return Err(Failure::Retry(
-                        anyhow!(err).context(format!("{url}: connection failed at byte {pos}")),
+                        anyhow!(err).context(format!("{shown}: connection failed at byte {pos}")),
                     ));
                 }
             };
@@ -573,7 +641,7 @@ impl Client<'_> {
                 truncate(part).map_err(Failure::Fatal)?;
                 recount(tracker.tracker, counted, 0);
                 return Err(Failure::Retry(anyhow!(
-                    "{url}: server sent more than {size} bytes; restarting"
+                    "{shown}: server sent more than {size} bytes; restarting"
                 )));
             }
             out.write_all(&buf[..n])
@@ -595,11 +663,12 @@ impl Client<'_> {
 
 /// Final for client errors that a retry cannot fix; retried for the rest.
 fn check_status(status: u16, url: &str) -> Result<(), Failure> {
+    let shown = redact_url(url);
     match status {
         200..=299 => Ok(()),
-        408 | 425 | 429 | 500..=599 => Err(Failure::Retry(anyhow!("GET {url}: status {status}"))),
+        408 | 425 | 429 | 500..=599 => Err(Failure::Retry(anyhow!("GET {shown}: status {status}"))),
         416 => Ok(()),
-        _ => Err(Failure::Fatal(anyhow!("GET {url}: status {status}"))),
+        _ => Err(Failure::Fatal(anyhow!("GET {shown}: status {status}"))),
     }
 }
 
@@ -801,6 +870,38 @@ mod tests {
         assert!(redirect_target(cur, "").is_err());
         // http to https is fine.
         assert!(redirect_target("http://a/x", "https://b/y").is_ok());
+    }
+
+    #[test]
+    fn urls_are_redacted_for_messages() {
+        let token = "3f9c0a1b2c3d4e5f60718293a4b5c6d7";
+        for (url, want) in [
+            (
+                format!("https://h.example/{token}/manifest.json"),
+                "https://h.example/…/manifest.json",
+            ),
+            (
+                format!("http://127.0.0.1:8080/{token}/packs/00000.pack?sig=abc"),
+                "http://127.0.0.1:8080/…/00000.pack",
+            ),
+            (
+                format!("https://h.example/{token}/"),
+                "https://h.example/…/",
+            ),
+            (
+                "https://h.example/manifest.json".into(),
+                "https://h.example/manifest.json",
+            ),
+            ("https://user:pw@h.example/".into(), "https://h.example/"),
+            ("https://h.example".into(), "https://h.example/"),
+            (format!("ftp://h/{token}"), "(link)"),
+        ] {
+            let got = redact_url(&url);
+            assert_eq!(got, want, "{url}");
+            assert!(!got.contains(token) && !got.contains("sig") && !got.contains("pw"));
+        }
+        let e = base_url(&format!("ftp://h/{token}/manifest.json")).unwrap_err();
+        assert!(!format!("{e:#}").contains(token));
     }
 
     #[test]
