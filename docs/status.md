@@ -1,6 +1,6 @@
 # Status and next steps
 
-Last updated: 2026-12-19.
+Last updated: 2026-12-20.
 
 The test case is a full ARK: Survival Evolved install (128,255 files, 427.91 GB),
 stored with `tenfold ingest` and played through the WinFsp mount. The goal is 10x
@@ -13,12 +13,12 @@ space saving with reads close to native speed.
 | Ratio, whole install, store that is played from | 6.99x (61.19 GB, 4 MiB blocks, plane transform) | 10x |
 | Ratio, whole install, share-only settings | 8.79x (48.64 GB; `tfz:10`, texture model, slim index, saves folder left out), every file verified | 10x |
 | Ratio, whole install, share settings that can still be updated | 8.08x (52.91 GB; `tfz:10`, plane transform, full index, saves folder left out), every file verified | 10x |
-| Launch to main menu through the mount | 2:01, measured before the hot-set layout, prewarm and kernel cache existed; not re-timed | native, 9.9 s (warm cache) |
-| Replay of the game's load order (3,441 files, 20.7 GB, whole files) | 44.8 s, 473 MB/s, same caveat | native, 13.1 s (warm cache) |
+| Launch to in-world through the mount, after prewarm | 25.3 s, plus 11.6 s from starting the mount to its `settled:` line; one run, store on a SATA SSD | native from NVMe, file cache emptied: 18.8 s |
+| Replay of the launch's reads (8.53 GB in 3,351 files, one thread), file cache emptied | 3.6 s through the mount after prewarm (2.5-3.0 s to settle); 27.0 s with no prewarm | native: 3.9 s; 12.3 s in a first run that spent 8.8 s opening files |
 
-The two speed rows are old. Everything built for speed since then has run only on a
-second machine with synthetic data (see below). The native figures were taken with a
-warm file cache and are not a fair baseline.
+Launching the game through the mount is still slower than a native cold launch, but the
+reads the launch makes are no longer the reason: after prewarm the mount delivers them
+as fast as the native disk. Details below.
 
 ## Size: what was measured
 
@@ -69,7 +69,70 @@ found so far. A share-only copy reaches 8.79x; a copy that is played from stays
 near 7x, because the two strongest levers are too slow to undo on a load path. The
 smaller share copy cannot be updated after a patch (slim index); the 8.08x copy can.
 
-## Speed: built, checked on synthetic data only
+## Speed on the real game
+
+Measured on 2026-12-20 on the desktop (31 GB RAM): the game on an NVMe SSD, every store
+on a SATA SSD, which counts against the mount. Before each run the Windows file cache
+was emptied (`tenfold drop-cache`). Method: `measuring.md`.
+
+### Launch, timed by hand
+
+Stopwatch from clicking the game's executable (started directly, single player) to
+being in-world on The Island. One run each.
+
+| Run | Time |
+| --- | --- |
+| Native | 18.8 s |
+| Mount, no prewarm, `--trace` on (which turns the kernel cache off) | 36.1 s |
+| Mount, `--prewarm` from that trace, `--prewarm-os 4096`, open-ahead | 25.3 s, started after the mount had settled (11.6 s from starting it) |
+
+The store was the 62.29 GB one with 1 MiB blocks and files in an older whole-file load
+order. An earlier native run with an uncontrolled cache took 23.4 s, so allow a few
+seconds of spread. The old figure of 2:01 was timed to the main menu before any of the
+speed work and is superseded.
+
+The trace from the second run has 34,337 ranges in 3,351 files, 8.53 GB. It ran until the
+game was quit, so it includes some reads made after the world had loaded.
+
+### Replay of the launch's reads
+
+`tenfold replay` of that trace, one thread, buffered, two runs each. Without prewarm the
+store was mounted and then the cache emptied; with prewarm the cache was emptied, the
+store mounted, and the replay started at the `settled:` line.
+
+| Setup | Replay | Of which opening files | Mount to settled |
+| --- | --- | --- | --- |
+| Native | 12.30 s, 3.90 s | 8.76 s, 0.12 s | |
+| Old-order store, no prewarm | 31.12 s, 31.03 s | 18.3 s | |
+| Old-order store, prewarm | 3.65 s, 3.72 s | 1.5 s | 2.5 s |
+| Store laid out from this trace, no prewarm | 27.11 s, 27.01 s | 15.4 s | |
+| Store laid out from this trace, prewarm | 3.62 s, 3.63 s | 1.5 s | 3.0 s |
+| Same, hot tier `lz4` with 256 KiB blocks, no prewarm | 25.84 s, 25.98 s | 11.0 s | |
+| Same, hot tier, prewarm | 8.60 s, 8.36 s | 4.7 s | 2.5 s |
+
+The two new stores were built with `ingest --order-file` from the trace, with the old
+store's codec (`tfz:5`, 1 MiB blocks, plane transform) and the saves folder left out.
+Without the hot tier: 62.83 GB (6.81x), the 9.89 GB of traced data in the first 2.75 GB
+of the store, 29 minutes to ingest. With it: 64.48 GB, the traced data in 4.40 GB. Both
+verified file by file.
+
+What this shows:
+
+- After prewarm the mount serves the launch's reads as fast as the native NVMe disk,
+  from a SATA disk, because the traced data is 3.6 times smaller in the store.
+- The hand-timed launch is still 6.5 s slower through the mount. The traced reads do
+  not explain that. Untraced work through the mount (directory listings, attribute
+  queries, loading the executable and its libraries, the writable saves folder) is the
+  next thing to measure; none of it is measured yet.
+- The first native replay spent 8.8 s opening files, the second 0.1 s, most likely the
+  on-access virus scanner checking each file once and then remembering it. The same
+  cost would explain why open-ahead took 7.56 s before the timed launch, against 1.3 s
+  in the replays.
+- The layout from the trace helps only without prewarm (27.0 s against 31.1 s).
+- The `lz4` hot tier is slower on this disk: the read is disk-bound and `lz4` stores the
+  traced data 1.6 times larger. Keep the store's codec for the hot pass on SATA.
+
+## Speed: checked on synthetic data
 
 On a second machine with WinFsp 2.2, on 3.2 GB and 4.9 GB synthetic sets:
 
@@ -88,8 +151,6 @@ On a second machine with WinFsp 2.2, on 3.2 GB and 4.9 GB synthetic sets:
   and what each gives up in protection.
 - The hot tier (`--hot-codec`, `--hot-block-kib`) made no measurable difference on
   that small set.
-
-None of this has run on a real game or on real Unreal packages.
 
 ## Sharing a copy, and the app
 
@@ -120,9 +181,10 @@ Desktop app (`app.md`, `crates/tenfold-app`): one Windows .exe.
 
 ## Not yet done on a real game
 
-- Native launch timed cold; a launch trace and a play-session trace recorded through
-  the mount; re-ingest with the launch trace and launch timed with `--prewarm`,
-  `--prewarm-os` and `--open-ahead`.
+- The launch timed by hand through the store laid out from the launch trace, and more
+  than one run per setup.
+- A play-session trace, and where the launch spends time through the mount outside the
+  traced reads.
 - A full restore of a share-only copy (context mixing plus the texture model) timed
   on an ordinary PC. Restore of such a copy is slow by design; how slow at full size
   is unmeasured.
@@ -131,10 +193,11 @@ Desktop app (`app.md`, `crates/tenfold-app`): one Windows .exe.
 
 ## Next steps, in order
 
-1. **Fix the speed baseline** and record the two traces (`measuring.md`). This needs
-   the game to be played.
-2. **Re-ingest with the launch trace** and time the launch. Decide the hot tier from
-   that run.
+1. **Time the launch through the store laid out from the trace**, with prewarm, two or
+   three runs per setup including native. This needs the game to be played.
+2. **Find the launch's remaining 6.5 s**: record the launch through the mount and
+   natively with all file system operations (Process Monitor), not only reads, and
+   compare.
 3. **Time a full restore** of each share copy on an ordinary PC, then choose which
    one to send: 4.27 GB smaller, or updatable and quicker to install.
 4. **A design review of the patch screens** (owner update, reuse of an earlier
